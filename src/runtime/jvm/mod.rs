@@ -2464,10 +2464,6 @@ impl JavaThread {
         Ok(types::Slot::obj_ref(descriptor_ref))
     }
 
-    pub(crate) fn alloc_new_native_tid(&mut self) -> i64 {
-        vm!(self, next_thread_id).fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
     pub(crate) fn get_current_thread_obj(&self) -> types::Slot {
         self.thread_obj
     }

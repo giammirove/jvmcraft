@@ -60,7 +60,8 @@ programs! { print, prints_the_same, PROGRAMS:
     PrivateLambdaTest ProviderTest ProxyInheritTest ProxyMethodTest ProxyTest
     ReflectConstructorTest ReflectInvokeTest ReflectTest2 ResourceBundleTest ResourceTest
     ServiceTest SimpleReflect SimpleTest SpeedTest2 StaticLoggerTest StreamLambdaTest
-    StringConcatTest TLTest TLTest2 ThreadTest UnsafeFieldTest VmEntryTest XmlDomTest
+    StringConcatTest TLTest TLTest2 ThreadTest UdpTest UnsafeFieldTest VmEntryTest XmlDomTest
+    HostNamesTest ZipTest
 }
 
 programs! { exit, exits_the_same, PROGRAMS:

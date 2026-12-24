@@ -5,7 +5,6 @@ mod class_loader;
 #[cfg(jit)]
 mod compiler;
 mod native;
-#[cfg(target_os = "linux")]
 mod os_net;
 mod os_process;
 mod runtime;

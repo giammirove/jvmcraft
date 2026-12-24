@@ -1,847 +1,503 @@
-use crate::runtime::{errors, jvm::*, types};
-use color_eyre::eyre::{eyre, Result};
-use log::{debug, warn};
-use std::{io::Error, net::Ipv4Addr};
+//! Sockets: libnio's Net.c, DatagramChannelImpl.c, NativeSocketAddress.c and NativeThread.c.
 
-const IPV4: u16 = 1;
+use std::mem::{offset_of, size_of};
+
+use color_eyre::eyre::Result;
+
+use crate::native::native_args::NativeArgs;
+use crate::os_net::{Address, SocketAddress};
+use crate::runtime::jvm::{vm, GcRoot, JavaThread};
+use crate::runtime::types::Slot;
+use crate::utils::{errno, error_string, ju4};
+
+type Native = fn(&mut JavaThread, &NativeArgs, &str, &str, &str) -> Result<Slot>;
+
+const NET: &str = "sun/nio/ch/Net";
+const NATIVE_ADDRESS: &str = "sun/nio/ch/NativeSocketAddress";
+const DATAGRAM_CHANNEL: &str = "sun/nio/ch/DatagramChannelImpl";
+const NATIVE_THREAD: &str = "sun/nio/ch/NativeThread";
+const SOCKET_EXCEPTION: &str = "java/net/SocketException";
+
+/// IOStatus
+const IOS_UNAVAILABLE: i32 = -2;
+const IOS_INTERRUPTED: i32 = -3;
+
+const MAX_PACKET_LEN: usize = 65536;
+
+/// handleSocketError: the exception for an error of the system.
+fn exception_class(errno: i32) -> &'static str {
+    match errno {
+        libc::EPROTO => "java/net/ProtocolException",
+        libc::ECONNREFUSED | libc::ETIMEDOUT | libc::ENOTCONN => "java/net/ConnectException",
+        libc::EHOSTUNREACH => "java/net/NoRouteToHostException",
+        libc::EADDRINUSE | libc::EADDRNOTAVAIL | libc::EACCES => "java/net/BindException",
+        _ => SOCKET_EXCEPTION,
+    }
+}
+
+fn constant(value: usize) -> Result<Slot> { Ok(Slot::int(value as i32)) }
+
+/// An option that is a byte: IP_MULTICAST_TTL and IP_MULTICAST_LOOP.
+fn is_byte_option(level: i32, option: i32) -> bool { level == libc::IPPROTO_IP && matches!(option, libc::IP_MULTICAST_TTL | libc::IP_MULTICAST_LOOP) }
+fn is_linger(level: i32, option: i32) -> bool { level == libc::SOL_SOCKET && option == libc::SO_LINGER }
+
+fn set_option<T>(fd: i32, level: i32, option: i32, value: &T) -> i32 {
+    // SAFETY: the system reads that many bytes.
+    unsafe { libc::setsockopt(fd, level, option, (&raw const *value).cast(), size_of::<T>() as libc::socklen_t) }
+}
+fn get_option<T>(fd: i32, level: i32, option: i32, value: &mut T) -> i32 {
+    let mut len = size_of::<T>() as libc::socklen_t;
+    // SAFETY: it writes at most that many.
+    unsafe { libc::getsockopt(fd, level, option, (&raw mut *value).cast(), &mut len) }
+}
+
+fn milliseconds(timeout: i64) -> i32 { timeout.clamp(-1, i32::MAX as i64) as i32 }
+
+/// INTERRUPT_SIGNAL
+#[cfg(target_os = "linux")]
+fn interrupt_signal() -> i32 { libc::SIGRTMAX() - 2 }
+#[cfg(not(target_os = "linux"))]
+fn interrupt_signal() -> i32 { libc::SIGIO }
 
 impl JavaThread {
-  /// Link-time native lookup (HotSpot NativeLookup): selects the handler
-  /// once per call site; the site caches the returned entry.
-  #[allow(unused_variables)]
-  pub(crate) fn lookup_sun_nio_ch_net(_class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
-    match (name, type_str) {
-      ("initIDs", "()V") => Self::nat_net_init_i_ds,
-      ("pollinValue", "()S") => Self::nat_net_pollin_value,
-      ("polloutValue", "()S") => Self::nat_net_pollout_value,
-      ("pollerrValue", "()S") => Self::nat_net_pollerr_value,
-      ("pollhupValue", "()S") => Self::nat_net_pollhup_value,
-      ("pollnvalValue", "()S") => Self::nat_net_pollnval_value,
-      ("pollconnValue", "()S") => Self::nat_net_pollconn_value,
-      ("isExclusiveBindAvailable", "()I") => Self::nat_net_is_exclusive_bind_available,
-      ("isIPv6Available0", "()Z") => Self::nat_net_is_i_pv6_available0,
-      ("isReusePortAvailable0", "()Z") => Self::nat_net_is_reuse_port_available0,
-      ("socket0", "(ZZZZ)I") => Self::nat_net_socket0,
-      ("connect0", "(ZLjava/io/FileDescriptor;Ljava/net/InetAddress;I)I") => Self::nat_net_connect0,
-      ("bind0", "(Ljava/io/FileDescriptor;ZZLjava/net/InetAddress;I)V") => Self::nat_net_bind0,
-      ("listen", "(Ljava/io/FileDescriptor;I)V") => Self::nat_net_listen,
-      ("accept", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I") => Self::nat_net_accept,
-      ("localInetAddress", "(Ljava/io/FileDescriptor;)Ljava/net/InetAddress;") => Self::nat_net_local_inet_address,
-      ("localPort", "(Ljava/io/FileDescriptor;)I") => Self::nat_net_local_port,
-      ("getIntOption0", "(Ljava/io/FileDescriptor;ZII)I") => Self::nat_net_get_int_option0,
-      ("setIntOption0", "(Ljava/io/FileDescriptor;ZIIIZ)V") => Self::nat_net_set_int_option0,
-      // Only on Windows.
-      ("shouldShutdownWriteBeforeClose0", "()Z") => |_, _, _, _, _| Ok(types::Slot::int(0)),
-      ("shouldSetBothIPv4AndIPv6Options0", "()Z") => Self::nat_net_should_set_both_i_pv4_and_i_pv6_options0,
-      ("canIPv6SocketJoinIPv4Group0", "()Z") |
-      ("canJoin6WithIPv4Group0", "()Z") |
-      ("canUseIPv6OptionsWithIPv4LocalAddress0", "()Z") => Self::nat_net_can_i_pv6_socket_join_i_pv4_group0,
-      ("available", "(Ljava/io/FileDescriptor;)I") => Self::nat_net_available,
-      ("shutdown", "(Ljava/io/FileDescriptor;I)V") => Self::nat_net_shutdown,
-      ("poll", "(Ljava/io/FileDescriptor;IJ)I") => Self::nat_net_poll,
-      // HotSpot Net.c Java_sun_nio_ch_Net_pollConnect: poll(POLLOUT) then
-      // getsockopt(SO_ERROR) to learn whether the nonblocking connect finished.
-      ("pollConnect", "(Ljava/io/FileDescriptor;J)Z") => Self::nat_net_poll_connect,
-      ("remotePort", "(Ljava/io/FileDescriptor;)I") => Self::nat_net_remote_port,
-      ("remoteInetAddress", "(Ljava/io/FileDescriptor;)Ljava/net/InetAddress;") => Self::nat_net_remote_inet_address,
-      _ => Self::nat_net,
-    }
-  }
+    pub(crate) fn lookup_sockets(class: &str, name: &str) -> Option<Native> {
+        Some(match (class, name) {
+            (NET, "initIDs") | (DATAGRAM_CHANNEL, "initIDs") => |_, _, _, _, _| Ok(Slot::NONE),
+            (NET, "pollinValue") => |_, _, _, _, _| Ok(Slot::int(libc::POLLIN as i32)),
+            (NET, "polloutValue" | "pollconnValue") => |_, _, _, _, _| Ok(Slot::int(libc::POLLOUT as i32)),
+            (NET, "pollerrValue") => |_, _, _, _, _| Ok(Slot::int(libc::POLLERR as i32)),
+            (NET, "pollhupValue") => |_, _, _, _, _| Ok(Slot::int(libc::POLLHUP as i32)),
+            (NET, "pollnvalValue") => |_, _, _, _, _| Ok(Slot::int(libc::POLLNVAL as i32)),
+            (NET, "isExclusiveBindAvailable") => |_, _, _, _, _| Ok(Slot::int(-1)),
+            // Only on Windows.
+            (NET, "shouldShutdownWriteBeforeClose0") => |_, _, _, _, _| Ok(Slot::int(0)),
+            (NET, "shouldSetBothIPv4AndIPv6Options0") => |_, _, _, _, _| Ok(Slot::int(cfg!(target_os = "linux") as i32)),
+            (NET, "canIPv6SocketJoinIPv4Group0" | "canUseIPv6OptionsWithIPv4LocalAddress0") => |_, _, _, _, _| Ok(Slot::int(1)),
+            (NET, "canJoin6WithIPv4Group0") => |_, _, _, _, _| Ok(Slot::int(cfg!(target_os = "macos") as i32)),
+            (NET, "isIPv6Available0") => |jt, _, _, _, _| Ok(Slot::int(jt.is_ipv6_available()? as i32)),
+            (NET, "isReusePortAvailable0") => |jt, _, _, _, _| {
+                let domain = if jt.is_ipv6_available()? { libc::AF_INET6 } else { libc::AF_INET };
+                // SAFETY: a socket of its own.
+                let is_available = unsafe {
+                    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
+                    fd >= 0 && { let result = set_option(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &1); libc::close(fd); result == 0 }
+                };
+                Ok(Slot::int(is_available as i32))
+            },
 
-  /// `("initIDs", "()V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_init_i_ds(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_net_init_ids()
-  }
+            (NET, "socket0") => |jt, args, _, _, _| jt.new_socket(args.params[0].as_int() != 0, args.params[1].as_int() != 0, args.params[2].as_int() != 0),
+            (NET, "bind0") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let address = jt.socket_address(args.params[3].as_ref(), args.params[4].as_int(), args.params[1].as_int() != 0)?;
+                // NET_Bind: 127.x.x.255 isn't allowed.
+                if cfg!(target_os = "linux") && !address.is_v6() && u32::from_be_bytes(address.v4_address()) & 0x7f0000ff == 0x7f0000ff {
+                    return Err(jt.socket_error(libc::EADDRNOTAVAIL));
+                }
+                // SAFETY: the address is as long as it says.
+                jt.done(unsafe { libc::bind(fd, address.as_ptr(), address.len) })
+            },
+            (NET, "listen") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                jt.done(unsafe { libc::listen(fd, args.params[1].as_int()) })
+            },
+            (NET, "connect0") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 1)?;
+                let address = jt.socket_address(args.params[2].as_ref(), args.params[3].as_int(), args.params[0].as_int() != 0)?;
+                if jt.blocking_native(true, || unsafe { libc::connect(fd, address.as_ptr(), address.len) }) == 0 { return Ok(Slot::int(1)); }
+                match errno() {
+                    libc::EINPROGRESS => Ok(Slot::int(IOS_UNAVAILABLE)),
+                    libc::EINTR => Ok(Slot::int(IOS_INTERRUPTED)),
+                    errno => Err(jt.socket_error(errno)),
+                }
+            },
+            (NET, "accept") => |jt, args, _, _, _| jt.accept(args),
+            (NET, "shutdown") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let how = match args.params[1].as_int() { 0 => libc::SHUT_RD, 1 => libc::SHUT_WR, _ => libc::SHUT_RDWR };
+                if unsafe { libc::shutdown(fd, how) } < 0 && errno() != libc::ENOTCONN { return Err(jt.socket_error(errno())); }
+                Ok(Slot::NONE)
+            },
+            (NET, "localPort") => |jt, args, _, _, _| Ok(Slot::int(jt.name_of_socket(args, libc::getsockname)?.port())),
+            (NET, "remotePort") => |jt, args, _, _, _| Ok(Slot::int(jt.name_of_socket(args, libc::getpeername)?.port())),
+            (NET, "localInetAddress") => |jt, args, _, _, _| {
+                let address = jt.name_of_socket(args, libc::getsockname)?;
+                Ok(Slot::obj_ref(jt.new_inet_address(&address)?.get()))
+            },
+            (NET, "remoteInetAddress") => |jt, args, _, _, _| {
+                let address = jt.name_of_socket(args, libc::getpeername)?;
+                Ok(Slot::obj_ref(jt.new_inet_address(&address)?.get()))
+            },
+            (NET, "getIntOption0") => |jt, args, _, _, _| jt.get_int_option(args),
+            (NET, "setIntOption0") => |jt, args, _, _, _| jt.set_int_option(args),
+            (NET, "available") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let mut count = 0i32;
+                while unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut count) } != 0 {
+                    if errno() != libc::EINTR { return Err(jt.socket_error(errno())); }
+                }
+                Ok(Slot::int(count))
+            },
+            (NET, "poll") => |jt, args, _, _, _| {
+                let mut poll = libc::pollfd { fd: jt.fd(args, 0)?, events: args.params[1].as_int() as i16, revents: 0 };
+                let (at, timeout) = (&raw mut poll, milliseconds(args.params[2].as_long()));
+                if jt.blocking_native(true, || unsafe { libc::poll(at, 1, timeout) }) >= 0 { return Ok(Slot::int(poll.revents as i32)); }
+                if errno() == libc::EINTR { return Ok(Slot::int(0)); }
+                Err(jt.socket_error(errno()))
+            },
+            (NET, "pollConnect") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let (at, timeout) = (&raw mut poll, milliseconds(args.params[1].as_long()));
+                let result = jt.blocking_native(true, || unsafe { libc::poll(at, 1, timeout) });
+                if result == 0 || result < 0 && errno() == libc::EINTR { return Ok(Slot::int(0)); }
+                if result < 0 { return Err(jt.io_exception(errno(), "poll failed")); }
+                let mut error = 0i32;
+                if get_option(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut error) < 0 { error = errno(); }
+                if error == 0 && poll.revents & libc::POLLHUP != 0 { error = libc::ENOTCONN; }
+                if error != 0 { return Err(jt.socket_error(error)); }
+                Ok(Slot::int(1))
+            },
+            (NET, "sendOOB") => |jt, args, _, _, _| {
+                let (fd, byte) = (jt.fd(args, 0)?, args.params[1].as_int() as u8);
+                let n = jt.blocking_native(true, || unsafe { libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_OOB) });
+                if n >= 0 { return Ok(Slot::int(n as i32)); }
+                match errno() {
+                    libc::EAGAIN => Ok(Slot::int(IOS_UNAVAILABLE)),
+                    libc::EINTR => Ok(Slot::int(IOS_INTERRUPTED)),
+                    errno => Err(jt.io_exception(errno, "Write failed")),
+                }
+            },
 
-  /// `("pollinValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollin_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollin_value()
-  }
+            (NET, "joinOrDrop4") => |jt, args, _, _, _| {
+                let (join, fd) = (args.params[0].as_int() != 0, jt.fd(args, 1)?);
+                let [group, interface, source] = [2, 3, 4].map(|i| libc::in_addr { s_addr: (args.params[i].as_int() as u32).to_be() });
+                let result = if source.s_addr == 0 {
+                    let option = if join { libc::IP_ADD_MEMBERSHIP } else { libc::IP_DROP_MEMBERSHIP };
+                    set_option(fd, libc::IPPROTO_IP, option, &libc::ip_mreq { imr_multiaddr: group, imr_interface: interface })
+                } else {
+                    let option = if join { libc::IP_ADD_SOURCE_MEMBERSHIP } else { libc::IP_DROP_SOURCE_MEMBERSHIP };
+                    set_option(fd, libc::IPPROTO_IP, option, &libc::ip_mreq_source { imr_multiaddr: group, imr_interface: interface, imr_sourceaddr: source })
+                };
+                jt.membership(result, join, Some("setsockopt failed"))
+            },
+            #[cfg(target_os = "linux")]
+            (NET, "blockOrUnblock4") => |jt, args, _, _, _| {
+                let (block, fd) = (args.params[0].as_int() != 0, jt.fd(args, 1)?);
+                let [group, interface, source] = [2, 3, 4].map(|i| libc::in_addr { s_addr: (args.params[i].as_int() as u32).to_be() });
+                let option = if block { libc::IP_BLOCK_SOURCE } else { libc::IP_UNBLOCK_SOURCE };
+                let result = set_option(fd, libc::IPPROTO_IP, option, &libc::ip_mreq_source { imr_multiaddr: group, imr_interface: interface, imr_sourceaddr: source });
+                jt.membership(result, block, None)
+            },
+            #[cfg(target_os = "linux")]
+            (NET, "joinOrDrop6") => |jt, args, _, _, _| {
+                let (join, fd) = (args.params[0].as_int() != 0, jt.fd(args, 1)?);
+                let result = if args.params[4].as_ref() == 0 {
+                    let option = if join { libc::IPV6_ADD_MEMBERSHIP } else { libc::IPV6_DROP_MEMBERSHIP };
+                    let group = libc::in6_addr { s6_addr: jt.address_bytes(args.params[2].as_ref())? };
+                    set_option(fd, libc::IPPROTO_IPV6, option, &libc::ipv6_mreq { ipv6mr_multiaddr: group, ipv6mr_interface: args.params[3].as_int() as u32 })
+                } else {
+                    let request = jt.group_source(args)?;
+                    set_option(fd, libc::IPPROTO_IPV6, if join { MCAST_JOIN_SOURCE_GROUP } else { MCAST_LEAVE_SOURCE_GROUP }, &request)
+                };
+                jt.membership(result, join, Some("setsockopt failed"))
+            },
+            #[cfg(target_os = "linux")]
+            (NET, "blockOrUnblock6") => |jt, args, _, _, _| {
+                let (block, fd) = (args.params[0].as_int() != 0, jt.fd(args, 1)?);
+                let request = jt.group_source(args)?;
+                let result = set_option(fd, libc::IPPROTO_IPV6, if block { MCAST_BLOCK_SOURCE } else { MCAST_UNBLOCK_SOURCE }, &request);
+                jt.membership(result, block, None)
+            },
+            (NET, "setInterface4") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                jt.done(set_option(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &(args.params[1].as_int() as u32).to_be()))
+            },
+            (NET, "getInterface4") => |jt, args, _, _, _| {
+                let (fd, mut address) = (jt.fd(args, 0)?, 0u32);
+                jt.done(get_option(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &mut address))?;
+                Ok(Slot::int(u32::from_be(address) as i32))
+            },
+            (NET, "setInterface6") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                jt.done(set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, &args.params[1].as_int()))
+            },
+            (NET, "getInterface6") => |jt, args, _, _, _| {
+                let (fd, mut index) = (jt.fd(args, 0)?, 0i32);
+                jt.done(get_option(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF, &mut index))?;
+                Ok(Slot::int(index))
+            },
 
-  /// `("polloutValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollout_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollout_value()
-  }
+            (NATIVE_ADDRESS, "AFINET") => |_, _, _, _, _| Ok(Slot::int(libc::AF_INET)),
+            (NATIVE_ADDRESS, "AFINET6") => |_, _, _, _, _| Ok(Slot::int(libc::AF_INET6)),
+            (NATIVE_ADDRESS, "sizeofSockAddr4") => |_, _, _, _, _| constant(size_of::<libc::sockaddr_in>()),
+            (NATIVE_ADDRESS, "sizeofSockAddr6") => |_, _, _, _, _| constant(size_of::<libc::sockaddr_in6>()),
+            (NATIVE_ADDRESS, "sizeofFamily") => |_, _, _, _, _| constant(size_of::<libc::sa_family_t>()),
+            (NATIVE_ADDRESS, "offsetFamily") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr, sa_family)),
+            (NATIVE_ADDRESS, "offsetSin4Port") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in, sin_port)),
+            (NATIVE_ADDRESS, "offsetSin4Addr") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in, sin_addr)),
+            (NATIVE_ADDRESS, "offsetSin6Port") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in6, sin6_port)),
+            (NATIVE_ADDRESS, "offsetSin6Addr") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in6, sin6_addr)),
+            (NATIVE_ADDRESS, "offsetSin6ScopeId") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in6, sin6_scope_id)),
+            (NATIVE_ADDRESS, "offsetSin6FlowInfo") => |_, _, _, _, _| constant(offset_of!(libc::sockaddr_in6, sin6_flowinfo)),
 
-  /// `("pollerrValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollerr_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollerr_value()
-  }
+            (DATAGRAM_CHANNEL, "disconnect0") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                #[cfg(target_os = "macos")]
+                let result = unsafe { libc::disconnectx(fd, libc::SAE_ASSOCID_ANY, libc::SAE_CONNID_ANY) };
+                #[cfg(not(target_os = "macos"))]
+                let result = {
+                    let address = SocketAddress::empty();
+                    let len = if args.params[1].as_int() != 0 { size_of::<libc::sockaddr_in6>() } else { size_of::<libc::sockaddr_in>() };
+                    // AF_UNSPEC is 0. It doesn't wait.
+                    jt.blocking_native(false, || unsafe { libc::connect(fd, address.as_ptr(), len as libc::socklen_t) })
+                };
+                jt.done(result)
+            },
+            (DATAGRAM_CHANNEL, "receive0") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let (buffer, len) = (args.params[1].as_long() as *mut libc::c_void, (args.params[2].as_int() as usize).min(MAX_PACKET_LEN));
+                let (sender, is_connected) = (args.params[3].as_long() as *mut libc::sockaddr, args.params[4].as_int() != 0);
+                loop {
+                    let mut sender_len = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                    let at = &raw mut sender_len;
+                    let n = jt.blocking_native(true, || unsafe { libc::recvfrom(fd, buffer, len, 0, sender, at) });
+                    if n >= 0 { return Ok(Slot::int(n as i32)); }
+                    // What another packet of this socket met isn't about this one.
+                    if errno() != libc::ECONNREFUSED || is_connected { return jt.datagram_error(errno()); }
+                }
+            },
+            (DATAGRAM_CHANNEL, "send0") => |jt, args, _, _, _| {
+                let fd = jt.fd(args, 0)?;
+                let (buffer, len) = (args.params[1].as_long() as *const libc::c_void, (args.params[2].as_int() as usize).min(MAX_PACKET_LEN));
+                let (target, target_len) = (args.params[3].as_long() as *const libc::sockaddr, args.params[4].as_int() as libc::socklen_t);
+                let n = jt.blocking_native(true, || unsafe { libc::sendto(fd, buffer, len, 0, target, target_len) });
+                if n >= 0 { return Ok(Slot::int(n as i32)); }
+                jt.datagram_error(errno())
+            },
 
-  /// `("pollhupValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollhup_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollhup_value()
-  }
-
-  /// `("pollnvalValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollnval_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollnval_value()
-  }
-
-  /// `("pollconnValue", "()S")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_pollconn_value(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_pollconn_value()
-  }
-
-  /// `("isExclusiveBindAvailable", "()I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_is_exclusive_bind_available(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_is_exclusive_bind_available()
-  }
-
-  /// `("isIPv6Available0", "()Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_is_i_pv6_available0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_is_ipv6_available()
-  }
-
-  /// `("isReusePortAvailable0", "()Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_is_reuse_port_available0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_is_reuse_port_available()
-  }
-
-  /// `("socket0", "(ZZZZ)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_socket0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_socket0(args)
-  }
-
-  /// `("connect0", "(ZLjava/io/FileDescriptor;Ljava/net/InetAddress;I)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_connect0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_connect0(args)
-  }
-
-  /// `("bind0", "(Ljava/io/FileDescriptor;ZZLjava/net/InetAddress;I)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_bind0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_bind0(args)
-  }
-
-  /// `("listen", "(Ljava/io/FileDescriptor;I)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_listen(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_listen(args)
-  }
-
-  /// `("accept", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/net/InetSocketAddress;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_accept(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_accept(args)
-  }
-
-  /// `("localInetAddress", "(Ljava/io/FileDescriptor;)Ljava/net/InetAddress;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_local_inet_address(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_localinetaddress(args)
-  }
-
-  /// `("localPort", "(Ljava/io/FileDescriptor;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_local_port(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_localport(args)
-  }
-
-  /// `("getIntOption0", "(Ljava/io/FileDescriptor;ZII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_get_int_option0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_get_int_option0(args)
-  }
-
-  /// `("setIntOption0", "(Ljava/io/FileDescriptor;ZIIIZ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_set_int_option0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_set_int_option0(args)
-  }
-
-  /// `("shouldSetBothIPv4AndIPv6Options0", "()Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_should_set_both_i_pv4_and_i_pv6_options0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let ret = types::Slot::int(cfg!(target_os = "linux") as i32);
-    Ok(ret)
-  }
-
-  /// `("canIPv6SocketJoinIPv4Group0", "()Z") | ("canJoin6WithIPv4Group0", "()Z") | ("canUseIPv6OptionsWithIPv4LocalAddress0", "()Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_can_i_pv6_socket_join_i_pv4_group0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // true on macOS
-    let ret = types::Slot::int(1);
-    Ok(ret)
-  }
-
-  /// `("available", "(Ljava/io/FileDescriptor;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_available(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let fd_ref = args.params[0].as_ref();
-    let fd = vm!(self, heap).get_obj_view(fd_ref)?.get_field("fd")?.as_int();
-    let mut bytes: libc::c_int = 0;
-    loop {
-      if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) } >= 0 {
-        let ret = types::Slot::int(bytes.max(0));
-        return Ok(ret);
-      }
-      let error = Error::last_os_error();
-      if error.kind() != std::io::ErrorKind::Interrupted {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/net/SocketException", &format!("ioctl FIONREAD failed: {error}"),
-        ).0);
-        return Ok(types::Slot::NONE);
-      }
-    }
-  }
-
-  /// `("shutdown", "(Ljava/io/FileDescriptor;I)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_shutdown(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_shutdown(args)
-  }
-
-  /// `("poll", "(Ljava/io/FileDescriptor;IJ)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_poll(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_poll(args)
-  }
-
-  /// `("pollConnect", "(Ljava/io/FileDescriptor;J)Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_poll_connect(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let timeout = args.params[1].as_long();
-    let fd_ref = args.params[0].as_ref();
-    let fd = vm!(self, heap).get_obj_view(fd_ref)?.get_field("fd")?.as_int();
-    let mut poller = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-    let timeout_ms: i32 = timeout.clamp(-1, i32::MAX as i64) as i32;
-    let result = self.blocking_native(true, || unsafe { libc::poll(&mut poller, 1, timeout_ms) });
-    let ret = if result > 0 {
-      let mut error: libc::c_int = 0;
-      let mut n = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-      crate::utils::set_errno(0);
-      let rc = unsafe {
-        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR,
-          &mut error as *mut _ as *mut libc::c_void, &mut n)
-      };
-      let sock_err = if rc < 0 { crate::utils::errno() }
-                     else if error != 0 { error }
-                     else if (poller.revents & libc::POLLHUP) != 0 { libc::ENOTCONN }
-                     else { 0 };
-      if sock_err != 0 {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/net/SocketException",
-          &format!("connect failed: errno {}", sock_err)).0);
-        return Ok(types::Slot::NONE);
-      }
-      (poller.revents & libc::POLLOUT) != 0
-    } else if result < 0 {
-      let errno = crate::utils::errno();
-      if errno == libc::EINTR {
-        false
-      } else {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/net/SocketException",
-          &format!("poll failed: errno {}", errno)).0);
-        return Ok(types::Slot::NONE);
-      }
-    } else {
-      false
-    };
-    let ret_value = types::Slot::int(ret as i32);
-    Ok(ret_value)
-  }
-
-  /// `("remotePort", "(Ljava/io/FileDescriptor;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_remote_port(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_remote_port(args)
-  }
-
-  /// `("remoteInetAddress", "(Ljava/io/FileDescriptor;)Ljava/net/InetAddress;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net_remote_inet_address(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_sun_nio_ch_remote_inetaddress(args)
-  }
-
-  /// `_`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_net(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Err(eyre!(errors::InternalError::NativeNotImplemented(
-            "sun/nio/ch/Net".to_string(),
-            name.to_owned(),
-            type_str.to_owned()
-          )))
-  }
-
-  fn exec_native_sun_nio_ch_net_init_ids(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.initIDs not supported");
-    // initIDs is ()V — no return value
-    Ok(types::Slot::NONE)
-  }
-
-  fn exec_native_sun_nio_ch_pollin_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.pollinValue fixed value");
-
-    let ret_value = types::Slot::int(0x1);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_pollout_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.polloutValue fixed value");
-
-    let ret_value = types::Slot::int(0x4);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_pollerr_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.pollerrValue fixed value");
-
-    let ret_value = types::Slot::int(0x8);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_pollhup_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.pollhupValue fixed value");
-
-    let ret_value = types::Slot::int(0x10);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_pollnval_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.pollnvalValue fixed value");
-
-    let ret_value = types::Slot::int(0x20);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_pollconn_value(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.pollconnValue fixed value");
-
-    // same as POLLOUT
-    let ret_value = types::Slot::int(0x4);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_is_exclusive_bind_available(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.isExclusiveBindAvailable not supported");
-
-    let ret_value = types::Slot::int(-1);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_is_ipv6_available(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.isIPv6Available0 not supported");
-
-    let ret_value = types::Slot::int(false as i32);
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_is_reuse_port_available(&mut self) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.isReusePortAvailable0 not supported");
-
-    let ret_value = types::Slot::int(false as i32);
-    Ok(ret_value)
-  }
-
-  //private static native int socket0(boolean preferIPv6, boolean stream, boolean reuse,
-  //                              boolean fastLoopback);
-  fn exec_native_sun_nio_ch_socket0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let _fast_loopback = args.params[3].as_int() != 0;
-    let reuse = args.params[2].as_int() != 0;
-    let is_stream = args.params[1].as_int() != 0;
-    let is_ipv6 = args.params[0].as_int() != 0;
-
-    // TODO: IPv6 not supported
-    assert!(!is_ipv6);
-
-    let domain = if is_ipv6 {
-      libc::AF_INET6
-    } else {
-      libc::AF_INET
-    };
-    let sock_type = if is_stream {
-      libc::SOCK_STREAM
-    } else {
-      libc::SOCK_DGRAM
-    };
-
-    // Create the socket
-    let fd = unsafe { libc::socket(domain, sock_type, 0) };
-    if fd < 0 {
-      return Err(Error::last_os_error().into());
+            (NATIVE_THREAD, "init") => |jt, _, _, _, _| {
+                extern "C" fn nothing(_: i32) {}
+                // SAFETY: zeros are a valid sigaction: no flags, so that system calls end with EINTR.
+                let result = unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = nothing as extern "C" fn(i32) as usize;
+                    libc::sigaction(interrupt_signal(), &action, std::ptr::null_mut())
+                };
+                if result < 0 { return Err(jt.io_exception(errno(), "sigaction")); }
+                Ok(Slot::NONE)
+            },
+            // The Linux libnio of 25 says no: threads are signalled after the descriptor is replaced.
+            (NATIVE_THREAD, "supportPendingSignals0") => |_, _, _, _, _| Ok(Slot::int(!cfg!(target_os = "linux") as i32)),
+            (NATIVE_THREAD, "current0") => |_, _, _, _, _| Ok(Slot::long(unsafe { libc::pthread_self() } as i64)),
+            (NATIVE_THREAD, "signal0") => |jt, args, _, _, _| {
+                // SAFETY: the class library only signals threads that are in a call that it tracks.
+                match unsafe { libc::pthread_kill(args.params[0].as_long() as libc::pthread_t, interrupt_signal()) } {
+                    0 => Ok(Slot::NONE),
+                    libc::ESRCH if cfg!(target_os = "macos") => Ok(Slot::NONE),
+                    errno => Err(jt.io_exception(errno, "Thread signal failed")),
+                }
+            },
+            _ => return None,
+        })
     }
 
-    // Set SO_REUSEADDR if requested
-    if reuse {
-      let yes: i32 = 1;
-      let ret = unsafe {
-        libc::setsockopt(
-          fd,
-          libc::SOL_SOCKET,
-          libc::SO_REUSEADDR,
-          &yes as *const _ as *const _,
-          std::mem::size_of_val(&yes) as u32,
-        )
-      };
-      if ret < 0 {
-        return Err(Error::last_os_error().into());
-      }
+    /// The descriptor in a FileDescriptor.
+    pub(crate) fn fd(&mut self, args: &NativeArgs, parameter: usize) -> Result<i32> {
+        Ok(vm!(self, heap).get_obj_view(args.params[parameter].as_ref())?.get_field("fd")?.as_int())
     }
 
-    let ret_value = types::Slot::int(fd);
-    Ok(ret_value)
-  }
-
-  //private static native int connect0(boolean preferIPv6,
-  //                               FileDescriptor fd,
-  //                               InetAddress remote,
-  //                               int remotePort)
-  fn exec_native_sun_nio_ch_connect0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    warn!("sun/nio/ch/Net.connect0 is in blocking mode");
-    let remote_port = args.params[3].as_int();
-    let inetaddr_ref = args.params[2].as_ref(); // InetAddress
-    let fd_ref = args.params[1].as_ref(); // FileDescriptor
-    let _is_ipv6 = args.params[0].as_int() != 0;
-
-    assert!(!_is_ipv6);
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let inetaddr_obj = vm!(self, heap).get_obj_view(inetaddr_ref)?;
-    let holder_ref = inetaddr_obj.get_field("holder")?.as_ref();
-    let holder = vm!(self, heap).get_obj_view(holder_ref)?;
-    debug!("{}", inetaddr_obj);
-    let addr = holder.get_field("address")?.as_int();
-
-    let ipv4_addr = Ipv4Addr::from(addr.to_be_bytes());
-
-    let sockaddr = libc::sockaddr_in {
-      #[cfg(target_os = "macos")]
-      sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-      sin_family: libc::AF_INET as _,
-      sin_port: libc::htons(remote_port as u16),
-      sin_addr: libc::in_addr {
-        s_addr: u32::from(ipv4_addr).to_be(),
-      },
-      sin_zero: [0; 8],
-    };
-
-    let conn_ret = self.blocking_native(true, || unsafe { libc::connect(fd, &sockaddr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32) });
-
-    let ret_value = if conn_ret == 0 {
-      types::Slot::int(1) // no errors
-    } else {
-      let errno = crate::utils::errno();
-      if errno == libc::EINPROGRESS {
-        types::Slot::int(0)
-      } else {
-        self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("Socket Connection failed: {}", errno)).0); return Ok(types::Slot::NONE);
-      }
-    };
-
-    Ok(ret_value)
-  }
-
-  // getIntOption0(FileDescriptor fd, boolean mayNeedConversion, int level, int opt)
-  fn exec_native_sun_nio_ch_get_int_option0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let opt = args.params[3].as_int();
-    let level = args.params[2].as_int();
-    let _may_need_conversion = args.params[1].as_int() != 0;
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let mut value: i32 = 0;
-    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    let ret = unsafe {
-      libc::getsockopt(
-        fd,
-        level,
-        opt,
-        &mut value as *mut _ as *mut libc::c_void,
-        &mut len,
-      )
-    };
-
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("getsockopt failed: {}", std::io::Error::last_os_error())).0); return Ok(types::Slot::NONE);
+    fn socket_error(&mut self, errno: i32) -> color_eyre::Report {
+        self.alloc_exception_msg(exception_class(errno), &error_string(errno)).into()
     }
 
-    let ret_value = types::Slot::int(value);
-    Ok(ret_value)
-  }
+    /// For calls that return -1 when they fail.
+    fn done(&mut self, result: i32) -> Result<Slot> { if result < 0 { Err(self.socket_error(errno())) } else { Ok(Slot::NONE) } }
 
-  // bind0(FileDescriptor fd, boolean preferIPv6, boolean useExclBind, InetAddress addr, int port)
-  fn exec_native_sun_nio_ch_bind0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let port = args.params[4].as_int();
-    let inetaddr_ref = args.params[3].as_ref();
-    let _use_excl_bind = args.params[2].as_int() != 0;
-    let _prefer_ipv6 = args.params[1].as_int() != 0;
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let inetaddr_obj = vm!(self, heap).get_obj_view(inetaddr_ref)?;
-    let holder_ref = inetaddr_obj.get_field("holder")?.as_ref();
-    let holder = vm!(self, heap).get_obj_view(holder_ref)?;
-    let addr = holder.get_field("address")?.as_int();
-
-    let ipv4_addr = Ipv4Addr::from(addr.to_be_bytes());
-
-    let sockaddr = libc::sockaddr_in {
-      #[cfg(target_os = "macos")]
-      sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
-      sin_family: libc::AF_INET as _,
-      sin_port: libc::htons(port as u16),
-      sin_addr: libc::in_addr {
-        s_addr: u32::from(ipv4_addr).to_be(),
-      },
-      sin_zero: [0; 8],
-    };
-
-    let ret = unsafe {
-      libc::bind(
-        fd,
-        &sockaddr as *const _ as *const libc::sockaddr,
-        std::mem::size_of::<libc::sockaddr_in>() as u32,
-      )
-    };
-
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("bind failed: {}", std::io::Error::last_os_error())).0); return Ok(types::Slot::NONE);
+    fn datagram_error(&mut self, errno: i32) -> Result<Slot> {
+        match errno {
+            libc::EAGAIN => Ok(Slot::int(IOS_UNAVAILABLE)),
+            libc::EINTR => Ok(Slot::int(IOS_INTERRUPTED)),
+            libc::ECONNREFUSED => Err(self.alloc_exception("java/net/PortUnreachableException").into()),
+            errno => Err(self.socket_error(errno)),
+        }
     }
 
-    Ok(types::Slot::NONE)
-  }
-
-  // listen(FileDescriptor fd, int backlog)
-  fn exec_native_sun_nio_ch_listen(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let backlog = args.params[1].as_int();
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let ret = unsafe { libc::listen(fd, backlog) };
-
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("listen failed: {}", std::io::Error::last_os_error())).0); return Ok(types::Slot::NONE);
+    /// After joining, leaving or blocking a group. Not every system can do each.
+    fn membership(&mut self, result: i32, is_join: bool, message: Option<&str>) -> Result<Slot> {
+        if result >= 0 { return Ok(Slot::int(0)); }
+        let errno = errno();
+        if is_join && matches!(errno, libc::ENOPROTOOPT | libc::EOPNOTSUPP) { return Ok(Slot::int(IOS_UNAVAILABLE)); }
+        let Some(message) = message else { return Err(self.socket_error(errno)) };
+        Err(self.alloc_exception_msg(exception_class(errno), &format!("{} ({message})", error_string(errno))).into())
     }
 
-    Ok(types::Slot::NONE)
-  }
+    fn new_socket(&mut self, prefer_ipv6: bool, is_stream: bool, reuse: bool) -> Result<Slot> {
+        let domain = if prefer_ipv6 && self.is_ipv6_available()? { libc::AF_INET6 } else { libc::AF_INET };
+        // SAFETY: no preconditions.
+        let fd = unsafe { libc::socket(domain, if is_stream { libc::SOCK_STREAM } else { libc::SOCK_DGRAM }, 0) };
+        if fd < 0 { return Err(self.socket_error(errno())); }
 
-  // accept(FileDescriptor ssfd, FileDescriptor newfd, InetSocketAddress[] isaa)
-  fn exec_native_sun_nio_ch_accept(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let isaa_ref = args.params[2].as_ref();
-    let newfd_ref = args.params[1].as_ref();
-    let ssfd_ref = args.params[0].as_ref();
-
-    let ssfd_obj = vm!(self, heap).get_obj_view(ssfd_ref)?;
-    let ssfd = ssfd_obj.get_field("fd")?.as_int();
-
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-
-    // Blocking accept: waits (potentially forever) for an inbound connection.
-    // Route through the blocking-native choke point so the accepting thread is
-    // safepoint-safe and a STW GC coordinator never waits on it.
-    let addrp = &mut addr as *mut _ as *mut libc::sockaddr;
-    let lenp = &mut len as *mut libc::socklen_t;
-    // newfd/isaa are written after the wait; a copying GC may run while this
-    // thread is safepoint-safe, so hold them through roots (JNI local handles
-    // in libnio Net.c accept) and re-resolve afterwards.
-    let newfd_root = self.gc_root(newfd_ref);
-    let isaa_root = self.gc_root(isaa_ref);
-    // As libnio Net.c: accept, ignoring ECONNABORTED; errno captured at once.
-    let (client_fd, errno) = loop {
-      let fd = self.blocking_native(true, || unsafe { libc::accept(ssfd, addrp, lenp) });
-      let e = if fd >= 0 { 0 } else { crate::utils::errno() };
-      if e != libc::ECONNABORTED { break (fd, e); }
-    };
-    let newfd_ref = newfd_root.get();
-
-    if client_fd < 0 {
-      // Non-blocking socket with nothing pending (NioSocketImpl's timed accept
-      // parks and retries) / interrupted: IOStatus codes, not exceptions.
-      if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-        return Ok(types::Slot::int(-2));
-      }
-      if errno == libc::EINTR {
-        return Ok(types::Slot::int(-3));
-      }
-      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("Accept failed: {}", std::io::Error::from_raw_os_error(errno))).0); return Ok(types::Slot::NONE);
+        let mut options = vec![];
+        // For IPv4 too.
+        if domain == libc::AF_INET6 && crate::os_net::is_ipv4_supported() { options.push((libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 0, false)); }
+        if reuse { options.push((libc::SOL_SOCKET, libc::SO_REUSEADDR, 1, false)); }
+        #[cfg(target_os = "linux")]
+        if !is_stream {
+            // Only packets of groups that this socket joined. An old kernel may not know the option.
+            let level = if domain == libc::AF_INET6 { libc::IPPROTO_IPV6 } else { libc::IPPROTO_IP };
+            options.push((level, libc::IP_MULTICAST_ALL, 0, true));
+            if domain == libc::AF_INET6 {
+                options.push((libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 1, false));
+                options.push((libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_ALL, 0, true));
+            }
+        }
+        for (level, option, value, may_be_unknown) in options {
+            if set_option(fd, level, option, &value) >= 0 || may_be_unknown && errno() == libc::ENOPROTOOPT { continue; }
+            let message = error_string(errno());
+            // SAFETY: nobody else has it.
+            unsafe { libc::close(fd); }
+            return Err(self.alloc_exception_msg(SOCKET_EXCEPTION, &message).into());
+        }
+        Ok(Slot::int(fd))
     }
 
-    // Set the new fd
-    let newfd_obj = vm!(self, heap).get_obj_view(newfd_ref)?;
-    newfd_obj.put_field("fd", types::Slot::int(client_fd))?;
+    fn accept(&mut self, args: &NativeArgs) -> Result<Slot> {
+        let fd = self.fd(args, 0)?;
+        let (new_fd, addresses) = (self.gc_root(args.params[1].as_ref()), self.gc_root(args.params[2].as_ref()));
+        let (accepted, address) = loop {
+            let accepted = self.blocking_native(true, || SocketAddress::from_call(|address, len| unsafe { libc::accept(fd, address, len) }));
+            if accepted.0 >= 0 || errno() != libc::ECONNABORTED { break accepted; }
+        };
+        if accepted < 0 {
+            return match errno() {
+                libc::EAGAIN => Ok(Slot::int(IOS_UNAVAILABLE)),
+                libc::EINTR => Ok(Slot::int(IOS_INTERRUPTED)),
+                errno => Err(self.io_exception(errno, "Accept failed")),
+            };
+        }
+        vm!(self, heap).get_obj_view(new_fd.get())?.put_field("fd", Slot::int(accepted))?;
 
-    // Build InetSocketAddress from the accepted connection
-    let port = libc::ntohs(addr.sin_port);
-    let ipv4_int = addr.sin_addr.s_addr.to_be();
-    let ipv4_addr = Ipv4Addr::from(ipv4_int);
-    let address_str = format!("{}", ipv4_addr);
-
-    for class in ["java/net/Inet4Address", "java/net/InetAddress$InetAddressHolder", "java/net/InetSocketAddress",
-      "java/net/InetSocketAddress$InetSocketAddressHolder"] { self.init_class(class)?; }
-    let holder_ref = vm!(self, heap)
-      .alloc_obj( vm_mut!(self, class_loader), "java/net/InetAddress$InetAddressHolder")?;
-    let hostname_ref = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &address_str)?;
-    let holder = vm!(self, heap).get_obj_view(holder_ref)?;
-    holder.put_field("originalHostName", types::Slot::obj_ref(hostname_ref))?;
-    holder.put_field("hostName", types::Slot::obj_ref(hostname_ref))?;
-    holder.put_field("address", types::Slot::int(ipv4_int as i32))?;
-    holder.put_field("family", types::Slot::int(IPV4 as i32))?;
-
-    let inet4addr_ref = vm!(self, heap)
-      .alloc_obj( vm_mut!(self, class_loader), "java/net/Inet4Address")?;
-    let inet4addr_obj = vm!(self, heap).get_obj_view(inet4addr_ref)?;
-    inet4addr_obj.put_field("holder", types::Slot::obj_ref(holder_ref))?;
-
-    // Create InetSocketAddress and store in the array
-    let isa_ref = vm!(self, heap)
-      .alloc_obj( vm_mut!(self, class_loader), "java/net/InetSocketAddress")?;
-    let isa_holder_ref = vm!(self, heap)
-      .alloc_obj( vm_mut!(self, class_loader), "java/net/InetSocketAddress$InetSocketAddressHolder")?;
-    let isa_holder = vm!(self, heap).get_obj_view(isa_holder_ref)?;
-    isa_holder.put_field("addr", types::Slot::obj_ref(inet4addr_ref))?;
-    isa_holder.put_field("port", types::Slot::int(port as i32))?;
-
-    let isa_obj = vm!(self, heap).get_obj_view(isa_ref)?;
-    isa_obj.put_field("holder", types::Slot::obj_ref(isa_holder_ref))?;
-
-    // Store in the InetSocketAddress[] array at index 0
-    let isaa = vm!(self, heap).get_array_view(isaa_root.get())?;
-    isaa.set(0, types::Slot::obj_ref(isa_ref))?;
-
-    let ret_value = types::Slot::int(client_fd);
-    Ok(ret_value)
-  }
-
-  fn fd_to_sockaddr(&mut self, fd: i32) -> Result<libc::sockaddr_in> {
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-
-    let res =
-      unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
-
-    if res < 0 {
-      let exc = self.alloc_exception_msg("java/io/IOException", &format!("GetSockName failed : {}", res));
-      self.pending_exception = Some(exc.0); return Err(eyre!(exc));
+        let remote = self.new_inet_address(&address)?;
+        let object = self.new_instance("java/net/InetSocketAddress")?;
+        let object = self.gc_root(object);
+        self.call_and_resolve_method("java/net/InetSocketAddress", "<init>", "(Ljava/net/InetAddress;I)V",
+            &[Slot::obj_ref(object.get()), Slot::obj_ref(remote.get()), Slot::int(address.port())])?;
+        self.check_pending()?;
+        self.set_element(&addresses, 0, &object)?;
+        Ok(Slot::int(1))
     }
 
-    Ok(addr)
-  }
-
-  fn fd_to_java_inetaddress(&mut self, fd: i32) -> Result<types::Slot> {
-    for class in ["java/net/Inet4Address", "java/net/InetAddress$InetAddressHolder"] { self.init_class(class)?; }
-    let addr = self.fd_to_sockaddr(fd)?;
-
-    let inetaddr_ret = if addr.sin_family == libc::AF_INET as libc::sa_family_t {
-      let ipv4_int = addr.sin_addr.s_addr.to_be();
-      let ipv4_addr = Ipv4Addr::from(ipv4_int);
-      let address_str = format!("{}", ipv4_addr);
-      let holder_ref = vm!(self, heap)
-        .alloc_obj(
-      vm_mut!(self, class_loader),
-          "java/net/InetAddress$InetAddressHolder",
-        )?;
-      let hostname_ref = vm!(self, heap)
-        .alloc_string( vm_mut!(self, class_loader), &address_str)?;
-
-      let holder = vm!(self, heap).get_obj_view(holder_ref)?;
-      debug!("{}", holder);
-      holder.put_field("originalHostName", types::Slot::obj_ref(hostname_ref))?;
-      holder.put_field("hostName", types::Slot::obj_ref(hostname_ref))?;
-      holder.put_field("address", types::Slot::int(ipv4_int as i32))?;
-      holder.put_field("family", types::Slot::int(IPV4 as i32))?;
-
-      let inet4addr_ref = vm!(self, heap)
-        .alloc_obj( vm_mut!(self, class_loader), "java/net/Inet4Address")?;
-      let inet4addr_obj = vm!(self, heap).get_obj_view(inet4addr_ref)?;
-      inet4addr_obj.put_field("holder", types::Slot::obj_ref(holder_ref))?;
-
-      types::Slot::obj_ref(inet4addr_ref)
-    } else {
-      panic!("family not available {}", addr.sin_family);
-    };
-    Ok(inetaddr_ret)
-  }
-
-  fn exec_native_sun_nio_ch_localinetaddress(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let fd_ref = args.params[0].as_ref(); // FileDescriptor
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let inetaddr_ref = self.fd_to_java_inetaddress(fd)?;
-
-    let ret_value = inetaddr_ref;
-    Ok(ret_value)
-  }
-
-  fn exec_native_sun_nio_ch_localport(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let fd_ref = args.params[0].as_ref(); // FileDescriptor
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let addr = self.fd_to_sockaddr(fd)?;
-    let port = libc::ntohs(addr.sin_port);
-
-    let ret_value = types::Slot::int(port as i32);
-    Ok(ret_value)
-  }
-
-  // setIntOption0(FileDescriptor fd, boolean mayNeedConversion, int level, int opt, int arg, boolean isIPv6)
-  fn exec_native_sun_nio_ch_set_int_option0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let _is_ipv6 = args.params[5].as_int() != 0;
-    let arg = args.params[4].as_int();
-    let opt = args.params[3].as_int();
-    let level = args.params[2].as_int();
-    let _may_need_conversion = args.params[1].as_int() != 0;
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let ret = if level == libc::SOL_SOCKET && opt == libc::SO_LINGER {
-      let linger = libc::linger {
-        l_onoff: if arg >= 0 { 1 } else { 0 },
-        l_linger: if arg >= 0 { arg } else { 0 },
-      };
-      unsafe {
-        libc::setsockopt(fd, level, opt, &linger as *const _ as *const _, std::mem::size_of::<libc::linger>() as libc::socklen_t)
-      }
-    } else {
-      unsafe {
-        libc::setsockopt(fd, level, opt, &arg as *const _ as *const _, std::mem::size_of::<i32>() as libc::socklen_t)
-      }
-    };
-
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", &format!("setsockopt failed: {}", std::io::Error::last_os_error())).0);
-      return Ok(types::Slot::NONE);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  // shutdown(FileDescriptor fd, int how)
-  fn exec_native_sun_nio_ch_shutdown(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let how = args.params[1].as_int();
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let ret = unsafe { libc::shutdown(fd, how) };
-    if ret < 0 {
-      let errno = crate::utils::errno();
-      if errno != libc::ENOTCONN {
-        self.pending_exception = Some(self.alloc_exception_msg("java/net/SocketException", &format!("shutdown failed: {}", std::io::Error::last_os_error())).0);
-        return Ok(types::Slot::NONE);
-      }
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  // poll(FileDescriptor fd, int events, long timeout)
-  fn exec_native_sun_nio_ch_poll(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let timeout = args.params[2].as_long();
-    let events = args.params[1].as_int();
-    let fd_ref = args.params[0].as_ref();
-
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let timeout_ms = if timeout < -1 { -1 } else if timeout > i32::MAX as i64 { i32::MAX } else { timeout as i32 };
-
-    let mut pfd = libc::pollfd {
-      fd,
-      events: events as i16,
-      revents: 0,
-    };
-
-    // poll can block up to `timeout_ms` — or forever when timeout_ms == -1.
-    // Safepoint-safe across the wait so a STW GC never stalls on this thread.
-    let pfdp = &mut pfd as *mut libc::pollfd;
-    let ret = self.blocking_native(true, || unsafe { libc::poll(pfdp, 1, timeout_ms) });
-    let result = if ret >= 0 {
-      pfd.revents as i32
-    } else {
-      let errno = crate::utils::errno();
-      if errno == libc::EINTR { 0 }
-      else {
-        self.pending_exception = Some(self.alloc_exception_msg("java/net/SocketException", &format!("poll failed: {}", std::io::Error::last_os_error())).0);
-        return Ok(types::Slot::NONE);
-      }
-    };
-
-    let ret_value = types::Slot::int(result);
-    Ok(ret_value)
-  }
-
-  // remotePort(FileDescriptor fd)
-  fn exec_native_sun_nio_ch_remote_port(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let ret = unsafe { libc::getpeername(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/net/SocketException", &format!("getpeername failed: {}", std::io::Error::last_os_error())).0);
-      return Ok(types::Slot::NONE);
-    }
-    let port = libc::ntohs(addr.sin_port);
-
-    let ret_value = types::Slot::int(port as i32);
-    Ok(ret_value)
-  }
-
-  // remoteInetAddress(FileDescriptor fd)
-  fn exec_native_sun_nio_ch_remote_inetaddress(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let mut fd_ref = args.params[0].as_ref();
-    for class in ["java/net/Inet4Address", "java/net/InetAddress$InetAddressHolder"] { [fd_ref] = self.init_class_with(class, [fd_ref])?; }
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let ret = unsafe { libc::getpeername(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) };
-    if ret < 0 {
-      self.pending_exception = Some(self.alloc_exception_msg("java/net/SocketException", &format!("getpeername failed: {}", std::io::Error::last_os_error())).0);
-      return Ok(types::Slot::NONE);
+    fn name_of_socket(&mut self, args: &NativeArgs, call: unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut libc::socklen_t) -> i32) -> Result<SocketAddress> {
+        let fd = self.fd(args, 0)?;
+        // SAFETY: getsockname or getpeername.
+        let (result, address) = SocketAddress::from_call(|address, len| unsafe { call(fd, address, len) });
+        self.done(result)?;
+        Ok(address)
     }
 
-    let ipv4_int = addr.sin_addr.s_addr.to_be();
-    let ipv4_addr = Ipv4Addr::from(ipv4_int);
-    let address_str = format!("{}", ipv4_addr);
+    /// NET_InetAddressToSockaddr
+    fn socket_address(&mut self, address: ju4, port: i32, is_ipv4_mapped: bool) -> Result<SocketAddress> {
+        let (port, is_ipv6_available) = (port as u16, self.is_ipv6_available()?);
+        Ok(match self.inet_address(address)? {
+            Address::V4 { address, .. } if is_ipv6_available && is_ipv4_mapped => {
+                let mut mapped = [0; 16];
+                // For all addresses of this computer that of IPv6 is preferred.
+                if address != [0; 4] { mapped[10..12].fill(0xff); mapped[12..].copy_from_slice(&address); }
+                SocketAddress::v6(mapped, 0, port)
+            }
+            Address::V4 { address, .. } => SocketAddress::v4(address, port),
+            Address::V6 { address, scope } if is_ipv6_available => SocketAddress::v6(address, scope, port),
+            Address::V6 { .. } => return Err(self.alloc_exception_msg(SOCKET_EXCEPTION, "Protocol family unavailable").into()),
+        })
+    }
 
-    let holder_ref = vm!(self, heap)
-      .alloc_obj(vm_mut!(self, class_loader), "java/net/InetAddress$InetAddressHolder")?;
-    let hostname_ref = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &address_str)?;
-    let holder = vm!(self, heap).get_obj_view(holder_ref)?;
-    holder.put_field("originalHostName", types::Slot::obj_ref(hostname_ref))?;
-    holder.put_field("hostName", types::Slot::obj_ref(hostname_ref))?;
-    holder.put_field("address", types::Slot::int(ipv4_int as i32))?;
-    holder.put_field("family", types::Slot::int(IPV4 as i32))?;
+    /// NET_SockaddrToInetAddress
+    fn new_inet_address(&mut self, address: &SocketAddress) -> Result<GcRoot> {
+        if !address.is_v6() { return self.new_inet4_address(address.v4_address()); }
+        let bytes = address.bytes.sin6_addr.s6_addr;
+        match std::net::Ipv6Addr::from(bytes).to_ipv4_mapped() {
+            Some(v4) => self.new_inet4_address(v4.octets()),
+            None => self.new_inet6_address(bytes, address.bytes.sin6_scope_id, None),
+        }
+    }
 
-    let inet4addr_ref = vm!(self, heap)
-      .alloc_obj(vm_mut!(self, class_loader), "java/net/Inet4Address")?;
-    let inet4addr_obj = vm!(self, heap).get_obj_view(inet4addr_ref)?;
-    inet4addr_obj.put_field("holder", types::Slot::obj_ref(holder_ref))?;
+    #[cfg(target_os = "linux")]
+    fn address_bytes(&mut self, array: ju4) -> Result<[u8; 16]> {
+        let array = vm!(self, heap).get_array_view(array)?;
+        Ok(std::array::from_fn(|i| array.bytes()[i]))
+    }
 
-    let ret_value = types::Slot::obj_ref(inet4addr_ref);
-    Ok(ret_value)
-  }
+    /// initGroupSourceReq
+    #[cfg(target_os = "linux")]
+    fn group_source(&mut self, args: &NativeArgs) -> Result<GroupSource> {
+        let [group, source] = [args.params[2], args.params[4]].map(|array| self.address_bytes(array.as_ref()));
+        let storage = |address| Storage { address: SocketAddress::v6(address, 0, 0).bytes, rest: [0; 100] };
+        Ok(GroupSource { interface: args.params[3].as_int() as u32, group: storage(group?), source: storage(source?) })
+    }
+
+    fn get_int_option(&mut self, args: &NativeArgs) -> Result<Slot> {
+        let (fd, needs_conversion) = (self.fd(args, 0)?, args.params[1].as_int() != 0);
+        let (level, option) = (args.params[2].as_int(), args.params[3].as_int());
+        let (result, value) = if is_byte_option(level, option) {
+            let mut value = 0u8;
+            (get_option(fd, level, option, &mut value), value as i32)
+        } else if is_linger(level, option) {
+            let mut value = libc::linger { l_onoff: 0, l_linger: 0 };
+            (get_option(fd, level, option, &mut value), if value.l_onoff != 0 { value.l_linger } else { -1 })
+        } else {
+            let mut value = 0i32;
+            let result = get_option(fd, level, option, &mut value);
+            // Linux says twice what was asked for.
+            let is_doubled = cfg!(target_os = "linux") && needs_conversion && level == libc::SOL_SOCKET && matches!(option, libc::SO_SNDBUF | libc::SO_RCVBUF);
+            (result, if is_doubled { value / 2 } else { value })
+        };
+        if result < 0 { return Err(self.alloc_exception_msg(SOCKET_EXCEPTION, &error_string(errno())).into()); }
+        Ok(Slot::int(value))
+    }
+
+    fn set_int_option(&mut self, args: &NativeArgs) -> Result<Slot> {
+        let (fd, needs_conversion) = (self.fd(args, 0)?, args.params[1].as_int() != 0);
+        let (level, option, mut value) = (args.params[2].as_int(), args.params[3].as_int(), args.params[4].as_int());
+        let result = if is_byte_option(level, option) {
+            set_option(fd, level, option, &(value as u8))
+        } else if is_linger(level, option) {
+            set_option(fd, level, option, &libc::linger { l_onoff: (value >= 0) as i32, l_linger: value.max(0) })
+        } else {
+            let mut is_ok = true;
+            // NET_SetSockOpt
+            if needs_conversion && level == libc::IPPROTO_IP && option == libc::IP_TOS {
+                #[cfg(target_os = "linux")]
+                if self.is_ipv6_available()? {
+                    const IPV6_FLOWINFO_SEND: i32 = 33;
+                    is_ok = set_option(fd, libc::IPPROTO_IPV6, IPV6_FLOWINFO_SEND, &1) >= 0
+                        && set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &value) >= 0;
+                }
+                // IPTOS_TOS_MASK and IPTOS_PREC_MASK
+                value &= 0x1e | 0xe0;
+            }
+            if cfg!(target_os = "linux") && needs_conversion && level == libc::SOL_SOCKET && option == libc::SO_RCVBUF { value = value.max(1024); }
+            if is_ok { set_option(fd, level, option, &value) } else { -1 }
+        };
+        if result < 0 { return Err(self.alloc_exception_msg(SOCKET_EXCEPTION, &error_string(errno())).into()); }
+        Ok(Slot::NONE)
+    }
 }
+
+/// group_source_req, which libc doesn't have, with two sockaddr_storage.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct GroupSource { interface: u32, group: Storage, source: Storage }
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+struct Storage { address: libc::sockaddr_in6, rest: [u8; 100] }
+#[cfg(target_os = "linux")]
+const _: () = assert!(size_of::<Storage>() == size_of::<libc::sockaddr_storage>());
+
+#[cfg(target_os = "linux")]
+const MCAST_BLOCK_SOURCE: i32 = 43;
+#[cfg(target_os = "linux")]
+const MCAST_UNBLOCK_SOURCE: i32 = 44;
+#[cfg(target_os = "linux")]
+const MCAST_JOIN_SOURCE_GROUP: i32 = 46;
+#[cfg(target_os = "linux")]
+const MCAST_LEAVE_SOURCE_GROUP: i32 = 47;

@@ -44,9 +44,7 @@ use crate::utils::ju4;
 /// above their pattern in `lookup_builtin_native`, and the handler body
 /// calls `self.stub_warn_once("class/Name", "method")` which records the
 /// call here and emits a `warn!` the first time the (class, method) pair
-/// fires. The `stub_inventory` test (`tests/stub_inventory.rs`) parses the
-/// source, asserts every STUB tag matches a real arm, and prints a
-/// category-grouped table.
+/// fires.
 ///
 /// Categories used today:
 ///   - `jfr`     Flight Recorder — no recording machinery.

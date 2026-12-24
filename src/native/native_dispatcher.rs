@@ -174,6 +174,10 @@ impl JavaThread {
   pub(crate) fn lookup_builtin_native(class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
     if let Some(native) = Self::lookup_process(class_name, name) { return native; }
     if let Some(native) = Self::lookup_files(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_mapped_memory(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_sockets(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_host_names(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_zip(class_name, name) { return native; }
     if let Some(native) = Self::lookup_management(class_name, name) { return native; }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(native) = Self::lookup_foreign(class_name, name) { return native; }
@@ -776,22 +780,12 @@ impl JavaThread {
       // both irrelevant here (fields by name; no statx use).
       ("sun/nio/ch/FileDispatcherImpl", "init0", "()V") |
       // Linux LinuxNativeDispatcher.c init: caches UnixMountEntry fieldIDs.
-      ("sun/nio/fs/LinuxNativeDispatcher", "init", "()V") |
-      ("java/util/zip/Inflater", "initIDs", "()V") |
-      ("java/util/zip/Deflater", "initIDs", "()V") => Self::nat_io_util_init_i_ds,
+      ("sun/nio/fs/LinuxNativeDispatcher", "init", "()V") => Self::nat_io_util_init_i_ds,
       ("sun/nio/ch/FileKey", "init", "(Ljava/io/FileDescriptor;)V") => Self::nat_file_key_init,
       // JDK 25+ libnio FileKey.c: static init(fd, long[2]) — RESTARTABLE fstat,
       // then SetLongArrayRegion(finfo, 0, 2, {st_dev, st_ino}); on failure
       // JNU_ThrowIOExceptionWithLastError(env, "fstat failed").
       ("sun/nio/ch/FileKey", "init", "(Ljava/io/FileDescriptor;[J)V") => Self::nat_file_key_init_2,
-      ("sun/nio/ch/NativeThread", "init", "()V") => Self::nat_native_thread_init,
-      // JDK 25+ libnio NativeThread.c supportPendingSignals0: platform
-      // constant. The Linux libnio.so returns JNI_FALSE (verified by
-      // disassembly of the JDK 25.0.2 linux-x64 build), so UnixDispatcher
-      // signals blocked threads AFTER preClose0's dup2. Non-Linux Unix
-      // (macOS) returns JNI_TRUE in the OpenJDK source's #if (not verified here).
-      ("sun/nio/ch/NativeThread", "supportPendingSignals0", "()Z") => Self::nat_native_thread_support_pending_signals0,
-      ("sun/nio/ch/NativeThread", "current0", "()J") => Self::nat_native_thread_current0,
       ("sun/nio/ch/UnixFileDispatcherImpl", "seek0", "(Ljava/io/FileDescriptor;J)J") => Self::nat_unix_file_dispatcher_impl_seek0,
       // libnio UnixFileDispatcherImpl.c available0 (JDK 25+; FileInputStream /
       // FileChannel available()): FIONREAD for char devices, FIFOs and sockets,
@@ -857,17 +851,6 @@ impl JavaThread {
       ("java/io/RandomAccessFile", "read0", "()I") => Self::nat_random_access_file_read0,
       ("java/io/RandomAccessFile", "write0", "(I)V") => Self::nat_random_access_file_write0,
       ("java/io/RandomAccessFile", "close0", "()V") => Self::nat_random_access_file_close0,
-      ("java/net/Inet6AddressImpl", "getLocalHostName", "()Ljava/lang/String;") |
-      ("java/net/Inet4AddressImpl", "getLocalHostName", "()Ljava/lang/String;") => Self::nat_inet6_address_impl_get_local_host_name,
-      // DNS resolution. Both impls declare the same private native
-      // lookupAllHostAddr(String host, int characteristics) -> InetAddress[].
-      // 1:1 with Inet6AddressImpl.c: getaddrinfo(host) then build Inet4/Inet6
-      // Address objects with hostName set; the family filter + ordering follow
-      // the LookupPolicy characteristics bits (net_util.c). getaddrinfo is
-      // cross-platform, so one impl serves both Inet4AddressImpl (IPv4-only
-      // characteristics) and Inet6AddressImpl.
-      ("java/net/Inet6AddressImpl", "lookupAllHostAddr", "(Ljava/lang/String;I)[Ljava/net/InetAddress;") |
-      ("java/net/Inet4AddressImpl", "lookupAllHostAddr", "(Ljava/lang/String;I)[Ljava/net/InetAddress;") => Self::nat_inet6_address_impl_lookup_all_host_addr,
       // java.io.ObjectStreamClass: initNative just caches NoSuchMethodError in
       // HotSpot (we resolve by name, so it's a no-op). hasStaticInitializer(cl)
       // reports whether the class declares a <clinit> — used to decide whether
@@ -900,9 +883,6 @@ impl JavaThread {
       ("java/lang/reflect/Array", "setFloat", "(Ljava/lang/Object;IF)V") => Self::nat_array_set_float,
       ("java/lang/reflect/Array", "setDouble", "(Ljava/lang/Object;ID)V") => Self::nat_array_set_double,
       ("java/lang/String", "intern", "()Ljava/lang/String;") => Self::nat_string_intern,
-      ("java/util/zip/CRC32", "update", "(II)I") => Self::nat_crc32_update,
-      ("java/util/zip/CRC32", "updateBytes0", "(I[BII)I") => Self::nat_crc32_update_bytes0,
-      ("java/util/zip/CRC32", "updateByteBuffer0", "(IJII)I") => Self::nat_crc32_update_byte_buffer0,
       // jdk.internal.perf.Perf.createLong(name, variability, units, value) —
       // HotSpot hands back a DirectByteBuffer over an 8-byte slot in the perf
       // data memory. We have no perfdata region, so back each counter with its
@@ -913,22 +893,6 @@ impl JavaThread {
       // java.util.zip.Adler32 — adler-32 checksum (zlib adler32.c). The running
       // value packs two mod-65521 sums: low 16 bits = s1 (starts at 1), high 16
       // bits = s2 (starts at 0).
-      ("java/util/zip/Adler32", "update", "(II)I") => Self::nat_adler32_update,
-      ("java/util/zip/Adler32", "updateBytes", "(I[BII)I") => Self::nat_adler32_update_bytes,
-      ("java/util/zip/Adler32", "updateByteBuffer", "(IJII)I") => Self::nat_adler32_update_byte_buffer,
-      // ── java.util.zip.Deflater / Inflater (zlib via flate2) ──
-      ("java/util/zip/Deflater", "init", "(IIZ)J") => Self::nat_deflater_init,
-      ("java/util/zip/Inflater", "init", "(Z)J") => Self::nat_inflater_init,
-      ("java/util/zip/Deflater", "deflateBytesBytes",
-        "(J[BII[BIIII)J") => Self::nat_deflater_deflate_bytes_bytes,
-      ("java/util/zip/Inflater", "inflateBytesBytes",
-        "(J[BII[BII)J") => Self::nat_inflater_inflate_bytes_bytes,
-      ("java/util/zip/Deflater", "getAdler", "(J)I") |
-      ("java/util/zip/Inflater", "getAdler", "(J)I") => Self::nat_deflater_get_adler,
-      ("java/util/zip/Deflater", "reset", "(J)V") |
-      ("java/util/zip/Inflater", "reset", "(J)V") => Self::nat_deflater_reset,
-      ("java/util/zip/Deflater", "end", "(J)V") |
-      ("java/util/zip/Inflater", "end", "(J)V") => Self::nat_deflater_end,
       ("java/lang/StackStreamFactory", "checkStackWalkModes", "()Z") => Self::nat_stack_stream_factory_check_stack_walk_modes,
       ("java/lang/StackStreamFactory$AbstractStackWalker", "callStackWalk", _) => Self::nat_call_stack_walk,
       ("java/lang/StackStreamFactory$AbstractStackWalker", "fetchStackFrames", _) => Self::nat_fetch_stack_frames,
@@ -957,7 +921,6 @@ impl JavaThread {
       ("jdk/net/LinuxSocketOptions", _, _) => Self::lookup_jdk_net_linux(class_name, name, type_str),
       ("jdk/net/MacOSXSocketOptions", _, _) => Self::lookup_jdk_net_macos(class_name, name, type_str),
       #[cfg(target_os = "linux")]
-      ("sun/nio/ch/Net", _, _) => Self::lookup_sun_nio_ch_net(class_name, name, type_str),
       ("sun/nio/ch/IOUtil", _, _) => Self::lookup_sun_nio_ch_ioutil(class_name, name, type_str),
       ("java/io/FileInputStream", _, _) => Self::lookup_java_io_fileinputstream(class_name, name, type_str),
       ("java/io/FileDescriptor", _, _) => Self::lookup_java_io_filedescriptor(class_name, name, type_str),
@@ -2950,25 +2913,6 @@ impl JavaThread {
 
 
 
-  /// `("sun/nio/ch/NativeThread", "init", "()V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_native_thread_init(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_thread_init()
-  }
-
-  /// `("sun/nio/ch/NativeThread", "supportPendingSignals0", "()Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_native_thread_support_pending_signals0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let supported = !cfg!(target_os = "linux");
-    Ok(types::Slot::int(supported as i32))
-  }
-
-  /// `("sun/nio/ch/NativeThread", "current0", "()J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_native_thread_current0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_thread_current0()
-  }
-
   /// `("sun/nio/ch/UnixFileDispatcherImpl", "seek0", "(Ljava/io/FileDescriptor;J)J")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_unix_file_dispatcher_impl_seek0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -3454,20 +3398,6 @@ impl JavaThread {
     Ok(types::Slot::NONE)
   }
 
-  /// `("java/net/Inet6AddressImpl", "getLocalHostName", "()Ljava/lang/String;") | ("java/net/Inet4AddressImpl", "getLocalHostName", "()Ljava/lang/String;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_inet6_address_impl_get_local_host_name(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv();
-    let hostname = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), "localhost")?;
-    Ok(types::Slot::obj_ref(hostname))
-  }
-
-  /// `("java/net/Inet6AddressImpl", "lookupAllHostAddr", "(Ljava/lang/String;I)[Ljava/net/InetAddress;") | ("java/net/Inet4AddressImpl", "lookupAllHostAddr", "(Ljava/lang/String;I)[Ljava/net/InetAddress;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_inet6_address_impl_lookup_all_host_addr(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_lookup_all_host_addr(args)
-  }
-
   /// `("java/io/ObjectStreamClass", "initNative", "()V")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_object_stream_class_init_native(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -3627,49 +3557,6 @@ impl JavaThread {
     self.exec_native_string_intern(args)
   }
 
-  /// `("java/util/zip/CRC32", "update", "(II)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_crc32_update(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // update(crc, b): fold a single byte into the running CRC-32.
-    let b = args.params[1].as_int() as u8;
-    let crc_in = args.params[0].as_int() as u32;
-    let crc = !crc32_table(!crc_in, b);
-    Ok(types::Slot::int(crc as i32))
-  }
-
-  /// `("java/util/zip/CRC32", "updateBytes0", "(I[BII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_crc32_update_bytes0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[3].as_int() as usize;
-    let off = args.params[2].as_int() as usize;
-    let arr_ref = args.params[1].as_ref();
-    let crc_in = args.params[0].as_int() as u32;
-    let arr = vm!(self, heap).get_array_view(arr_ref)?;
-    let mut crc = !crc_in;
-    for i in off..(off + len) {
-      let b = arr.get(i)?.as_int() as u8;
-      crc = crc32_table(crc, b);
-    }
-    let result = !crc;
-    Ok(types::Slot::int(result as i32))
-  }
-
-  /// `("java/util/zip/CRC32", "updateByteBuffer0", "(IJII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_crc32_update_byte_buffer0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[3].as_int() as usize;
-    let off = args.params[2].as_int() as usize;
-    let addr = args.params[1].as_long() as usize;
-    let crc_in = args.params[0].as_int() as u32;
-    let mut crc = !crc_in;
-    for i in 0..len {
-      let b = unsafe { *((addr + off + i) as *const u8) };
-      crc = crc32_table(crc, b);
-    }
-    let result = !crc;
-    Ok(types::Slot::int(result as i32))
-  }
-
   /// `("jdk/internal/perf/Perf", "createLong", "(Ljava/lang/String;IIJ)Ljava/nio/ByteBuffer;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_perf_create_long(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -3686,101 +3573,6 @@ impl JavaThread {
     bb.put_field("capacity", types::Slot::int(8))?;
     bb.put_field("limit", types::Slot::int(8))?;
     Ok(types::Slot::obj_ref(bb_obj_ref))
-  }
-
-  /// `("java/util/zip/Adler32", "update", "(II)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_adler32_update(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let b = args.params[1].as_int() as u8;
-    let adler = args.params[0].as_int() as u32;
-    let result = adler32_update(adler, &[b]);
-    Ok(types::Slot::int(result as i32))
-  }
-
-  /// `("java/util/zip/Adler32", "updateBytes", "(I[BII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_adler32_update_bytes(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[3].as_int() as usize;
-    let off = args.params[2].as_int() as usize;
-    let arr_ref = args.params[1].as_ref();
-    let adler = args.params[0].as_int() as u32;
-    let arr = vm!(self, heap).get_array_view(arr_ref)?;
-    let mut bytes = Vec::with_capacity(len);
-    for i in off..(off + len) {
-      bytes.push(arr.get(i)?.as_int() as u8);
-    }
-    let result = adler32_update(adler, &bytes);
-    Ok(types::Slot::int(result as i32))
-  }
-
-  /// `("java/util/zip/Adler32", "updateByteBuffer", "(IJII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_adler32_update_byte_buffer(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[3].as_int() as usize;
-    let off = args.params[2].as_int() as usize;
-    let addr = args.params[1].as_long() as usize;
-    let adler = args.params[0].as_int() as u32;
-    let mut bytes = Vec::with_capacity(len);
-    for i in 0..len {
-      bytes.push(unsafe { *((addr + off + i) as *const u8) });
-    }
-    let result = adler32_update(adler, &bytes);
-    Ok(types::Slot::int(result as i32))
-  }
-
-  /// `("java/util/zip/Deflater", "init", "(IIZ)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_deflater_init(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // static: init(level, strategy, nowrap)
-    let nowrap = args.params[2].as_int() != 0;
-    let strategy = args.params[1].as_int();
-    let level = args.params[0].as_int();
-    let handle = crate::native::zip::deflater_init(level, strategy, nowrap);
-    Ok(types::Slot::long(handle))
-  }
-
-  /// `("java/util/zip/Inflater", "init", "(Z)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_inflater_init(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // static: init(nowrap)
-    let nowrap = args.params[0].as_int() != 0;
-    let handle = crate::native::zip::inflater_init(nowrap);
-    Ok(types::Slot::long(handle))
-  }
-
-  /// `("java/util/zip/Deflater", "deflateBytesBytes", "(J[BII[BIIII)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_deflater_deflate_bytes_bytes(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_zip_deflate_bytes_bytes(args)
-  }
-
-  /// `("java/util/zip/Inflater", "inflateBytesBytes", "(J[BII[BII)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_inflater_inflate_bytes_bytes(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_zip_inflate_bytes_bytes(args)
-  }
-
-  /// `("java/util/zip/Deflater", "getAdler", "(J)I") | ("java/util/zip/Inflater", "getAdler", "(J)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_deflater_get_adler(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let handle = args.params[0].as_long();
-    Ok(types::Slot::int(crate::native::zip::get_adler(handle)))
-  }
-
-  /// `("java/util/zip/Deflater", "reset", "(J)V") | ("java/util/zip/Inflater", "reset", "(J)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_deflater_reset(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let handle = args.params[0].as_long();
-    crate::native::zip::reset(handle);
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("java/util/zip/Deflater", "end", "(J)V") | ("java/util/zip/Inflater", "end", "(J)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_deflater_end(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let handle = args.params[0].as_long();
-    crate::native::zip::end(handle);
-    Ok(types::Slot::NONE)
   }
 
   /// `("java/lang/StackStreamFactory", "checkStackWalkModes", "()Z")`
@@ -4156,39 +3948,3 @@ const IOS_UNAVAILABLE: i32 = -2;
 const IOS_INTERRUPTED: i32 = -3;
 const IOS_UNSUPPORTED_CASE: i32 = -6;
 
-/// Fold `data` into a running adler-32 value (zlib adler32.c). The packed value
-/// holds s1 in the low 16 bits and s2 in the high 16 bits; both are reduced
-/// mod BASE = 65521 (largest prime below 2^16).
-fn adler32_update(adler: u32, data: &[u8]) -> u32 {
-  const BASE: u32 = 65521;
-  let mut s1 = adler & 0xFFFF;
-  let mut s2 = (adler >> 16) & 0xFFFF;
-  for &b in data {
-    s1 = (s1 + b as u32) % BASE;
-    s2 = (s2 + s1) % BASE;
-  }
-  (s2 << 16) | s1
-}
-
-fn crc32_table(crc: u32, byte: u8) -> u32 {
-  const TABLE: [u32; 256] = {
-    let mut t = [0u32; 256];
-    let mut i = 0u32;
-    while i < 256 {
-      let mut c = i;
-      let mut j = 0;
-      while j < 8 {
-        if c & 1 != 0 {
-          c = 0xEDB88320 ^ (c >> 1);
-        } else {
-          c >>= 1;
-        }
-        j += 1;
-      }
-      t[i as usize] = c;
-      i += 1;
-    }
-    t
-  };
-  TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8)
-}

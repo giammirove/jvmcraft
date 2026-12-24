@@ -4,17 +4,13 @@
 
 use std::ffi::CStr;
 use std::io::Error;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
+
+use super::{socket, Address};
 
 /// What went wrong, and the text that the JDK gives with it.
 pub(crate) type NetError = (&'static str, Error);
 type Result<T> = std::result::Result<T, NetError>;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Address {
-    V4 { address: [u8; 4], broadcast: Option<[u8; 4]> },
-    V6 { address: [u8; 16], scope: u32 },
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct InterfaceAddress { pub(crate) address: Address, pub(crate) prefix: i16 }
@@ -27,14 +23,6 @@ pub(crate) struct Interface {
     pub(crate) is_virtual: bool,
     pub(crate) addresses: Vec<InterfaceAddress>,
     pub(crate) children: Vec<Interface>,
-}
-
-fn socket(family: i32, kind: i32) -> std::io::Result<OwnedFd> {
-    // SAFETY: a new descriptor, which nobody else has.
-    unsafe {
-        let fd = libc::socket(family, kind, 0);
-        if fd < 0 { Err(Error::last_os_error()) } else { Ok(OwnedFd::from_raw_fd(fd)) }
-    }
 }
 
 fn is_unsupported(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPROTONOSUPPORT | libc::EAFNOSUPPORT)) }
@@ -54,14 +42,6 @@ fn any_socket() -> Result<OwnedFd> {
         Err(e) if is_unsupported(&e) => socket(libc::AF_INET6, libc::SOCK_DGRAM).map_err(|e| ("IPV6 Socket creation failed", e)),
         s => s.map_err(|e| ("IPV4 Socket creation failed", e)),
     }
-}
-
-/// IPv4_supported
-pub(crate) fn is_ipv4_supported() -> bool { socket(libc::AF_INET, libc::SOCK_STREAM).is_ok() }
-
-/// IPv6_supported: there are such sockets, and an interface has such an address.
-pub(crate) fn is_ipv6_supported() -> bool {
-    socket(libc::AF_INET6, libc::SOCK_STREAM).is_ok() && std::fs::read("/proc/net/if_inet6").is_ok_and(|text| !text.is_empty())
 }
 
 /// An ifreq with the start of the name, as far as it fits.

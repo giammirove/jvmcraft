@@ -18,7 +18,14 @@ both with their compilers; [all results](https://giammirove.github.io/jvmcraft/)
 
 ## Quickstart
 
-You need [Rust](https://rustup.rs/), `curl` and `unzip`.
+You need `make`, `gcc`, `curl`, `unzip`, libffi (`libffi-dev` on Debian and Ubuntu) and Rust **nightly**. With [rustup](https://rustup.rs/):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup toolchain install nightly-2025-08-16
+```
+
+`rust-toolchain.toml` asks for that version, so your default one can stay as it is. Then:
 
 ```bash
 make
@@ -30,12 +37,29 @@ The first `make run` also downloads OpenJDK 25, into `runtime/`.
 
 ## Minecraft
 
+### Server
+
 ```bash
 make minecraft        # the first time, also downloads the server and accepts its EULA
 ```
 
-That is the server. For the client, choose `target/release/jvmcraft` as the Java executable in MultiMC or
-Prism Launcher.
+### Client
+
+JVMCraft takes the place of Java in your launcher. Only JDK 25 is tested, with Minecraft 26.4.1 on Linux x64.
+
+```bash
+make && scripts/setup-jdk.sh        # the program, and the class library of JDK 25
+echo $PWD/target/release/jvmcraft   # the path for the launcher
+```
+
+In [Prism Launcher](https://prismlauncher.org/) (others have the same setting):
+
+1. Right-click the instance, then **Edit** → **Settings** → **Java**.
+2. Tick **Java Installation**, and paste the path as the Java executable.
+3. **Test** should find Java 25.0.2. Then launch the game.
+
+Keep this folder where it is: the program reads the class library from `runtime/`. To go back to your Java,
+untick the box. Save a copy of worlds that matter to you.
 
 ## Benchmarks
 
@@ -69,7 +93,6 @@ JDK 25, so about 3,850 pass on HotSpot, and 3,824 here.
 
 - Virtual threads
 - Compilers for ARM: there it only interprets
-- UDP and IPv6 sockets
 - The native part of AWT and Swing
 - Calls of C functions (`java.lang.foreign`) anywhere but on Linux x64: the client needs them
 - Flight Recorder, and part of `java.lang.management`
