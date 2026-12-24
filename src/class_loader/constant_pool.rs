@@ -5,6 +5,17 @@ use log::debug;
 
 use crate::{notimpl, utils::*};
 
+/// A loadable ConstantValue (JVMS §4.7.2) resolved from the constant pool.
+/// String is returned as its decoded text so the caller can intern/heap-alloc.
+#[derive(Debug, Clone)]
+pub enum ConstantValueSlot {
+  Int(i32),
+  Long(i64),
+  Float(f32),
+  Double(f64),
+  Str(String),
+}
+
 #[derive(Default, Debug, Clone)]
 
 enum CpInfoTagEnum {
@@ -26,14 +37,13 @@ enum CpInfoTagEnum {
   Dynamic = 17,
   InvokeDynamic = 18,
   Module = 19,
-  Package = 2,
+  Package = 20,
 }
 
 impl CpInfoTagEnum {
   fn from_num(tag: ju1) -> Result<CpInfoTagEnum> {
     match tag {
       1 => Ok(CpInfoTagEnum::Utf8),
-      2 => Ok(CpInfoTagEnum::Package),
       3 => Ok(CpInfoTagEnum::Integer),
       4 => Ok(CpInfoTagEnum::Float),
       5 => Ok(CpInfoTagEnum::Long),
@@ -50,6 +60,7 @@ impl CpInfoTagEnum {
       17 => Ok(CpInfoTagEnum::Dynamic),
       18 => Ok(CpInfoTagEnum::InvokeDynamic),
       19 => Ok(CpInfoTagEnum::Module),
+      20 => Ok(CpInfoTagEnum::Package),
       _ => Err(eyre!("cp info tag not handled: {:?}", tag)),
     }
   }
@@ -93,7 +104,7 @@ impl NumericInfo {
   }
 
   pub(crate) fn float(&self) -> f32 {
-    f32::from_bits(self.bytes)
+    f32::from_bits(self.bytes as u32)
   }
 }
 
@@ -105,7 +116,7 @@ pub(crate) struct BigNumericInfo {
 
 impl BigNumericInfo {
   pub(crate) fn value(&self) -> ju8 {
-    ((self.high_bytes as u64) << 32) + self.low_bytes as u64
+    (self.high_bytes << 32) + self.low_bytes
   }
 }
 
@@ -117,8 +128,20 @@ pub(crate) struct NameAndTypeInfo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Utf8Info {
-  length: ju2,
-  bytes: Vec<ju1>, // of length `length`
+  /// Where the pool's text has it, decoded.
+  start: u32,
+  end: u32,
+}
+
+/// Where a CONSTANT_Dynamic's word has whether it is of a reference type.
+const REFERENCE_SHIFT: u32 = 32;
+
+/// Of all Utf8 entries.
+#[derive(Default, Debug, Clone)]
+struct Text {
+  decoded: String,
+  /// The entries that aren't ASCII as the class file has them, by `Utf8Info::start`.
+  modified: Vec<(u32, Box<[ju1]>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +162,23 @@ pub(crate) struct MethodTypeInfo {
 pub(crate) struct DynamicInfo {
   bootstrap_method_attr_index: ju2,
   name_and_type_index: ju2,
+}
+
+impl DynamicInfo {
+}
+
+impl ConstantPool {
+  /// CONSTANT_Dynamic_info at `index` → (bootstrap_method_attr_index, name,
+  /// field descriptor). JVMS §4.4.10.
+  pub(crate) fn resolve_dynamic(&self, index: ju2) -> Result<(ju2, String, String)> {
+    match &self.resolve_index(index)?.info {
+      CpInfoInfoEnum::Dynamic(info) => {
+        let (name, descriptor) = self.resolve_name_and_type(index)?;
+        Ok((info.bootstrap_method_attr_index, name, descriptor))
+      }
+      other => Err(eyre!("[!] Index {:?} is not Dynamic but {:?}", index, other)),
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -198,7 +238,7 @@ pub(crate) enum CpInfoInfoEnum {
   Dynamic(DynamicInfo),
   InvokeDynamic(InvokeDynamicInfo),
   // ============================================== //
-  _Module(ModuleInfo),
+  Module(ModuleInfo),
   // ============================================== //
   Package(PackageInfo),
   // ============================================== //
@@ -212,43 +252,99 @@ impl fmt::Display for CpInfoInfoEnum {
 }
 
 impl Utf8Info {
-  fn _print(&self) {
-    // TODO: alternative to clone
-    match String::from_utf8(self.bytes.clone()) {
-      Ok(string) => debug!("{}", string),
-      Err(e) => debug!("Error: {}", e),
+  /// `bytes` in Modified UTF-8, decoded to the end of the pool's `text`.
+  fn new(bytes: &[u8], text: &mut Text) -> Self {
+    let start = text.decoded.len() as u32;
+    match std::str::from_utf8(bytes) {
+      Ok(ascii) if ascii.is_ascii() => {
+        text.decoded.push_str(ascii);
+      }
+      _ => {
+        text.decoded.push_str(&decode_modified_utf8(bytes));
+        text.modified.push((start, bytes.into()));
+      }
     }
+    Utf8Info { start, end: text.decoded.len() as u32 }
   }
 
-  fn name(&self) -> String {
-    // TODO: alternative to clone
-    match String::from_utf8(self.bytes.clone()) {
-      Ok(string) => string,
-      Err(_) => "".to_string(),
+  fn name_str<'a>(&self, pool: &'a ConstantPool) -> &'a str {
+    &pool.text.decoded[self.start as usize..self.end as usize]
+  }
+
+  /// Raw UTF-16 code units, preserving lone surrogates (unlike `name_str`,
+  /// whose String form is lossy on them). Used by String `ldc`.
+  fn utf16(&self, pool: &ConstantPool) -> Vec<u16> {
+    // An empty entry starts where the next one does.
+    let modified = if self.start == self.end { None } else { pool.text.modified.binary_search_by_key(&self.start, |e| e.0).ok() };
+    match modified {
+      Some(i) => decode_modified_utf8_u16(&pool.text.modified[i].1),
+      None => self.name_str(pool).bytes().map(u16::from).collect(),
     }
   }
 }
 
-impl ParseInfo<Utf8Info> for Utf8Info {
-  fn parse(bytes: &[u8]) -> Result<Utf8Info> {
+/// Decode JVM Modified UTF-8 (JVMS §4.4.7) to a Rust String.
+/// Differences from standard UTF-8:
+/// - Null (U+0000) is encoded as C0 80 (not 00)
+/// - Supplementary chars (U+10000+) use surrogate pairs in CESU-8 style
+///
+/// Decode Modified UTF-8 to raw UTF-16 code units. Unlike a String, this
+/// preserves LONE SURROGATES (e.g. U+D800 encoded as ED A0 80): Java strings
+/// are UTF-16 and may legitimately contain them (Mauve Pattern.UnicodeSimpleCategory
+/// tests `\p{Cs}` against a lone surrogate literal). The final String conversion
+/// in `decode_modified_utf8` is lossy on surrogates; callers that must retain
+/// them (String `ldc`) use these units via `alloc_string_utf16`.
+pub(crate) fn decode_modified_utf8_u16(bytes: &[u8]) -> Vec<u16> {
+  let mut chars: Vec<u16> = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b == 0 {
+      // Standard UTF-8 null byte — shouldn't appear in Modified UTF-8, treat as U+0000
+      chars.push(0);
+      i += 1;
+    } else if b & 0x80 == 0 {
+      // 1-byte: 0xxxxxxx
+      chars.push(b as u16);
+      i += 1;
+    } else if b & 0xE0 == 0xC0 {
+      // 2-byte: 110xxxxx 10xxxxxx
+      if i + 1 >= bytes.len() { break; }
+      let c = (((b & 0x1F) as u16) << 6) | ((bytes[i + 1] & 0x3F) as u16);
+      chars.push(c);
+      i += 2;
+    } else if b & 0xF0 == 0xE0 {
+      // 3-byte: 1110xxxx 10xxxxxx 10xxxxxx
+      if i + 2 >= bytes.len() { break; }
+      let c = (((b & 0x0F) as u16) << 12)
+        | (((bytes[i + 1] & 0x3F) as u16) << 6)
+        | ((bytes[i + 2] & 0x3F) as u16);
+      chars.push(c);
+      i += 3;
+    } else {
+      // 4-byte or invalid — skip
+      chars.push(0xFFFD);
+      i += 1;
+    }
+  }
+  chars
+}
+
+fn decode_modified_utf8(bytes: &[u8]) -> String {
+  String::from_utf16_lossy(&decode_modified_utf8_u16(bytes))
+}
+
+impl Utf8Info {
+  fn parse(bytes: &[u8], text: &mut Text) -> Result<Utf8Info> {
     let length: usize = u16::from_be_bytes(bytes[0..2].try_into()?) as usize;
 
-    let mut data: Vec<ju1> = vec![];
-
-    for i in 0..length {
-      data.push(bytes[i + 2]);
-    }
-
-    Ok(Utf8Info {
-      length: length as ju2,
-      bytes: data,
-    })
+    Ok(Utf8Info::new(&bytes[2..2 + length], text))
   }
 }
 
 impl ParseInfo<NumericInfo> for NumericInfo {
   fn parse(bytes: &[u8]) -> Result<NumericInfo> {
-    let bytes = u32::from_be_bytes(bytes[0..4].try_into()?);
+    let bytes = u32::from_be_bytes(bytes[0..4].try_into()?) as ju4;
 
     Ok(NumericInfo { bytes })
   }
@@ -256,9 +352,9 @@ impl ParseInfo<NumericInfo> for NumericInfo {
 
 impl ParseInfo<BigNumericInfo> for BigNumericInfo {
   fn parse(bytes: &[u8]) -> Result<BigNumericInfo> {
-    let high_bytes = u32::from_be_bytes(bytes[0..4].try_into()?);
+    let high_bytes = u32::from_be_bytes(bytes[0..4].try_into()?) as ju4;
 
-    let low_bytes = u32::from_be_bytes(bytes[4..8].try_into()?);
+    let low_bytes = u32::from_be_bytes(bytes[4..8].try_into()?) as ju4;
 
     Ok(BigNumericInfo {
       high_bytes,
@@ -381,9 +477,9 @@ impl MethodTypeInfo {
 }
 
 impl CpInfoInfoEnum {
-  fn from_tag(tag: &CpInfoTagEnum, bytes: &[u8]) -> Result<CpInfoInfoEnum> {
+  fn from_tag(tag: &CpInfoTagEnum, bytes: &[u8], text: &mut Text) -> Result<CpInfoInfoEnum> {
     let res = match tag {
-      CpInfoTagEnum::Utf8 => CpInfoInfoEnum::Utf8(Utf8Info::parse(bytes)?),
+      CpInfoTagEnum::Utf8 => CpInfoInfoEnum::Utf8(Utf8Info::parse(bytes, text)?),
       CpInfoTagEnum::Integer => CpInfoInfoEnum::Integer(NumericInfo::parse(bytes)?),
       CpInfoTagEnum::Float => CpInfoInfoEnum::Float(NumericInfo::parse(bytes)?),
       CpInfoTagEnum::Long => CpInfoInfoEnum::Long(BigNumericInfo::parse(bytes)?),
@@ -393,6 +489,7 @@ impl CpInfoInfoEnum {
       CpInfoTagEnum::Methodref => CpInfoInfoEnum::Methodref(RefInfo::parse(bytes)?),
       CpInfoTagEnum::Interfaceref => CpInfoInfoEnum::Interfaceref(RefInfo::parse(bytes)?),
       CpInfoTagEnum::NameAndType => CpInfoInfoEnum::NameAndType(NameAndTypeInfo::parse(bytes)?),
+      CpInfoTagEnum::Module => CpInfoInfoEnum::Module(ModuleInfo { name_index: PackageInfo::parse(bytes)?.name_index }),
       CpInfoTagEnum::Package => CpInfoInfoEnum::Package(PackageInfo::parse(bytes)?),
       CpInfoTagEnum::Class => CpInfoInfoEnum::Class(ClassInfo::parse(bytes)?),
       CpInfoTagEnum::Dynamic => CpInfoInfoEnum::Dynamic(DynamicInfo::parse(bytes)?),
@@ -409,11 +506,64 @@ impl CpInfoInfoEnum {
     Ok(res)
   }
 
-  // expressed in bytes
-  fn get_size(&self) -> usize {
+  /// Its tag, and the word that the pool keeps (HotSpot's _tags and base()).
+  fn pack(&self) -> (ju1, ju8) {
+    let pair = |high: ju2, low: ju2| (high as ju8) << 16 | low as ju8;
+    match self {
+      CpInfoInfoEnum::None => (0, 0),
+      CpInfoInfoEnum::Utf8(n) => (1, (n.start as ju8) << 32 | n.end as ju8),
+      CpInfoInfoEnum::Integer(n) => (3, n.int() as ju8),
+      CpInfoInfoEnum::Float(n) => (4, n.float().to_bits() as ju8),
+      CpInfoInfoEnum::Long(n) => (5, n.value()),
+      CpInfoInfoEnum::Double(n) => (6, n.value()),
+      CpInfoInfoEnum::Class(n) => (7, n.name_index as ju8),
+      CpInfoInfoEnum::String(n) => (8, n.string_index as ju8),
+      CpInfoInfoEnum::Fieldref(n) => (9, pair(n.class_index, n.name_and_type_index)),
+      CpInfoInfoEnum::Methodref(n) => (10, pair(n.class_index, n.name_and_type_index)),
+      CpInfoInfoEnum::Interfaceref(n) => (11, pair(n.class_index, n.name_and_type_index)),
+      CpInfoInfoEnum::NameAndType(n) => (12, pair(n.name_index, n.descriptor_index)),
+      CpInfoInfoEnum::MethodHandle(n) => (15, pair(n.reference_kind as ju2, n.reference_index)),
+      CpInfoInfoEnum::MethodType(n) => (16, n.descriptor_index as ju8),
+      CpInfoInfoEnum::Dynamic(n) => (17, pair(n.bootstrap_method_attr_index, n.name_and_type_index)),
+      CpInfoInfoEnum::InvokeDynamic(n) => (18, pair(n.bootstrap_method_attr_index, n.name_and_type_index)),
+      CpInfoInfoEnum::Module(n) => (19, n.name_index as ju8),
+      CpInfoInfoEnum::Package(n) => (20, n.name_index as ju8),
+    }
+  }
+
+  fn unpack(tag: ju1, value: ju8) -> Self {
+    let (high, low) = ((value >> 16) as ju2, value as ju2);
+    let reference = RefInfo { class_index: high, name_and_type_index: low };
+    let number = NumericInfo { bytes: value as u32 as ju4 };
+    let big = BigNumericInfo { high_bytes: value >> 32, low_bytes: value as u32 as ju4 };
+    match tag {
+      0 => CpInfoInfoEnum::None,
+      1 => CpInfoInfoEnum::Utf8(Utf8Info { start: (value >> 32) as u32, end: value as u32 }),
+      3 => CpInfoInfoEnum::Integer(number),
+      4 => CpInfoInfoEnum::Float(number),
+      5 => CpInfoInfoEnum::Long(big),
+      6 => CpInfoInfoEnum::Double(big),
+      7 => CpInfoInfoEnum::Class(ClassInfo { name_index: low }),
+      8 => CpInfoInfoEnum::String(StringInfo { string_index: low }),
+      9 => CpInfoInfoEnum::Fieldref(reference),
+      10 => CpInfoInfoEnum::Methodref(reference),
+      11 => CpInfoInfoEnum::Interfaceref(reference),
+      12 => CpInfoInfoEnum::NameAndType(NameAndTypeInfo { name_index: high, descriptor_index: low }),
+      15 => CpInfoInfoEnum::MethodHandle(MethodHandleInfo { reference_kind: high as ju1, reference_index: low }),
+      16 => CpInfoInfoEnum::MethodType(MethodTypeInfo { descriptor_index: low }),
+      17 => CpInfoInfoEnum::Dynamic(DynamicInfo { bootstrap_method_attr_index: high, name_and_type_index: low }),
+      18 => CpInfoInfoEnum::InvokeDynamic(InvokeDynamicInfo { bootstrap_method_attr_index: high, name_and_type_index: low }),
+      19 => CpInfoInfoEnum::Module(ModuleInfo { name_index: low }),
+      20 => CpInfoInfoEnum::Package(PackageInfo { name_index: low }),
+      _ => unreachable!("packed by `pack`"),
+    }
+  }
+
+  /// In the class file, which has it at `bytes`.
+  fn get_size(&self, bytes: &[u8]) -> usize {
     // 1 to consider the tag
     1 + match self {
-      CpInfoInfoEnum::Utf8(info) => 2 + (info.length as usize),
+      CpInfoInfoEnum::Utf8(_) => 2 + u16::from_be_bytes([bytes[1], bytes[2]]) as usize,
       CpInfoInfoEnum::Integer(_) => 4,
       CpInfoInfoEnum::Float(_) => 4,
       CpInfoInfoEnum::Long(_) => 8,
@@ -423,7 +573,7 @@ impl CpInfoInfoEnum {
       CpInfoInfoEnum::Methodref(_) => 4,
       CpInfoInfoEnum::Interfaceref(_) => 4,
       CpInfoInfoEnum::NameAndType(_) => 4,
-      CpInfoInfoEnum::Package(_) => 2,
+      CpInfoInfoEnum::Package(_) | CpInfoInfoEnum::Module(_) => 2,
       CpInfoInfoEnum::Class(_) => 2,
       CpInfoInfoEnum::Dynamic(_) => 4,
       CpInfoInfoEnum::InvokeDynamic(_) => 4,
@@ -435,17 +585,17 @@ impl CpInfoInfoEnum {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CpInfo {
+pub struct CpInfo {
   info: CpInfoInfoEnum,
 }
 
 impl CpInfo {
-  fn parse(bytes: &[u8]) -> Result<(CpInfo, usize)> {
+  fn parse(bytes: &[u8], text: &mut Text) -> Result<(CpInfo, usize)> {
     let tag = CpInfoTagEnum::from_num(bytes[0])?;
 
-    let info = CpInfoInfoEnum::from_tag(&tag, &bytes[1..])?;
+    let info = CpInfoInfoEnum::from_tag(&tag, &bytes[1..], text)?;
 
-    let size = info.get_size();
+    let size = info.get_size(bytes);
 
     let cpinfo = CpInfo { info };
 
@@ -458,23 +608,19 @@ impl CpInfo {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ConstantPool {
-  constant_pool_count: ju2,
-  constant_pool: Vec<CpInfo>,
+pub struct ConstantPool {
+  /// JVM_CONSTANT_*, by index. 0: no entry (JVMS 4.4), as the second half of a long.
+  pub(crate) tags: Vec<ju1>,
+  /// By index: the bits of a number, or what the class file has.
+  pub(crate) values: Vec<ju8>,
+  text: Text,
 }
 
 impl fmt::Display for ConstantPool {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    writeln!(f, "Constant Pool {}", self.constant_pool_count)?;
+    writeln!(f, "Constant Pool {}", self.size())?;
 
-    for i in 0..self.constant_pool.len() {
-      writeln!(
-        f,
-        "\t{} {:?}",
-        i,
-        self.constant_pool.get(i).unwrap().get_info()
-      )?;
-    }
+    for (i, entry) in self.entries() { writeln!(f, "\t{} {:?}", i, entry.get_info())?; }
 
     Ok(())
   }
@@ -484,11 +630,12 @@ impl ConstantPool {
   pub(crate) fn parse(bytes: &[u8]) -> Result<(ConstantPool, usize)> {
     debug!("[-] Parsing Constant Pools");
 
-    let mut v: Vec<CpInfo> = vec![];
-
     let mut index: usize = 0;
 
     let count: usize = u16::from_be_bytes(bytes[0..2].try_into()?) as usize;
+    let mut pool = ConstantPool::empty();
+    pool.tags.reserve_exact(count - 1);
+    pool.values.reserve_exact(count - 1);
 
     debug!("    Found {:?} constant pools", count - 1);
 
@@ -500,7 +647,7 @@ impl ConstantPool {
     while i < count {
       let slice = &bytes[index..];
 
-      let (cpinfo, bytes_read) = CpInfo::parse(slice)?;
+      let (cpinfo, bytes_read) = CpInfo::parse(slice, &mut pool.text)?;
 
       index += bytes_read;
 
@@ -517,68 +664,157 @@ impl ConstantPool {
 
       i += 1;
 
-      v.push(cpinfo);
+      pool.push_entry(cpinfo.info);
 
       if add_fake_entry {
         i += 1;
 
-        v.push(CpInfo {
-          info: CpInfoInfoEnum::None,
-        });
+        pool.push_entry(CpInfoInfoEnum::None);
       }
     }
 
-    Ok((
-      ConstantPool {
-        constant_pool_count: count as ju2,
-        constant_pool: v,
-      },
-      index,
-    ))
+    pool.text.decoded.shrink_to_fit();
+    // A descriptor may come behind the constant.
+    for i in 1..pool.size() as ju2 {
+      if let CpInfoInfoEnum::Dynamic(_) = pool.resolve_index(i)?.info {
+        let is_reference = pool.resolve_name_and_type(i).is_ok_and(|(_, d)| d.starts_with(['L', '[']));
+        pool.values[i as usize] |= (is_reference as u64) << REFERENCE_SHIFT;
+      }
+    }
+    Ok((pool, index))
+  }
+
+  pub(crate) fn size(&self) -> usize {
+    self.tags.len()
   }
 
   pub(crate) fn empty() -> ConstantPool {
-    ConstantPool {
-      constant_pool_count: 0,
-      constant_pool: vec![],
-    }
+    // There is no entry 0.
+    ConstantPool { tags: vec![0], values: vec![0], text: Text::default() }
   }
 
-  pub(crate) fn _print_name(&self, index: ju2) {
-    match self.constant_pool.get((index - 1) as usize) {
-      None => {
-        debug!("[!] Index {:?} not found", index);
+  fn push_entry(&mut self, info: CpInfoInfoEnum) -> ju2 {
+    let index = ju2::try_from(self.size()).expect("CP overflow");
+    let (tag, value) = info.pack();
+    self.tags.push(tag);
+    self.values.push(value);
+    index
+  }
+
+  /// Append a Utf8 entry. Returns its 1-based CP index.
+  pub(crate) fn append_utf8(&mut self, s: &str) -> ju2 {
+    // Encode as JVM Modified UTF-8 (JVMS §4.4.7). For ASCII this is identical to UTF-8.
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
+    for c in s.encode_utf16() {
+      if c == 0x0000 {
+        bytes.push(0xC0);
+        bytes.push(0x80);
+      } else if c < 0x80 {
+        bytes.push(c as u8);
+      } else if c < 0x800 {
+        bytes.push(0xC0 | ((c >> 6) as u8));
+        bytes.push(0x80 | ((c & 0x3F) as u8));
+      } else {
+        bytes.push(0xE0 | ((c >> 12) as u8));
+        bytes.push(0x80 | (((c >> 6) & 0x3F) as u8));
+        bytes.push(0x80 | ((c & 0x3F) as u8));
       }
-      Some(val) => match &val.info {
-        CpInfoInfoEnum::Utf8(info) => {
-          print!("Resolved string at {:?} is: ", index);
+    }
+    let utf8 = Utf8Info::new(&bytes, &mut self.text);
+    self.push_entry(CpInfoInfoEnum::Utf8(utf8))
+  }
 
-          info._print()
-        }
-        _ => {
-          debug!("[!] Index {:?} is not Utf8 but {:?}", index, val.info);
-        }
-      },
+  /// Re-point the Class entry at `class_index` to the Utf8 at `name_utf8_index`
+  /// (HotSpot ConstantPool::klass_name_at_put). Used to give a hidden class's
+  /// `this_class` entry its mangled name.
+  pub(crate) fn set_class_name_index(&mut self, class_index: ju2, name_utf8_index: ju2) -> Result<()> {
+    if self.tags.get(class_index as usize) != Some(&7) { return Err(eyre!("CP index {} is not a Class entry", class_index)); }
+    self.values[class_index as usize] = name_utf8_index as ju8;
+    Ok(())
+  }
+
+  /// Append a Class entry referring to an existing Utf8 (name) index.
+  pub(crate) fn append_class(&mut self, name_utf8_index: ju2) -> ju2 {
+    self.push_entry(CpInfoInfoEnum::Class(ClassInfo { name_index: name_utf8_index }))
+  }
+
+  /// Append a NameAndType entry.
+  pub(crate) fn append_name_and_type(&mut self, name_utf8_index: ju2, descriptor_utf8_index: ju2) -> ju2 {
+    self.push_entry(CpInfoInfoEnum::NameAndType(NameAndTypeInfo {
+      name_index: name_utf8_index,
+      descriptor_index: descriptor_utf8_index,
+    }))
+  }
+
+  /// Append a Methodref entry.
+  pub(crate) fn append_methodref(&mut self, class_index: ju2, name_and_type_index: ju2) -> ju2 {
+    self.push_entry(CpInfoInfoEnum::Methodref(RefInfo {
+      class_index,
+      name_and_type_index,
+    }))
+  }
+
+  /// The entries with their indices.
+  fn entries(&self) -> impl Iterator<Item = (ju2, CpInfo)> + '_ {
+    (1..self.size()).map(|i| (i as ju2, CpInfo { info: CpInfoInfoEnum::unpack(self.tags[i], self.values[i]) }))
+  }
+
+  /// One more than the index of the last entry with one of these tags.
+  pub(crate) fn end_of(&self, tags: &[ju1]) -> usize { self.tags.iter().rposition(|tag| tags.contains(tag)).map_or(0, |i| i + 1) }
+
+  /// Whether the CONSTANT_Dynamic at `index` is of a reference type: then its entry in the
+  /// resolved references is its value (HotSpot's rewriter makes such an ldc fast_aldc),
+  /// otherwise the box of it.
+  pub(crate) fn is_reference_dynamic(&self, index: usize) -> bool { self.values[index] >> REFERENCE_SHIFT != 0 }
+
+  pub(crate) fn resolve_index(&self, index: ju2) -> Result<CpInfo> {
+    match self.tags.get(index as usize) {
+      Some(&tag) if index != 0 => Ok(CpInfo { info: CpInfoInfoEnum::unpack(tag, self.values[index as usize]) }),
+      _ => Err(eyre!("{:?} not found in constant pool {:?}", index, self.size())),
     }
   }
 
-  pub(crate) fn resolve_index(&self, index: ju2) -> Result<&CpInfo> {
-    match self.constant_pool.get((index.wrapping_sub(1)) as usize) {
-      None => Err(eyre!(
-        "{:?} not found in constant pool {:?}",
-        index,
-        self.constant_pool_count
-      )),
-      Some(val) => Ok(val),
-    }
-  }
+  pub(crate) fn resolve_name(&self, index: ju2) -> Result<String> { Ok(self.name_at(index)?.to_owned()) }
 
-  pub(crate) fn resolve_name(&self, index: ju2) -> Result<String> {
+  /// `resolve_name` without a copy.
+  pub(crate) fn name_at(&self, index: ju2) -> Result<&str> {
     let utf8 = self.resolve_index(index)?;
 
     match &utf8.info {
-      CpInfoInfoEnum::Utf8(info) => Ok(info.name()),
+      CpInfoInfoEnum::Utf8(info) => Ok(info.name_str(self)),
       _ => Err(eyre!("{:?} is not a utf8 but is {:?}", index, utf8.info)),
+    }
+  }
+
+  /// Like `resolve_name` but returns raw UTF-16 units, preserving lone
+  /// surrogates for String `ldc` (a Rust String would lose them).
+  pub(crate) fn resolve_name_utf16(&self, index: ju2) -> Result<Vec<u16>> {
+    let utf8 = self.resolve_index(index)?;
+    match &utf8.info {
+      CpInfoInfoEnum::Utf8(info) => Ok(info.utf16(self)),
+      _ => Err(eyre!("{:?} is not a utf8 but is {:?}", index, utf8.info)),
+    }
+  }
+
+  /// Resolve a ConstantValue-attribute entry (JVMS §4.7.2) to a runtime Slot.
+  /// Handles the primitive/long/float/double/int families directly. For a
+  /// String constant the slot can't be built here (it needs heap allocation),
+  /// so the Utf8 text is returned via the `String` arm of the result so the
+  /// caller can intern it. `descriptor` is the field's type descriptor, used to
+  /// width-narrow integral constants (byte/short/char/boolean all stored as
+  /// Integer in the constant pool).
+  pub(crate) fn resolve_constant_value(&self, index: ju2) -> Result<ConstantValueSlot> {
+    let entry = self.resolve_index(index)?;
+    match &entry.info {
+      CpInfoInfoEnum::Integer(n) => Ok(ConstantValueSlot::Int(n.int())),
+      CpInfoInfoEnum::Float(n) => Ok(ConstantValueSlot::Float(n.float())),
+      CpInfoInfoEnum::Long(n) => Ok(ConstantValueSlot::Long(n.value() as i64)),
+      CpInfoInfoEnum::Double(n) => Ok(ConstantValueSlot::Double(f64::from_bits(n.value()))),
+      CpInfoInfoEnum::String(s) => {
+        let text = self.resolve_name(s.get_string_index())?;
+        Ok(ConstantValueSlot::Str(text))
+      }
+      _ => Err(eyre!("ConstantValue index {} is not a loadable constant: {:?}", index, entry.info)),
     }
   }
 
@@ -588,7 +824,7 @@ impl ConstantPool {
       return Ok("".to_string());
     }
 
-    let class: &CpInfo = self.resolve_index(index)?;
+    let class = self.resolve_index(index)?;
 
     match &class.info {
       CpInfoInfoEnum::Class(info) => {
@@ -605,7 +841,7 @@ impl ConstantPool {
   pub(crate) fn resolve_name_and_type(&self, index: ju2) -> Result<(String, String)> {
     let name_and_type_index = self.resolve_name_and_type_index(index)?;
 
-    let name_and_type: &CpInfo = self.resolve_index(name_and_type_index)?;
+    let name_and_type = self.resolve_index(name_and_type_index)?;
 
     match &name_and_type.info {
       CpInfoInfoEnum::NameAndType(info) => {
@@ -624,7 +860,7 @@ impl ConstantPool {
   }
 
   pub(crate) fn resolve_class(&self, index: ju2) -> Result<ju2> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     match &value.info {
       CpInfoInfoEnum::Class(classinfo) => Ok(classinfo.name_index),
@@ -633,7 +869,7 @@ impl ConstantPool {
   }
 
   pub(crate) fn resolve_field_ref(&self, index: ju2) -> Result<(String, String, String)> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     let refinfo = match &value.info {
       CpInfoInfoEnum::Fieldref(refinfo) => refinfo,
@@ -654,7 +890,7 @@ impl ConstantPool {
   }
 
   pub(crate) fn resolve_method_ref(&self, index: ju2) -> Result<(String, String, String)> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     let refinfo = match &value.info {
       CpInfoInfoEnum::Methodref(refinfo) => refinfo,
@@ -676,7 +912,7 @@ impl ConstantPool {
   }
 
   pub(crate) fn resolve_method_handle(&self, index: ju2) -> Result<(ju1, String, String, String)> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
     let metinfo = match &value.info {
       CpInfoInfoEnum::MethodHandle(metinfo) => metinfo,
       _ => {
@@ -691,13 +927,19 @@ impl ConstantPool {
     let reference_kind = metinfo.get_reference_kind();
     let reference_index = metinfo.get_reference_index();
 
-    let (method_class, method_name, method_type) = self.resolve_method_ref(reference_index)?;
+    let (ref_class, ref_name, ref_type) = if reference_kind <= 4 {
+      // Field access (getField, getStatic, putField, putStatic)
+      self.resolve_field_ref(reference_index)?
+    } else {
+      // Method invocation
+      self.resolve_method_ref(reference_index)?
+    };
 
-    Ok((reference_kind, method_class, method_name, method_type))
+    Ok((reference_kind, ref_class, ref_name, ref_type))
   }
 
   pub(crate) fn resolve_method_type(&self, index: ju2) -> Result<String> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
     let metinfo = match &value.info {
       CpInfoInfoEnum::MethodType(metinfo) => metinfo,
       _ => {
@@ -717,7 +959,7 @@ impl ConstantPool {
   }
 
   pub(crate) fn resolve_invokedynamic(&self, index: ju2) -> Result<(ju2, String, String)> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     let refinfo = match &value.info {
       CpInfoInfoEnum::InvokeDynamic(refinfo) => refinfo,
@@ -736,7 +978,7 @@ impl ConstantPool {
   }
 
   fn resolve_name_and_type_index(&self, index: ju2) -> Result<ju2> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     match &value.info {
       CpInfoInfoEnum::NameAndType(_) => Ok(index),
@@ -744,12 +986,13 @@ impl ConstantPool {
       CpInfoInfoEnum::Methodref(refinfo) => Ok(refinfo.name_and_type_index),
       CpInfoInfoEnum::Interfaceref(refinfo) => Ok(refinfo.name_and_type_index),
       CpInfoInfoEnum::InvokeDynamic(refinfo) => Ok(refinfo.name_and_type_index),
+      CpInfoInfoEnum::Dynamic(refinfo) => Ok(refinfo.name_and_type_index),
       _ => Err(eyre!("[!] Index {:?} is not Ref but {:?}", index, value)),
     }
   }
 
   pub(crate) fn _resolve_static(&self, index: ju2) -> Result<()> {
-    let value: &CpInfo = self.resolve_index(index)?;
+    let value = self.resolve_index(index)?;
 
     match &value.info {
       CpInfoInfoEnum::Fieldref(refinfo) => {
@@ -784,5 +1027,136 @@ impl ConstantPool {
       CpInfoInfoEnum::Float(num) => Ok(num.bytes),
       _ => Err(eyre!("[!] Index {:?} is not Float but {:?}", index, value)),
     }
+  }
+
+  /// Find an existing Utf8 entry by value, or return None.
+  pub(crate) fn find_utf8(&self, value: &str) -> Option<ju2> {
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Utf8(info) = &entry.info {
+        if info.name_str(self) == value {
+          return Some(i);
+        }
+      }
+    }
+    None
+  }
+
+  /// Add a Utf8 entry, returning its 1-based index.
+  pub(crate) fn add_utf8(&mut self, value: &str) -> ju2 {
+    if let Some(idx) = self.find_utf8(value) {
+      return idx;
+    }
+    self.append_utf8(value)
+  }
+
+  /// Find an existing Class entry by name, or return None.
+  pub(crate) fn find_class(&self, name: &str) -> Option<ju2> {
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Class(info) = &entry.info {
+        if let Ok(n) = self.name_at(info.name_index) {
+          if n == name {
+            return Some(i);
+          }
+        }
+      }
+    }
+    None
+  }
+
+  /// Add a Class entry, returning its 1-based index.
+  pub(crate) fn add_class(&mut self, name: &str) -> ju2 {
+    if let Some(idx) = self.find_class(name) {
+      return idx;
+    }
+    let name_idx = self.add_utf8(name);
+    self.push_entry(CpInfoInfoEnum::Class(ClassInfo { name_index: name_idx }))
+  }
+
+  /// Add a NameAndType entry, returning its 1-based index.
+  pub(crate) fn add_name_and_type(&mut self, name: &str, descriptor: &str) -> ju2 {
+    let name_idx = self.add_utf8(name);
+    let desc_idx = self.add_utf8(descriptor);
+    // Check if this N&T already exists
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::NameAndType(info) = &entry.info {
+        if info.name_index == name_idx && info.descriptor_index == desc_idx {
+          return i;
+        }
+      }
+    }
+    self.push_entry(CpInfoInfoEnum::NameAndType(NameAndTypeInfo {
+        name_index: name_idx,
+        descriptor_index: desc_idx,
+      }))
+  }
+
+  /// Add a Methodref entry, returning its 1-based index.
+  pub(crate) fn add_methodref(&mut self, class: &str, name: &str, descriptor: &str) -> ju2 {
+    let class_idx = self.add_class(class);
+    let nat_idx = self.add_name_and_type(name, descriptor);
+    // Check if already exists
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Methodref(info) = &entry.info {
+        if info.class_index == class_idx && info.name_and_type_index == nat_idx {
+          return i;
+        }
+      }
+    }
+    self.push_entry(CpInfoInfoEnum::Methodref(RefInfo {
+        class_index: class_idx,
+        name_and_type_index: nat_idx,
+      }))
+  }
+
+  /// Add a Fieldref entry from class name, field name, and descriptor.
+  pub(crate) fn add_fieldref(&mut self, class: &str, name: &str, descriptor: &str) -> ju2 {
+    let class_idx = self.add_class(class);
+    let nat_idx = self.add_name_and_type(name, descriptor);
+    self.add_fieldref_raw(class_idx, nat_idx)
+  }
+
+  /// Add a Fieldref entry from pre-resolved class and name_and_type indices.
+  pub(crate) fn add_fieldref_raw(&mut self, class_idx: ju2, nat_idx: ju2) -> ju2 {
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Fieldref(info) = &entry.info {
+        if info.class_index == class_idx && info.name_and_type_index == nat_idx {
+          return i;
+        }
+      }
+    }
+    self.push_entry(CpInfoInfoEnum::Fieldref(RefInfo {
+        class_index: class_idx,
+        name_and_type_index: nat_idx,
+      }))
+  }
+
+  /// Add an Integer constant pool entry, returning its 1-based index.
+  pub(crate) fn add_integer(&mut self, value: i32) -> ju2 {
+    // Check if already exists
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Integer(info) = &entry.info {
+        if info.int() == value {
+          return i;
+        }
+      }
+    }
+    self.push_entry(CpInfoInfoEnum::Integer(NumericInfo { bytes: value as ju4 }))
+  }
+
+  /// Add an InterfaceMethodref entry, returning its 1-based index.
+  pub(crate) fn add_interfaceref(&mut self, class: &str, name: &str, descriptor: &str) -> ju2 {
+    let class_idx = self.add_class(class);
+    let nat_idx = self.add_name_and_type(name, descriptor);
+    for (i, entry) in self.entries() {
+      if let CpInfoInfoEnum::Interfaceref(info) = &entry.info {
+        if info.class_index == class_idx && info.name_and_type_index == nat_idx {
+          return i;
+        }
+      }
+    }
+    self.push_entry(CpInfoInfoEnum::Interfaceref(RefInfo {
+        class_index: class_idx,
+        name_and_type_index: nat_idx,
+      }))
   }
 }

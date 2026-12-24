@@ -1,0 +1,151 @@
+//! Virtual frames: the Java methods active on a thread, whatever executes them
+//! (HotSpot's vframeStream, runtime/vframe.hpp).
+//!
+//! Code that asks which methods are running (stack traces, caller lookups) uses
+//! these. Code that needs the slots of an interpreted activation, like the
+//! collector, uses `FrameStack` itself.
+
+use crate::class_loader::methods::MethodInfo;
+use crate::native::native_args::NativeFrame;
+#[cfg(jit)]
+use crate::compiler::runtime::frames::{CompiledFrame, JavaFrameAnchor};
+use crate::runtime::frame::Frame;
+use crate::runtime::jvm::JavaThread;
+
+pub(crate) enum VFrame<'a> {
+    Interpreted(&'a Frame),
+    #[cfg(jit)]
+    Compiled { method: &'a MethodInfo, bci: usize },
+    /// A native method: class, name and descriptor.
+    Native([&'a str; 3]),
+}
+
+impl<'a> VFrame<'a> {
+    /// None for a native one, and an interpreted one that was made without its method.
+    pub(crate) fn method(&self) -> Option<&'a MethodInfo> {
+        match *self {
+            // SAFETY: methods stay as long as the VM.
+            VFrame::Interpreted(f) => unsafe { f.method_ptr().as_ref() },
+            #[cfg(jit)]
+            VFrame::Compiled { method, .. } => Some(method),
+            VFrame::Native(_) => None,
+        }
+    }
+    pub(crate) fn class_name(&self) -> &'a str {
+        match *self {
+            VFrame::Interpreted(f) => f.get_classname(),
+            // SAFETY: the holder outlives its method.
+            #[cfg(jit)]
+            VFrame::Compiled { method, .. } => unsafe { (*method.holder()).get_name() },
+            VFrame::Native([class, ..]) => class,
+        }
+    }
+    pub(crate) fn method_name(&self) -> &'a str {
+        match *self {
+            VFrame::Interpreted(f) => f.get_method_name(),
+            #[cfg(jit)]
+            VFrame::Compiled { method, .. } => method.get_name(),
+            VFrame::Native([_, name, _]) => name,
+        }
+    }
+    pub(crate) fn descriptor(&self) -> &'a str {
+        match *self {
+            VFrame::Interpreted(f) => f.get_method_type(),
+            #[cfg(jit)]
+            VFrame::Compiled { method, .. } => method.get_descriptor(),
+            VFrame::Native([.., desc]) => desc,
+        }
+    }
+    pub(crate) fn bci(&self) -> usize {
+        match *self {
+            VFrame::Interpreted(f) => f.pc,
+            #[cfg(jit)]
+            VFrame::Compiled { bci, .. } => bci,
+            VFrame::Native(_) => 0,
+        }
+    }
+    pub(crate) fn is_native(&self) -> bool { matches!(self, VFrame::Native(_)) }
+}
+
+/// `Class.method(descriptor):bci`
+impl std::fmt::Display for VFrame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}{}:{}", self.class_name(), self.method_name(), self.descriptor(), self.bci())
+    }
+}
+
+/// The activations of a thread, the youngest first.
+pub(crate) struct VframeStream<'a> {
+    thread: &'a JavaThread,
+    /// In the middle of a group of compiled frames: the next one, and the index of its
+    /// next position.
+    #[cfg(jit)]
+    compiled: Option<(CompiledFrame<'a>, usize)>,
+    /// The next group of compiled frames.
+    #[cfg(jit)]
+    anchor: *const JavaFrameAnchor,
+    /// Interpreted frames not visited yet.
+    remaining: usize,
+    native: *const NativeFrame,
+}
+
+impl<'a> Iterator for VframeStream<'a> {
+    type Item = VFrame<'a>;
+
+    fn next(&mut self) -> Option<VFrame<'a>> {
+        #[cfg(jit)]
+        if let Some((frame, index)) = self.compiled.take().or_else(|| Some((self.next_compiled_group()?, 0))) {
+            let mut positions = frame.info.positions().skip(index);
+            let (method, bci) = positions.next().expect("a position");
+            let is_last = positions.len() == 0;
+            self.compiled = if is_last { frame.sender(self.thread).map(|f| (f, 0)) } else { Some((frame, index + 1)) };
+            // SAFETY: a method outlives its code.
+            return Some(VFrame::Compiled { method: unsafe { &*method }, bci });
+        }
+        // SAFETY: a NativeFrame outlives the native call it describes.
+        if let Some(native) = unsafe { self.native.as_ref() }.filter(|n| n.depth >= self.remaining) {
+            self.native = native.prev;
+            // SAFETY: a LinkedNative and its strings live as long as the VM.
+            return Some(VFrame::Native(unsafe { (*native.linked).method.map(|s| &*s) }));
+        }
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(VFrame::Interpreted(&self.thread.frames[self.remaining]))
+    }
+}
+
+#[cfg(jit)]
+impl<'a> VframeStream<'a> {
+    /// The first of the next group of compiled frames, if it is younger than the
+    /// next interpreted and native ones. One that has none any more, as its only frame went on
+    /// in the interpreter, can have others of the same age behind it.
+    fn next_compiled_group(&mut self) -> Option<CompiledFrame<'a>> {
+        loop {
+            // SAFETY: an anchor is in a frame that is still active.
+            let anchor = unsafe { self.anchor.as_ref() }.filter(|a| a.depth >= self.remaining)?;
+            // Both are on the native stack, which grows down.
+            if !self.native.is_null() && (self.native as usize) < anchor.last_sp as usize { return None; }
+            self.anchor = anchor.prev;
+            let first = self.thread.last_compiled_frame(anchor);
+            if first.is_some() { return first; }
+        }
+    }
+}
+
+impl JavaThread {
+    pub(crate) fn vframes(&self) -> VframeStream<'_> {
+        VframeStream {
+            thread: self,
+            #[cfg(jit)]
+            compiled: None,
+            #[cfg(jit)]
+            anchor: self.compiled.frame_anchor,
+            remaining: self.frames.len(),
+            native: self.native_frame,
+        }
+    }
+
+    /// The activations that run bytecode: `vframes` without native methods.
+    pub(crate) fn java_vframes(&self) -> impl Iterator<Item = VFrame<'_>> {
+        self.vframes().filter(|f| !f.is_native())
+    }
+}

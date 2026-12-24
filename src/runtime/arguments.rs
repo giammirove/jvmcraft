@@ -1,0 +1,559 @@
+//! The command line, as `java` reads it: the launcher's part (libjli/java.c) and that of
+//! HotSpot (Arguments, JVMFlag). JVMCraft has the flags of a debug build.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const M: usize = 1024 * 1024;
+
+/// How the class library's JDK, and its extracted classes, are found if JHOME and JMODS don't
+/// say: in a folder above the program, where scripts/setup-jdk.sh puts them.
+const JAVA_HOME: &str = "runtime/openjdk-25";
+const MODULES: &str = "runtime/java_modules-25";
+
+/// Why the VM isn't created: what to print.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Refusal { pub(crate) to_stdout: String, pub(crate) to_stderr: String }
+
+const JVM_ERROR: &str = "Error: Could not create the Java Virtual Machine.\nError: A fatal exception has occurred. Program will exit.";
+
+impl Refusal {
+  /// JNI_EINVAL, with the message of the launcher.
+  fn invalid(message: impl std::fmt::Display) -> Self {
+    Refusal { to_stderr: format!("{message}\n{JVM_ERROR}"), ..Default::default() }
+  }
+  /// Of the launcher.
+  fn usage(message: String) -> Self { Refusal { to_stderr: format!("{message}{USAGE}"), ..Default::default() } }
+  /// vm_exit_during_initialization
+  fn initialization(message: &str) -> Self {
+    Refusal { to_stdout: format!("Error occurred during initialization of VM\n{message}"), ..Default::default() }
+  }
+}
+
+/// A flag's type.
+trait Value {
+  const IS_BOOL: bool = false;
+  /// Err: what to say besides that it is wrong.
+  fn set(&mut self, name: &str, text: &str) -> Result<(), String>;
+}
+
+impl Value for bool {
+  const IS_BOOL: bool = true;
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = match text { "+" => true, "-" => false, _ => return Err(String::new()) };
+    Ok(())
+  }
+}
+
+impl Value for u32 {
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = parse_memory_size(text).and_then(|n| u32::try_from(n).ok()).ok_or_else(String::new)?;
+    Ok(())
+  }
+}
+
+/// ccstrlist: more than one adds to the list.
+impl Value for Vec<String> {
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    self.push(text.to_owned());
+    Ok(())
+  }
+}
+
+/// A size in bytes; None: chosen by the VM.
+impl Value for Option<usize> {
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = Some(parse_memory_size(text).ok_or_else(String::new)?);
+    Ok(())
+  }
+}
+
+macro_rules! flags {
+  ($($(#[doc = $doc:literal])* $name:ident: $type:ty = $default:expr $(, $low:literal ..= $high:literal)?;)*) => {
+    #[allow(non_snake_case)] // HotSpot's names
+    #[derive(Debug, Clone)]
+    pub(crate) struct Flags { $($(#[doc = $doc])* #[cfg_attr(not(jit), allow(dead_code))] pub(crate) $name: $type,)* }
+
+    impl Default for Flags {
+      fn default() -> Self { Flags { $($name: $default,)* } }
+    }
+
+    impl Flags {
+      /// Whether there is one of that name, and whether it is a bool.
+      fn is_bool(name: &str) -> Option<bool> {
+        match name { $(stringify!($name) => Some(<$type as Value>::IS_BOOL),)* _ => None }
+      }
+
+      fn set(&mut self, name: &str, text: &str) -> Result<(), String> {
+        match name {
+          $(stringify!($name) => {
+            self.$name.set(name, text)?;
+            $(if !($low..=$high).contains(&self.$name) {
+              return Err(format!("intx {name}={} is outside the allowed range [ {} ... {} ]\n", self.$name, $low, $high));
+            })?
+            Ok(())
+          })*
+          _ => unreachable!("{name} is no flag"),
+        }
+      }
+    }
+  };
+}
+
+flags! {
+  /// -Xint turns it off.
+  UseCompiler: bool = true;
+  /// Compile while the interpreter goes on; -Xbatch turns it off.
+  BackgroundCompilation: bool = true;
+  /// C1 first. Without: C2 compiles what the interpreter found hot, and C1 only what C2 can't.
+  TieredCompilation: bool = true;
+  /// 0: the interpreter, 1 to 3: C1, 4: C2 too
+  TieredStopAtLevel: u32 = 4, 0..=4;
+  /// How often a method branches back in the interpreter before a loop is replaced by compiled code.
+  Tier3BackEdgeThreshold: u32 = 60000;
+  Inline: bool = true;
+  UseC1Optimizations: bool = true;
+  /// Of the commands there are `exclude` and `compileonly`.
+  CompileCommand: Vec<String> = vec![];
+  CompileOnly: Vec<String> = vec![];
+  /// At every nth call from compiled code to the VM, all frames of the thread go back to the
+  /// interpreter.
+  DeoptimizeALot: bool = false;
+  DeoptimizeALotInterval: u32 = 5;
+  TraceDeoptimization: bool = false;
+  PrintCompilation: bool = false;
+  /// Before register allocation and at the end.
+  PrintInlining: bool = false;
+  PrintEliminateAllocations: bool = false;
+  PrintLIR: bool = false;
+  /// As hex digits.
+  PrintAssembly: bool = false;
+  /// The names of compiled methods for `perf report`, in /tmp/perf-PID.map; as code is installed.
+  DumpPerfMapAtExit: bool = false;
+
+  /// -Xmx
+  MaxHeapSize: Option<usize> = None;
+  /// -Xms
+  InitialHeapSize: Option<usize> = None;
+  /// A young collection at every safepoint poll.
+  ScavengeALot: bool = false;
+  /// A full one.
+  FullGCALot: bool = false;
+  /// Not in HotSpot: only at polls and allocations of compiled code.
+  ScavengeCompiledALot: bool = false;
+  /// Not in HotSpot: only where a thread could have to wait, and so find a collection done
+  /// (`JavaThread::may_collect`). Cheap enough for the whole test suite.
+  ScavengeWaitsALot: bool = false;
+  /// Check the remembered set before each collection, and the heap after it.
+  VerifyBeforeGC: bool = false;
+  VerifyAfterGC: bool = false;
+  /// Overwrite memory that a collection freed, so that a stale reference crashes.
+  ZapUnusedHeapArea: bool = false;
+
+  UnlockDiagnosticVMOptions: bool = true;
+  UnlockExperimentalVMOptions: bool = false;
+  IgnoreUnrecognizedVMOptions: bool = false;
+}
+
+/// Arguments::Mode
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Mode { Interpreted, Mixed, Compiled }
+
+/// What the launcher is to do.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Task {
+  /// The main class, with '/'.
+  Run(String),
+  Jar(String),
+  /// To stderr or stdout.
+  Version { to_stderr: bool },
+  Help { to_stderr: bool },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Arguments {
+  pub(crate) flags: Flags,
+  pub(crate) mode: Mode,
+  pub(crate) class_path: String,
+  /// -D, and what other options become, in this order.
+  pub(crate) properties: Vec<(String, String)>,
+  /// -Xlog:gc
+  pub(crate) log_gc: bool,
+  /// -Xlog:all=LEVEL
+  pub(crate) log: tracing_subscriber::filter::LevelFilter,
+}
+
+impl Default for Arguments {
+  fn default() -> Self {
+    Arguments {
+      flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
+      log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
+    }
+  }
+}
+
+static ARGUMENTS: OnceLock<Arguments> = OnceLock::new();
+
+/// Those of this process.
+#[cfg(not(test))]
+pub(crate) fn arguments() -> &'static Arguments { ARGUMENTS.get().expect("the command line is read first") }
+
+/// The tests of the VM's internals have no command line: VM_OPTIONS has the options.
+#[cfg(test)]
+pub(crate) fn arguments() -> &'static Arguments {
+  ARGUMENTS.get_or_init(|| {
+    let mut arguments = Arguments::default();
+    arguments.add_from("VM_OPTIONS").unwrap();
+    arguments
+  })
+}
+
+pub(crate) fn flags() -> &'static Flags { &arguments().flags }
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn publish(arguments: Arguments) { ARGUMENTS.set(arguments).expect("the command line is read once"); }
+
+impl Arguments {
+  /// `java`'s command line, without the program's name, and the variables that add to it.
+  /// Then what to do, and the arguments for that.
+  pub(crate) fn parse(command_line: Vec<String>) -> Result<(Arguments, Task, Vec<String>), Refusal> {
+    let mut arguments = Arguments {
+      class_path: expand_wildcards(&std::env::var("CLASSPATH").unwrap_or_default()),
+      ..Default::default()
+    };
+    let ignore = "-XX:+IgnoreUnrecognizedVMOptions";
+    arguments.flags.IgnoreUnrecognizedVMOptions = command_line.iter().take_while(|a| a.starts_with('-')).any(|a| a == ignore);
+
+    arguments.add_from("JAVA_TOOL_OPTIONS")?;
+    let mut words = command_line.into_iter();
+    let mut task = None;
+    let mut is_jar = false;
+    while task.is_none() {
+      let Some(word) = words.next() else { break };
+      let mut value = |requires: &str| words.next()
+        .ok_or_else(|| Refusal::usage(format!("Error: {word} requires {requires}\n")));
+      match word.as_str() {
+        "-cp" | "-classpath" | "--class-path" => arguments.class_path = expand_wildcards(&value("class path specification")?),
+        "-jar" => is_jar = true,
+        "-version" => task = Some(Task::Version { to_stderr: true }),
+        "--version" => task = Some(Task::Version { to_stderr: false }),
+        "-help" | "-h" | "-?" => task = Some(Task::Help { to_stderr: true }),
+        "--help" => task = Some(Task::Help { to_stderr: false }),
+        "-server" => {}
+        // IsModuleOption: the value may be the next word.
+        "--add-reads" | "--add-exports" | "--add-opens" | "--enable-native-access" => {
+          let value = value("modules to be specified")?;
+          arguments.add(&format!("{word}={value}"))?;
+        }
+        _ => match word.strip_prefix("--class-path=") {
+          Some(path) => arguments.class_path = expand_wildcards(path),
+          None if word.starts_with('-') => arguments.add(&word)?,
+          None if is_jar => task = Some(Task::Jar(word)),
+          // Either way of writing it, as LauncherHelper.loadMainClass.
+          None => task = Some(Task::Run(word.replace('.', "/"))),
+        },
+      }
+    }
+    arguments.add_from("_JAVA_OPTIONS")?;
+    if let (Some(initial), Some(max)) = (arguments.flags.InitialHeapSize, arguments.flags.MaxHeapSize) {
+      if initial > max { return Err(Refusal::initialization("Initial heap size set to a larger value than the maximum heap size")); }
+    }
+    match task {
+      Some(task) => Ok((arguments, task, words.collect())),
+      None if is_jar => Err(Refusal::usage("Error: -jar requires jar file specification\n".to_owned())),
+      None => Err(Refusal::usage(String::new())),
+    }
+  }
+
+  /// Arguments::parse_options_environment_variable
+  fn add_from(&mut self, variable: &str) -> Result<(), Refusal> {
+    let Ok(options) = std::env::var(variable) else { return Ok(()) };
+    if !cfg!(test) { eprintln!("Picked up {variable}: {options}"); }
+    split_options(&options).ok_or_else(|| Refusal::invalid(format!("Unmatched quote in {variable}")))?
+      .iter().try_for_each(|option| self.add(option))
+  }
+
+  /// Arguments::parse_each_vm_init_arg
+  fn add(&mut self, option: &str) -> Result<(), Refusal> {
+    if let Some(flag) = option.strip_prefix("-XX:") { return self.set_flag(flag); }
+    if let Some(define) = option.strip_prefix("-D").filter(|d| !d.is_empty()) {
+      let (name, value) = define.split_once('=').unwrap_or((define, ""));
+      if name == "java.class.path" { self.class_path = value.to_owned(); }
+      self.properties.push((name.to_owned(), value.to_owned()));
+      return Ok(());
+    }
+    // What ModuleBootstrap reads as numbered properties.
+    for (prefix, name) in [("--add-reads=", "addreads"), ("--add-exports=", "addexports"), ("--add-opens=", "addopens"),
+                           ("--enable-native-access=", "enable.native.access")] {
+      if let Some(value) = option.strip_prefix(prefix) { self.add_module_property(name, value); return Ok(()); }
+    }
+    let heap_size = |text: &str, which: &str| parse_memory_size(text).filter(|&n| n > 0)
+      .ok_or_else(|| Refusal::invalid(format!("Invalid {which} heap size: {option}")));
+    match option {
+      "-Xint" => self.set_mode(Mode::Interpreted),
+      "-Xmixed" => self.set_mode(Mode::Mixed),
+      "-Xcomp" => self.set_mode(Mode::Compiled),
+      "-Xbatch" => self.flags.BackgroundCompilation = false,
+      "-verbose:gc" => self.log_gc = true,
+      _ => if let Some(size) = option.strip_prefix("-Xmx") {
+        self.set_max_heap(heap_size(size, "maximum")?)?;
+      } else if let Some(size) = option.strip_prefix("-Xms") {
+        self.flags.InitialHeapSize = Some(heap_size(size, "initial")?);
+      } else if let Some(what) = option.strip_prefix("-Xlog") {
+        self.set_log(what).ok_or_else(|| Refusal::invalid(format!("Invalid -Xlog option '{option}': there are gc and all, with a level")))?;
+      } else if !(self.flags.IgnoreUnrecognizedVMOptions && (option.starts_with("-X") || option.starts_with("-verbose"))) {
+        return Err(Refusal::invalid(format!("Unrecognized option: {option}")));
+      },
+    }
+    Ok(())
+  }
+
+  /// jdk.module.NAME.N; also for those of a jar's manifest.
+  pub(crate) fn add_module_property(&mut self, name: &str, value: &str) {
+    let prefix = format!("jdk.module.{name}.");
+    let count = self.properties.iter().filter(|(k, _)| k.starts_with(&prefix)).count();
+    self.properties.push((format!("{prefix}{count}"), value.to_owned()));
+  }
+
+  fn set_mode(&mut self, mode: Mode) {
+    self.mode = mode;
+    self.flags.UseCompiler = mode != Mode::Interpreted;
+    self.flags.BackgroundCompilation = mode != Mode::Compiled;
+  }
+
+  fn set_max_heap(&mut self, size: usize) -> Result<(), Refusal> {
+    if size < 2 * M { return Err(Refusal::initialization("Too small maximum heap")); }
+    self.flags.MaxHeapSize = Some(size);
+    Ok(())
+  }
+
+  /// Arguments::process_argument
+  fn set_flag(&mut self, text: &str) -> Result<(), Refusal> {
+    let sign = text.chars().next().filter(|c| matches!(c, '+' | '-'));
+    let argument = if sign.is_some() { &text[1..] } else { text };
+    let (name, value) = argument.split_once('=').map_or((argument, None), |(name, value)| (name, Some(value)));
+    let Some(is_bool) = Flags::is_bool(name) else {
+      if self.flags.IgnoreUnrecognizedVMOptions { return Ok(()); }
+      return Err(Refusal::invalid(format!("Unrecognized VM option '{argument}'")));
+    };
+    let improper = |why: String| Refusal::invalid(format!("{why}Improperly specified VM option '{argument}'"));
+    match (is_bool, sign, value) {
+      (true, None, _) => Err(Refusal::invalid(format!("Missing +/- setting for VM option '{argument}'"))),
+      (false, Some(_), _) => Err(Refusal::invalid(format!("Unexpected +/- setting in VM option '{argument}'"))),
+      (true, Some(sign), None) => self.flags.set(name, sign.encode_utf8(&mut [0; 4])).map_err(improper),
+      (false, None, Some(size)) if name == "MaxHeapSize" => {
+        let size = parse_memory_size(size).ok_or_else(|| Refusal::invalid(format!("Invalid maximum heap size: -XX:{argument}")))?;
+        self.set_max_heap(size)
+      }
+      (false, None, Some(value)) => {
+        self.flags.set(name, value).map_err(improper)?;
+        self.check_methods(name, value)
+      }
+      _ => Err(improper(String::new())),
+    }
+  }
+
+  /// CompilerOracle::parse_from_line, for what it can't read.
+  fn check_methods(&self, name: &str, value: &str) -> Result<(), Refusal> {
+    let why = match name {
+      "CompileCommand" => match value.split([',', ' ']).next() {
+        Some("exclude" | "compileonly" | "quiet") => return Ok(()),
+        command => format!("Unrecognized option '{}'", command.unwrap_or_default()),
+      },
+      _ => return Ok(()),
+    };
+    Err(Refusal {
+      to_stdout: format!("{name}: An error occurred during parsing\nError: {why}\nLine: '{value}'"), to_stderr: JVM_ERROR.to_owned(),
+    })
+  }
+
+  /// `what`: what follows -Xlog
+  fn set_log(&mut self, what: &str) -> Option<()> {
+    use tracing_subscriber::filter::LevelFilter;
+    let (selection, level) = match what {
+      "" => ("all", "info"),
+      ":disable" => ("all", "off"),
+      _ => { let what = what.strip_prefix(':')?; what.split_once('=').unwrap_or((what, "info")) }
+    };
+    let level = match level {
+      "off" => LevelFilter::OFF, "error" => LevelFilter::ERROR, "warning" => LevelFilter::WARN,
+      "info" => LevelFilter::INFO, "debug" => LevelFilter::DEBUG, "trace" => LevelFilter::TRACE,
+      _ => return None,
+    };
+    match selection {
+      "gc" => {}
+      "all" => self.log = level,
+      _ => return None,
+    }
+    self.log_gc = level >= LevelFilter::INFO;
+    Some(())
+  }
+
+  /// java.vm.info (Abstract_VM_Version::vm_info_string)
+  pub(crate) fn vm_info(&self) -> &'static str {
+    match self.mode {
+      Mode::Interpreted => "interpreted mode",
+      Mode::Mixed => "mixed mode",
+      Mode::Compiled => "compiled mode",
+    }
+  }
+}
+
+/// parse_integer: decimal or hexadecimal, with a unit.
+fn parse_memory_size(text: &str) -> Option<usize> {
+  let (digits, shift) = match text.as_bytes().last()? {
+    b'k' | b'K' => (&text[..text.len() - 1], 10),
+    b'm' | b'M' => (&text[..text.len() - 1], 20),
+    b'g' | b'G' => (&text[..text.len() - 1], 30),
+    b't' | b'T' => (&text[..text.len() - 1], 40),
+    _ => (text, 0),
+  };
+  let number = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+    Some(hex) => usize::from_str_radix(hex, 16),
+    None if digits.starts_with('+') => return None,
+    None => digits.parse(),
+  };
+  number.ok()?.checked_mul(1 << shift)
+}
+
+/// Arguments::parse_options_buffer: words, of which parts can be in quotes.
+fn split_options(text: &str) -> Option<Vec<String>> {
+  let mut options = vec![];
+  let mut word: Option<String> = None;
+  let mut quote = None;
+  for c in text.chars() {
+    match quote {
+      Some(q) if c == q => quote = None,
+      Some(_) => word.get_or_insert_default().push(c),
+      None if c == '"' || c == '\'' => { quote = Some(c); word.get_or_insert_default(); }
+      None if c.is_ascii_whitespace() => options.extend(word.take()),
+      None => word.get_or_insert_default().push(c),
+    }
+  }
+  options.extend(word);
+  quote.is_none().then_some(options)
+}
+
+/// JLI_WildcardExpandClasspath: `DIR/*` are the jars in it.
+fn expand_wildcards(class_path: &str) -> String {
+  let expand = |entry: &str| -> Option<Vec<String>> {
+    let directory = entry.strip_suffix('*').filter(|d| d.is_empty() || d.ends_with('/'))?;
+    let files = std::fs::read_dir(if directory.is_empty() { "." } else { directory }).ok()?;
+    let mut jars: Vec<_> = files.flatten().filter_map(|file| file.file_name().into_string().ok())
+      .filter(|name| name.ends_with(".jar") || name.ends_with(".JAR")).map(|name| format!("{directory}{name}")).collect();
+    jars.sort();
+    (!jars.is_empty()).then_some(jars)
+  };
+  class_path.split(':').flat_map(|entry| expand(entry).unwrap_or_else(|| vec![entry.to_owned()])).collect::<Vec<_>>().join(":")
+}
+
+fn find(variable: &str, folder: &str) -> PathBuf {
+  if let Some(path) = std::env::var_os(variable) { return path.into(); }
+  let program = std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default();
+  program.ancestors().map(|above| above.join(folder)).find(|path| path.is_dir()).unwrap_or_default()
+}
+
+/// java.home (os::jvm_path)
+pub(crate) fn java_home() -> &'static str {
+  static HOME: OnceLock<String> = OnceLock::new();
+  HOME.get_or_init(|| {
+    let folder = find("JHOME", JAVA_HOME);
+    // For macOS the JDK comes in a bundle.
+    let bundled = std::fs::read_dir(&folder).into_iter().flatten().flatten()
+      .map(|entry| entry.path().join("Contents/Home")).find(|home| home.is_dir());
+    let home = bundled.unwrap_or(folder);
+    // Without links: the class library resolves the paths of its files too.
+    std::fs::canonicalize(&home).unwrap_or(home).to_string_lossy().into_owned()
+  })
+}
+
+/// Where the extracted modules are.
+pub(crate) fn modules() -> &'static str {
+  static HOME: OnceLock<String> = OnceLock::new();
+  HOME.get_or_init(|| find("JMODS", MODULES).to_string_lossy().into_owned())
+}
+
+/// Whether the class library is there.
+pub(crate) fn check_jdk() -> Result<(), Refusal> {
+  let missing = if !Path::new(java_home()).join("lib/modules").is_file() { format!("JHOME, the JDK ({JAVA_HOME})") }
+    else if !Path::new(modules()).join("java.base").is_dir() { format!("JMODS, its extracted classes ({MODULES})") }
+    else { return Ok(()) };
+  Err(Refusal { to_stderr: format!("Error: Could not find {missing}: scripts/setup-jdk.sh makes it"), ..Default::default() })
+}
+
+pub(crate) const USAGE: &str = "\
+Usage: jvmcraft [options] <mainclass> [args...]
+           (to execute a class)
+   or  jvmcraft [options] -jar <jarfile> [args...]
+           (to execute a jar file)
+
+The options are those of java, of which there are:
+
+    -cp, -classpath, --class-path <directories and jars, separated by ':'>
+    -D<name>=<value>        set a system property
+    --add-reads, --add-exports, --add-opens, --enable-native-access <modules>
+    -version, --version     print the version and exit
+    -help, --help           print this and exit
+    -Xint                   interpreter only
+    -Xcomp                  compile methods when they are first called
+    -Xmixed                 compile what is hot (default)
+    -Xbatch                 wait for the compilers
+    -Xms<size>, -Xmx<size>  initial and maximum size of the heap
+    -Xlog:gc                a line for each collection
+    -Xlog:all=<level>       the VM's own messages
+    -XX:<flag>              see src/runtime/arguments.rs
+
+Environment: CLASSPATH, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS as for java.";
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn parse(line: &str) -> Result<(Arguments, Task, Vec<String>), Refusal> {
+    Arguments::parse(split_options(line).unwrap())
+  }
+
+  fn refusal(line: &str) -> String { { let r = parse(line).unwrap_err(); format!("{}{}", r.to_stdout, r.to_stderr) }.lines().next().unwrap().to_owned() }
+
+  #[test]
+  fn the_program_gets_what_follows_its_name() {
+    let (arguments, task, rest) = parse("-Xint -cp a:b -Dx=1=2 -Dy a.b.Main -Xcomp -cp c").unwrap();
+    assert_eq!(task, Task::Run("a/b/Main".into()));
+    assert_eq!(rest, ["-Xcomp", "-cp", "c"]);
+    assert_eq!(arguments.class_path, "a:b");
+    assert_eq!(arguments.mode, Mode::Interpreted);
+    assert_eq!(arguments.properties, [("x".into(), "1=2".into()), ("y".into(), "".into())]);
+    // The options may follow -jar, as for java.
+    let (arguments, task, rest) = parse("-jar -Xmx1g x.jar --nogui").unwrap();
+    assert_eq!((task, arguments.flags.MaxHeapSize, rest), (Task::Jar("x.jar".into()), Some(1 << 30), vec!["--nogui".into()]));
+  }
+
+  #[test]
+  fn flags_are_set() {
+    let flags = parse("-Xbatch -XX:TieredStopAtLevel=1 -XX:-Inline -XX:CompileOnly=A.b,C.d -XX:InitialHeapSize=0x10k A").unwrap().0.flags;
+    assert!(!flags.BackgroundCompilation && !flags.Inline);
+    assert_eq!((flags.TieredStopAtLevel, flags.InitialHeapSize), (1, Some(16 << 10)));
+    assert_eq!(flags.CompileOnly, ["A.b,C.d"]);
+  }
+
+  #[test]
+  fn modules_are_numbered() {
+    let arguments = parse("--add-opens a/b=c --add-opens=d/e=f A").unwrap().0;
+    assert_eq!(arguments.properties, [("jdk.module.addopens.0".into(), "a/b=c".into()), ("jdk.module.addopens.1".into(), "d/e=f".into())]);
+  }
+
+  /// What java prints first.
+  #[test]
+  fn wrong_options_are_refused() {
+    assert_eq!(refusal("-Xfoo A"), "Unrecognized option: -Xfoo");
+    assert_eq!(refusal("-XX:+Foo A"), "Unrecognized VM option 'Foo'");
+    assert_eq!(refusal("-XX:Inline=3 A"), "Missing +/- setting for VM option 'Inline=3'");
+    assert_eq!(refusal("-XX:-Inline=3 A"), "Improperly specified VM option 'Inline=3'");
+    assert_eq!(refusal("-XX:+MaxHeapSize A"), "Unexpected +/- setting in VM option 'MaxHeapSize'");
+    assert_eq!(refusal("-XX:TieredStopAtLevel=9 A"), "intx TieredStopAtLevel=9 is outside the allowed range [ 0 ... 4 ]");
+    assert_eq!(refusal("-Xmxfoo A"), "Invalid maximum heap size: -Xmxfoo");
+    assert_eq!(refusal("-Xms4g -Xmx1g A"), "Error occurred during initialization of VM");
+    assert_eq!(refusal("-jar"), "Error: -jar requires jar file specification");
+    assert!(parse("-XX:+IgnoreUnrecognizedVMOptions -XX:+Foo A").is_ok());
+  }
+}

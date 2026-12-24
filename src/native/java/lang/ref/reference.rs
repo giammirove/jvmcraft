@@ -1,50 +1,89 @@
 use crate::runtime::{errors, jvm::*, types};
 use color_eyre::eyre::{eyre, Result};
 
-impl JVM {
-  pub(crate) fn native_dispatcher_java_lang_ref_reference(
-    &mut self,
-    name: &str,
-    type_str: &str,
-  ) -> Result<Option<types::Type>> {
+impl JavaThread {
+  /// Link-time native lookup (HotSpot NativeLookup): selects the handler
+  /// once per call site; the site caches the returned entry.
+  #[allow(unused_variables)]
+  pub(crate) fn lookup_java_lang_ref_reference(_class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
     match (name, type_str) {
-      ("refersTo0", "(Ljava/lang/Object;)Z") => {
-        self.exec_native_java_lang_ref_reference_refers_to0()
-      }
-      ("clear0", "()V") => self.exec_native_java_lang_ref_reference_clear0(),
-      _ => Err(eyre!(errors::InternalError::NativeNotImplemented(
-        "java/lang/ref/Reference".to_string(),
-        name.to_owned(),
-        type_str.to_owned()
-      ))),
+      ("refersTo0", "(Ljava/lang/Object;)Z") => Self::nat_reference_refers_to0,
+      ("clear0", "()V") => Self::nat_reference_clear0,
+      ("waitForReferencePendingList", "()V") => Self::nat_reference_wait_for_reference_pending_list,
+      ("hasReferencePendingList", "()Z") => Self::nat_reference_has_reference_pending_list,
+      ("getAndClearReferencePendingList", "()Ljava/lang/ref/Reference;") => Self::nat_reference_get_and_clear_reference_pending_list,
+      _ => Self::nat_reference,
     }
   }
 
-  fn exec_native_java_lang_ref_reference_refers_to0(&mut self) -> Result<Option<types::Type>> {
-    let target_ref = self.pop_object_ref()?;
+  /// `("refersTo0", "(Ljava/lang/Object;)Z")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference_refers_to0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_lang_ref_reference_refers_to0(args)
+  }
 
-    let reference_ref = self.pop_object_ref()?;
+  /// `("clear0", "()V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference_clear0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_lang_ref_reference_clear0(args)
+  }
 
-    let reference = self.heap.get_obj_instance(reference_ref)?;
+  /// `("waitForReferencePendingList", "()V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference_wait_for_reference_pending_list(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    let sync = std::sync::Arc::clone(&self.sync);
+    let pending = &vm!(self, heap).pending_references;
+    self.blocking_native(true, || pending.wait(|| sync.is_shutdown()));
+    self.unwind_if_shut_down();
+    Ok(types::Slot::NONE)
+  }
+
+  /// `("hasReferencePendingList", "()Z")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference_has_reference_pending_list(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    Ok(types::Slot::int(vm!(self, heap).has_pending_references() as i32))
+  }
+
+  /// `("getAndClearReferencePendingList", "()Ljava/lang/ref/Reference;")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference_get_and_clear_reference_pending_list(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    Ok(types::Slot::obj_ref(vm!(self, heap).take_pending_references()))
+  }
+
+  /// `_`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_reference(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    Err(eyre!(errors::InternalError::NativeNotImplemented(
+            "java/lang/ref/Reference".to_string(),
+            name.to_owned(),
+            type_str.to_owned()
+          )))
+  }
+
+  fn exec_native_java_lang_ref_reference_refers_to0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    let target_ref = args.params[0].as_ref();
+
+    let reference_ref = args.recv().as_ref();
+
+    let reference = vm!(self, heap).get_obj_view(reference_ref)?;
 
     let referent = reference.get_field("referent");
 
     let result = match referent {
-      Ok(types::Type::ObjectRef(referent_ref)) => referent_ref == target_ref,
+      Ok(slot) => slot.as_ref() == target_ref,
       _ => false,
     };
 
-    let ret_value = types::Type::Boolean(result);
-    self.push_stack(ret_value)?;
-    Ok(Some(ret_value))
+    let ret_value = types::Slot::int(result as i32);
+    Ok(ret_value)
   }
 
-  fn exec_native_java_lang_ref_reference_clear0(&mut self) -> Result<Option<types::Type>> {
-    let reference_ref = self.pop_object_ref()?;
+  fn exec_native_java_lang_ref_reference_clear0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    let reference_ref = args.recv().as_ref();
 
-    let reference = self.heap.get_obj_instance_mut(reference_ref)?;
+    let reference = vm!(self, heap).get_obj_view(reference_ref)?;
 
-    reference.put_field("referent", types::Type::Null)?;
-    Ok(None)
+    reference.put_field("referent", types::Slot::NULL)?;
+    Ok(types::Slot::NONE)
   }
 }

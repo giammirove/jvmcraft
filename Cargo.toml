@@ -1,19 +1,43 @@
 [package]
 name = "jvmcraft"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "A JVM in Rust, with ports of HotSpot's compilers, that runs Minecraft"
+repository = "https://github.com/giammirove/jvmcraft"
+license = "GPL-2.0-only"
+publish = false
 
 [dependencies]
-clap = { version = "4.5.37", features = ["derive"] }
+smallvec = { version = "1.16", features = ["union"] }
 color-eyre = "0.6.3"
-flexi_logger = "0.30.1"
+dashmap = "6"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+fxhash = "0.2"
 libc = "0.2.172"
-log = "0.4.27"
+libloading = "0.8"
+object = { version = "0.39", default-features = false, features = ["read_core", "elf", "macho", "std"] }
+log = { version = "0.4.27", features = ["release_max_level_info"] }
 rand = "0.9.1"
 thiserror = "2.0.12"
 tracing = "0.1.41"
 tracing-subscriber = "0.3.19"
 walkdir = "2.5.0"
+flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+debug = 1
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 
 [dev-dependencies]
-grcov = "0.8.20"
+env_logger = "0.11.10"
+
+
+[features]
+default = ["jit"]
+# The compilers C1 and C2, on x86-64 (build.rs).
+jit = []
+progress-logging = []
+# Checks at every push and pop of a frame that the operand stack ends where the top frame's does.
+migration-asserts = []

@@ -1,0 +1,29 @@
+name: Release
+
+# A tag as v0.2.0 makes a release with a program for Linux x64.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # An old one, so that it runs with older versions of glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: make
+      - name: Pack
+        run: |
+          D=jvmcraft-${GITHUB_REF_NAME#v}-linux-x64
+          mkdir -p "$D/scripts"
+          cp LICENSE NOTICE README.md "$D"
+          cp scripts/setup-jdk.sh "$D/scripts"
+          strip -o "$D/jvmcraft" target/release/jvmcraft
+          tar -czf "$D.tar.gz" "$D"
+      - run: gh release create "$GITHUB_REF_NAME" jvmcraft-*.tar.gz --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

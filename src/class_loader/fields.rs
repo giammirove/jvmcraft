@@ -1,10 +1,11 @@
 use core::fmt;
+use std::sync::Arc;
 
 use color_eyre::eyre::Result;
 use log::debug;
 
 use crate::{
-  class_loader::{attributes::*, constant_pool::*},
+  class_loader::{attributes::*, constant_pool::*, symbols::intern},
   utils::*,
 };
 
@@ -12,8 +13,9 @@ use crate::{
 #[allow(dead_code)]
 pub struct FieldInfo {
   access_flags: ju2,
-  name: String,
-  descriptor: String,
+  /// Both are interned (HotSpot Symbol*).
+  name: Arc<str>,
+  descriptor: Arc<str>,
   attributes: Attributes,
 }
 
@@ -35,17 +37,18 @@ impl FieldInfo {
 
     index += 2;
 
-    let name = cp.resolve_name(name_index)?;
+    let name = intern(cp.name_at(name_index)?);
 
     let descriptor_index: ju2 = ju2_from_bytes(get_slice_arr(bytes, index, 2))?;
 
-    let descriptor = cp.resolve_name(descriptor_index)?;
+    let descriptor = intern(cp.name_at(descriptor_index)?);
 
     index += 2;
 
     let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp)?;
 
     index += attributes_size;
+
 
     Ok((
       FieldInfo {
@@ -61,18 +64,32 @@ impl FieldInfo {
   pub(crate) fn new(access_flags: ju2, name: &str, descriptor: &str) -> FieldInfo {
     FieldInfo {
       access_flags,
-      name: name.to_string(),
-      descriptor: descriptor.to_string(),
+      name: intern(name),
+      descriptor: intern(descriptor),
       attributes: Attributes::new(vec![]),
     }
+  }
+
+  /// Create a synthetic field for JVM-injected fields not present in class files.
+  pub(crate) fn synthetic(name: &str, descriptor: &str, is_static: bool) -> FieldInfo {
+    let flags: ju2 = if is_static { 0x0018 } else { 0x0010 }; // STATIC|FINAL or just FINAL
+    FieldInfo::new(flags, name, descriptor)
   }
 
   pub fn get_name(&self) -> &str {
     &self.name
   }
 
+  pub(crate) fn name_symbol(&self) -> &Arc<str> { &self.name }
+
   pub fn get_descriptor(&self) -> &str {
     &self.descriptor
+  }
+
+  /// Signature attribute (JVMS §4.7.9) — the generic type, e.g.
+  /// "Ljava/util/Map<Ljava/lang/String;LFoo;>;". Field.signature. `holder` is its class.
+  pub fn get_generic_signature<'a>(&self, holder: &'a super::class_file::ClassFile) -> Option<&'a str> {
+    holder.name_at(self.attributes.signature_index()?).ok()
   }
 
   pub fn get_access_flags(&self) -> ju2 {
@@ -83,8 +100,37 @@ impl FieldInfo {
     &self.attributes
   }
 
+  pub fn get_raw_annotations(&self) -> Option<&[u8]> {
+    self.attributes.raw_annotations()
+  }
+
+  /// ciField::is_stable, for a class that may have such annotations: once it isn't 0 or null, it never
+  /// changes, and neither do the elements of an array there.
+  #[cfg(jit)]
+  pub(crate) fn has_stable_annotation(&self) -> bool {
+    (0..self.attributes.len()).any(|i| matches!(self.attributes.get(i).get_info(),
+      AttributeInfoInfoEnum::RuntimeVisibleAnnotations(annotations) if annotations.has_annotation("Ljdk/internal/vm/annotation/Stable;")))
+  }
+  #[cfg(jit)]
+  pub(crate) fn is_final(&self) -> bool { self.get_access_flags() & 0x0010 != 0 }
+  pub(crate) fn is_volatile(&self) -> bool { self.get_access_flags() & 0x0040 != 0 }
+
   pub fn is_static(&self) -> bool {
     (self.access_flags & 0x0008) == 0x0008
+  }
+
+  /// Constant-pool index of this field's ConstantValue attribute, if present.
+  /// JVMS §4.7.2: a static field may carry a ConstantValue that the JVM must
+  /// assign at class init time (before <clinit>), which is the only place
+  /// `static final X = literal` values come from when there's no <clinit>.
+  pub fn get_constant_value_index(&self) -> Option<ju2> {
+    self.attributes.attributes.iter().find_map(|a| {
+      if let AttributeInfoInfoEnum::ConstantValue(cv) = a.get_info() {
+        Some(cv.index())
+      } else {
+        None
+      }
+    })
   }
 
   pub fn is_public(&self) -> bool {

@@ -1,11 +1,12 @@
-use crate::{class_loader::constant_pool::*, notimpl, runtime::types, utils::*};
+use std::sync::Arc;
+use crate::{class_loader::constant_pool::*, utils::*};
 use color_eyre::eyre::{eyre, Result};
 
 use super::loader::ClassLoader;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub(crate) struct ConstantValue {
+pub struct ConstantValue {
   constantvalue_index: ju2,
 }
 
@@ -20,11 +21,15 @@ impl ConstantValue {
       2,
     ))
   }
+
+  pub(crate) fn index(&self) -> ju2 {
+    self.constantvalue_index
+  }
 }
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub(crate) struct SourceFile {
+pub struct SourceFile {
   sourcefile_index: ju2,
 }
 
@@ -34,15 +39,32 @@ impl SourceFile {
 
     Ok((SourceFile { sourcefile_index }, 2))
   }
+
+  pub fn sourcefile_index(&self) -> ju2 {
+    self.sourcefile_index
+  }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) struct ExceptionTableEntry {
   start_pc: ju2,
   end_pc: ju2,
   handler_pc: ju2,
   catch_type: String,
+  /// The class `catch_type` resolves to (HotSpot ConstantPool::klass_at), once
+  /// resolved. ClassFiles are pinned for the VM's lifetime.
+  catch_klass: std::sync::atomic::AtomicPtr<crate::class_loader::class_file::ClassFile>,
+}
+
+impl Clone for ExceptionTableEntry {
+  fn clone(&self) -> Self {
+    ExceptionTableEntry {
+      catch_type: self.catch_type.clone(),
+      catch_klass: std::sync::atomic::AtomicPtr::new(self.catch_klass.load(std::sync::atomic::Ordering::Acquire)),
+      ..*self
+    }
+  }
 }
 
 impl ExceptionTableEntry {
@@ -66,26 +88,50 @@ impl ExceptionTableEntry {
         end_pc,
         handler_pc,
         catch_type,
+        catch_klass: Default::default(),
       },
       8,
     ))
   }
 
-  pub(crate) fn check_exception(
-    &self,
-    loader: &mut ClassLoader,
-    pc: ju2,
-    exception_class: &str,
-  ) -> Result<bool> {
-    Ok(
-      pc >= self.start_pc
-        && pc <= self.end_pc
-        && types::Type::check_type(loader, &self.catch_type, exception_class)?,
-    )
+  /// `start_pc <= bci < end_pc` (JVMS §4.7.3: end_pc is exclusive, so a rethrow
+  /// from a handler at `end_pc` doesn't reach that handler again).
+  fn covers(&self, bci: ju2) -> bool {
+    self.start_pc <= bci && bci < self.end_pc
+  }
+
+  /// The resolved catch type; loads the class the first time.
+  fn catch_klass(&self, loader: &mut ClassLoader) -> Result<&crate::class_loader::class_file::ClassFile> {
+    use std::sync::atomic::Ordering;
+    let mut k = self.catch_klass.load(Ordering::Acquire) as *const crate::class_loader::class_file::ClassFile;
+    if k.is_null() {
+      k = loader.get(&self.catch_type)?;
+      self.catch_klass.store(k as *mut _, Ordering::Release);
+    }
+    // SAFETY: ClassFiles are Box-pinned for the VM's lifetime.
+    Ok(unsafe { &*k })
   }
 
   pub(crate) fn get_handler_pc(&self) -> ju2 {
     self.handler_pc
+  }
+  pub(crate) fn get_start_pc(&self) -> ju2 {
+    self.start_pc
+  }
+  pub(crate) fn get_end_pc(&self) -> ju2 {
+    self.end_pc
+  }
+  /// True ONLY for a JVMS `catch_type == 0` handler (finally / synthetic
+  /// any-handler). HotSpot's `do_exception_edge` stops scanning further handlers
+  /// for a bci only at such a catch-all. A `catch (Throwable)` is a TYPED handler
+  /// (catch_type != 0) and does NOT stop the scan — later handlers in the table
+  /// (e.g. a finally that also guards the catch block) still get exception edges.
+  /// Treating Throwable as a catch-all made the oop-map analyzer skip those later
+  /// handler blocks → it deemed them unreachable → missed roots (found by the
+  /// StackMapTable verifier: ScopedValueContainer.doRun etc.). The parser stores
+  /// catch_type_index==0 as the string "finally"; match exactly that.
+  pub(crate) fn is_catch_all(&self) -> bool {
+    self.catch_type == "finally"
   }
 }
 
@@ -95,12 +141,150 @@ pub struct Code {
   max_stack: ju2,
   max_locals: ju2,
   code_length: ju4,
-  code: Vec<ju1>,
+  code: Arc<Vec<ju1>>,
   exception_table: Vec<ExceptionTableEntry>,
   attributes: Attributes,
 }
 
+/// Per-slot type classification for the oop-map verifier: is a local/stack slot
+/// a REFERENCE, a primitive/top, or the high half of a category-2 value. Derived
+/// from the class file's StackMapTable (the JVM verifier's authoritative record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotKind {
+  /// Reference (Object/Uninitialized/UninitializedThis/Null) — a GC root.
+  Ref,
+  /// Primitive value (Integer/Float) or `top` (undefined). Not a root.
+  Prim,
+  /// The SECOND (high) slot of a Long/Double — occupies a slot but is not a root
+  /// and is never the low slot the oop map would index.
+  Cat2Hi,
+}
+
+/// One StackMapTable frame, resolved to an absolute bci with per-slot kinds.
+#[derive(Debug, Clone)]
+pub struct StackMapFrameResolved {
+  pub bci: usize,
+  /// Local slots (index = JVM local slot number; Long/Double occupy two).
+  pub locals: Vec<SlotKind>,
+  /// Operand stack slots, bottom-first.
+  pub stack: Vec<SlotKind>,
+}
+
 impl Code {
+  /// Resolve the StackMapTable into absolute-bci frames with per-slot ref/prim
+  /// classification (the JVM verifier's ground truth). Returns None if the method
+  /// has no StackMapTable (e.g. no branches → the implicit entry frame only, which
+  /// callers can derive from the descriptor). This encapsulates the frame-type
+  /// delta/chop/append/full accumulation so the oop-map verifier can diff our
+  /// GenerateOopMap against it. 1:1 with JVMS §4.7.4 frame semantics.
+  pub fn stackmap_frames(&self, is_static: bool, descriptor: &str) -> Option<Vec<StackMapFrameResolved>> {
+    let table = self.attributes.attributes.iter().find_map(|a| match &a.info {
+      AttributeInfoInfoEnum::StackMapTable(t) => Some(t),
+      _ => None,
+    })?.entries().ok()?;
+    // The StackMapTable's frames are deltas from the IMPLICIT entry frame (bci 0,
+    // not stored): `this` (ref, if instance) + each parameter (long/double take
+    // two slots). Without seeding this, every local index in an append/chop frame
+    // is shifted and the ref/prim classification is garbage. 1:1 JVMS §4.10.1.6.
+    let entry_locals: Vec<SlotKind> = {
+      let mut v = Vec::new();
+      if !is_static { v.push(SlotKind::Ref); } // `this`
+      let b = descriptor.as_bytes();
+      let mut i = 1; // skip '('
+      while i < b.len() && b[i] != b')' {
+        match b[i] {
+          b'L' => { while i < b.len() && b[i] != b';' { i += 1; } i += 1; v.push(SlotKind::Ref); }
+          b'[' => {
+            while i < b.len() && b[i] == b'[' { i += 1; }
+            if i < b.len() && b[i] == b'L' { while i < b.len() && b[i] != b';' { i += 1; } }
+            i += 1; v.push(SlotKind::Ref);
+          }
+          b'J' | b'D' => { v.push(SlotKind::Prim); v.push(SlotKind::Cat2Hi); i += 1; }
+          _ => { v.push(SlotKind::Prim); i += 1; }
+        }
+      }
+      v
+    };
+    // Map a verification_type_info to (SlotKind, occupies_two_slots).
+    fn kind_of(v: &VerificationTypeInfo) -> (SlotKind, bool) {
+      match v.info {
+        VerificationTypeInfoEnum::Long | VerificationTypeInfoEnum::Double =>
+          (SlotKind::Prim, true), // low slot is Prim; a Cat2Hi is appended
+        VerificationTypeInfoEnum::Integer | VerificationTypeInfoEnum::Float
+        | VerificationTypeInfoEnum::Top => (SlotKind::Prim, false),
+        VerificationTypeInfoEnum::Null | VerificationTypeInfoEnum::UninitializedThis
+        | VerificationTypeInfoEnum::Object { .. }
+        | VerificationTypeInfoEnum::Uninitialized { .. } => (SlotKind::Ref, false),
+      }
+    }
+    // Expand a verification_type_info list into flat per-slot kinds (Long/Double
+    // contribute [Prim, Cat2Hi]).
+    fn expand(list: &[VerificationTypeInfo]) -> Vec<SlotKind> {
+      let mut out = Vec::with_capacity(list.len());
+      for v in list {
+        let (k, two) = kind_of(v);
+        out.push(k);
+        if two { out.push(SlotKind::Cat2Hi); }
+      }
+      out
+    }
+    let mut frames = Vec::with_capacity(table.len());
+    // The StackMapTable's first frame is relative to bci 0 (delta = offset);
+    // subsequent frames are relative to (prev_bci + 1). `locals` carries across
+    // append/chop/same; `stack` is per-frame.
+    let mut locals: Vec<SlotKind> = entry_locals;
+    let mut bci: isize = -1;
+    for f in &table {
+      let (delta, stack, new_locals): (u16, Vec<SlotKind>, Option<Vec<SlotKind>>) =
+        match &f.frame_enum {
+          StackMapFrameEnum::SameFrame => (f.frame_type as u16, vec![], None),
+          StackMapFrameEnum::SameLocals1StackItemFrame { stack } =>
+            ((f.frame_type - 64) as u16, expand(stack), None),
+          StackMapFrameEnum::SameLocals1StackItemFrameExtended { offset_delta, stack } =>
+            (*offset_delta, expand(stack), None),
+          StackMapFrameEnum::ChopFrame { offset_delta } => {
+            let k = (251 - f.frame_type) as usize; // chop k locals (by verification entries)
+            // Chop removes k *locals entries*; but our `locals` is flat (Cat2Hi
+            // expanded). Remove k entries from the tail, skipping Cat2Hi halves.
+            let mut removed = 0;
+            while removed < k {
+              match locals.pop() {
+                Some(SlotKind::Cat2Hi) => { locals.pop(); removed += 1; } // pop hi+lo = 1 entry
+                Some(_) => { removed += 1; }
+                None => break,
+              }
+            }
+            (*offset_delta, vec![], None)
+          }
+          StackMapFrameEnum::SameFrameExtended { offset_delta } => (*offset_delta, vec![], None),
+          StackMapFrameEnum::AppendFrame { offset_delta, locals: appended } => {
+            let mut nl = locals.clone();
+            nl.extend(expand(appended));
+            (*offset_delta, vec![], Some(nl))
+          }
+          StackMapFrameEnum::FullFrame { offset_delta, locals: fl, stack: fs, .. } =>
+            (*offset_delta, expand(fs), Some(expand(fl))),
+        };
+      if let Some(nl) = new_locals { locals = nl; }
+      bci = if bci < 0 { delta as isize } else { bci + delta as isize + 1 };
+      frames.push(StackMapFrameResolved { bci: bci as usize, locals: locals.clone(), stack });
+    }
+    Some(frames)
+  }
+
+  /// Create a Code attribute from raw bytecodes.
+  pub fn synthetic(max_stack: ju2, max_locals: ju2, bytecode: Vec<u8>) -> Self {
+    let code_length = bytecode.len() as ju4;
+    Code {
+      max_stack,
+      max_locals,
+      code_length,
+      code: Arc::new(bytecode),
+      exception_table: vec![],
+      attributes: Attributes::new(vec![]),
+    }
+  }
+
   fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Code, usize)> {
     let max_stack = ju2_from_bytes(&bytes[0..2])?;
 
@@ -112,11 +296,7 @@ impl Code {
 
     let code_slice = &bytes[index..];
 
-    let mut code: Vec<ju1> = vec![];
-
-    for code_item in code_slice.iter().take(code_length as usize) {
-      code.push(*code_item);
-    }
+    let code = get_slice_arr(code_slice, 0, code_length as usize).to_vec();
 
     index += code_length as usize;
 
@@ -145,7 +325,7 @@ impl Code {
         max_stack,
         max_locals,
         code_length,
-        code,
+        code: Arc::new(code),
         exception_table,
         attributes,
       },
@@ -157,26 +337,124 @@ impl Code {
     self.max_locals
   }
 
+  pub(crate) fn get_max_stack(&self) -> ju2 {
+    self.max_stack
+  }
+
+  /// Handler PCs of every exception-table entry (basic-block starts for the
+  /// GC oop-map abstract interpreter). Duplicates are harmless (marking a BB
+  /// header twice is idempotent).
+  pub(crate) fn handler_pcs(&self) -> Vec<usize> {
+    self.exception_table.iter().map(|e| e.get_handler_pc() as usize).collect()
+  }
+
+  /// Full exception-table try-ranges as `(start_pc, end_pc, handler_pc,
+  /// is_catch_all)` — for the GC oop-map abstract interpreter's exception-edge
+  /// merge (`do_exception_edge`): every trappable bytecode in `[start,end)` must
+  /// merge its live locals into `handler_pc`'s block, or a local stored inside a
+  /// try-block is dropped from the handler's (and downstream) oop map. In
+  /// exception-table order (HotSpot scans it in order and stops at a catch-all).
+  pub(crate) fn exception_ranges(&self) -> Vec<(usize, usize, usize, bool)> {
+    self.exception_table.iter().map(|e| (
+      e.get_start_pc() as usize,
+      e.get_end_pc() as usize,
+      e.get_handler_pc() as usize,
+      e.is_catch_all(),
+    )).collect()
+  }
+  /// The name of the class that each entry of `exception_ranges` catches; None for all.
+  #[cfg(jit)]
+  pub(crate) fn catch_types(&self) -> impl Iterator<Item = Option<&str>> {
+    self.exception_table.iter().map(|e| (!e.is_catch_all()).then_some(&*e.catch_type))
+  }
+
   pub(crate) fn _get_attribute(&self, index: usize) -> &AttributeInfo {
     self.attributes.get(index)
   }
 
-  pub(crate) fn get_code_vec(&self) -> &Vec<ju1> {
+  /// Before the class is there for anybody.
+  pub(crate) fn code_mut(&mut self) -> &mut Vec<ju1> { Arc::get_mut(&mut self.code).expect("code that nobody runs yet") }
+  pub(crate) fn get_code_vec(&self) -> &Arc<Vec<ju1>> {
     &self.code
   }
 
-  pub(crate) fn check_exception(
+  /// Look up the source line number for a given bytecode PC.
+  pub(crate) fn get_line_number(&self, pc: ju2) -> Option<ju2> {
+    let mut best_pc = 0;
+    let mut best_line = None;
+    for attr in &self.attributes.attributes {
+      if let AttributeInfoInfoEnum::LineNumberTable(lnt) = &attr.info {
+        for entry in &lnt.line_number_table {
+          if entry.start_pc() <= pc && entry.start_pc() >= best_pc {
+            best_pc = entry.start_pc();
+            best_line = Some(entry.line_number());
+          }
+        }
+      }
+    }
+    best_line
+  }
+
+  /// HotSpot Method::fast_exception_handler_bci_for: the handler for an
+  /// exception of class `ex_klass` (supers built) thrown at `bci`. If resolving
+  /// a catch type fails, the error comes with that entry's handler bci.
+  pub(crate) fn exception_handler_for(
     &self,
     loader: &mut ClassLoader,
-    pc: ju2,
-    exception_class: &str,
-  ) -> Result<Option<ju2>> {
-    for exception in self.exception_table.clone() {
-      if exception.check_exception(loader, pc, exception_class)? {
-        return Ok(Some(exception.get_handler_pc()));
+    bci: ju2,
+    ex_klass: &crate::class_loader::class_file::ClassFile,
+  ) -> std::result::Result<Option<ju2>, (ju2, color_eyre::Report)> {
+    for entry in self.exception_table.iter().filter(|e| e.covers(bci)) {
+      if entry.is_catch_all() { return Ok(Some(entry.handler_pc)); }
+      let k = entry.catch_klass(loader).map_err(|e| (entry.handler_pc, e))?;
+      // Every superclass of a class with built supers has them built too.
+      if k.super_depth_if_built().is_some_and(|d| ex_klass.is_subtype_of(k, d)) {
+        return Ok(Some(entry.handler_pc));
       }
     }
     Ok(None)
+  }
+
+  /// Prepend bytecode to this Code attribute (used by JFR class transformer to
+  /// inject `ldc_w <ThisClass>; invokestatic FlightRecorder.register; nop nop`
+  /// into Event-subclass `<clinit>` methods, matching HotSpot's
+  /// JfrEventClassTransformer::insert_clinit_method).
+  ///
+  /// Shifts `exception_table` PCs by `prefix.len()`, shifts LineNumberTable
+  /// `start_pc`s by the same amount, drops StackMapTable (we don't run a
+  /// verifier), and grows `max_stack` to at least `min_max_stack`.
+  pub(crate) fn prepend_code(&mut self, prefix: &[ju1], min_max_stack: ju2) {
+    let shift = prefix.len() as ju2;
+    let mut new_code: Vec<ju1> = Vec::with_capacity(prefix.len() + self.code.len());
+    new_code.extend_from_slice(prefix);
+    new_code.extend_from_slice(&self.code);
+    self.code = Arc::new(new_code);
+    self.code_length = self.code.len() as ju4;
+    if self.max_stack < min_max_stack {
+      self.max_stack = min_max_stack;
+    }
+    for e in self.exception_table.iter_mut() {
+      e.start_pc += shift;
+      e.end_pc += shift;
+      e.handler_pc += shift;
+    }
+    for attr in self.attributes.attributes.iter_mut() {
+      match &mut attr.info {
+        AttributeInfoInfoEnum::LineNumberTable(lnt) => {
+          for entry in lnt.line_number_table.iter_mut() {
+            entry.start_pc += shift;
+          }
+        }
+        AttributeInfoInfoEnum::StackMapTable(_) => {
+          // Mark for removal — handled below.
+        }
+        _ => {}
+      }
+    }
+    // Drop StackMapTable entirely (we don't run the verifier, and
+    // recomputing frames after a prepend is non-trivial).
+    self.attributes.attributes = std::mem::take(&mut self.attributes.attributes).into_vec().into_iter()
+      .filter(|a| !matches!(a.info, AttributeInfoInfoEnum::StackMapTable(_))).collect();
   }
 }
 
@@ -187,19 +465,27 @@ pub struct LineNumberTableEntry {
   line_number: ju2,
 }
 
+impl LineNumberTableEntry {
+  pub fn start_pc(&self) -> ju2 {
+    self.start_pc
+  }
+  pub fn line_number(&self) -> ju2 {
+    self.line_number
+  }
+}
+
 // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.12
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct LineNumberTable {
-  line_number_table_length: ju2,
-  line_number_table: Vec<LineNumberTableEntry>,
+  line_number_table: Box<[LineNumberTableEntry]>,
 }
 
 impl LineNumberTable {
   fn parse(bytes: &[u8]) -> Result<(LineNumberTable, usize)> {
     let line_number_table_length = ju2_from_bytes(&bytes[0..2])?;
 
-    let mut line_number_table: Vec<LineNumberTableEntry> = vec![];
+    let mut line_number_table: Vec<LineNumberTableEntry> = Vec::with_capacity(line_number_table_length as usize);
 
     let mut index = 2;
 
@@ -220,10 +506,9 @@ impl LineNumberTable {
 
     Ok((
       LineNumberTable {
-        line_number_table_length,
-        line_number_table,
+        line_number_table: line_number_table.into(),
       },
-      (2 + line_number_table_length * 4) as usize,
+      index,
     ))
   }
 }
@@ -281,6 +566,11 @@ impl NestMembers {
       index,
     ))
   }
+
+  /// CONSTANT_Class_info indices of the nest members (JVMS §4.7.29).
+  pub(crate) fn get_classes(&self) -> &[ju2] {
+    &self.classes
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +579,8 @@ pub struct InnerClassesClass {
   inner_class_info_index: ju2,
   outer_class_info_index: ju2,
   inner_name: String,
+  inner_class_name: String,
+  outer_class_name: String,
   inner_class_access_flags: ju2,
 }
 
@@ -300,10 +592,21 @@ impl InnerClassesClass {
 
     let inner_name_index = ju2_from_bytes(&bytes[4..6])?;
     let inner_name = if inner_name_index == 0 {
-      // anonymous
       "".to_string()
     } else {
       cp.resolve_name(inner_name_index)?
+    };
+
+    let inner_class_name = if inner_class_info_index == 0 {
+      "".to_string()
+    } else {
+      cp.resolve_class_name(inner_class_info_index).unwrap_or_default()
+    };
+
+    let outer_class_name = if outer_class_info_index == 0 {
+      "".to_string()
+    } else {
+      cp.resolve_class_name(outer_class_info_index).unwrap_or_default()
     };
 
     let inner_class_access_flags = ju2_from_bytes(&bytes[6..8])?;
@@ -313,6 +616,8 @@ impl InnerClassesClass {
         inner_class_info_index,
         outer_class_info_index,
         inner_name,
+        inner_class_name,
+        outer_class_name,
         inner_class_access_flags,
       },
       8,
@@ -322,12 +627,28 @@ impl InnerClassesClass {
   pub(crate) fn get_name(&self) -> &str {
     &self.inner_name
   }
+
+  pub(crate) fn get_inner_class_name(&self) -> &str {
+    &self.inner_class_name
+  }
+
+  pub(crate) fn get_outer_class_name(&self) -> &str {
+    &self.outer_class_name
+  }
+
+  pub(crate) fn get_inner_class_info_name(&self) -> &str {
+    &self.inner_class_name
+  }
+
+  pub(crate) fn get_inner_class_access_flags(&self) -> ju2 {
+    self.inner_class_access_flags
+  }
 }
 
 // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.6
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub(crate) struct InnerClasses {
+pub struct InnerClasses {
   number_of_classes: ju2,
   classes: Vec<InnerClassesClass>,
 }
@@ -377,6 +698,10 @@ impl Signature {
 
     Ok((Signature { signature_index }, 2))
   }
+
+  pub fn get_signature_index(&self) -> ju2 {
+    self.signature_index
+  }
 }
 
 // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.5
@@ -410,6 +735,10 @@ impl Exceptions {
       },
       index,
     ))
+  }
+
+  pub(crate) fn get_exception_index_table(&self) -> &[ju2] {
+    &self.exception_index_table
   }
 }
 
@@ -609,6 +938,10 @@ impl RuntimeVisibleAnnotations {
     }
     false
   }
+
+  pub(crate) fn has_annotation(&self, descriptor: &str) -> bool {
+    self.annotations.iter().any(|a| a.get_annotation_type() == descriptor)
+  }
 }
 
 // https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html#jvms-4.7.17
@@ -799,9 +1132,9 @@ impl StackMapFrame {
         }
 
         (
-          StackMapFrameEnum::SameLocals1StackItemFrameExtended {
+          StackMapFrameEnum::AppendFrame {
             offset_delta,
-            stack: locals,
+            locals,
           },
           index - 1, // not include the frame_type
         )
@@ -862,105 +1195,18 @@ impl StackMapFrame {
 }
 
 // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.4
+/// As in the class file (ConstMethod::stackmap_data): only checks of the oop maps read it.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct StackMapTable {
-  number_of_entries: ju2,
-  entries: Vec<StackMapFrame>,
-}
+pub struct StackMapTable(Box<[u8]>);
 
 impl StackMapTable {
-  fn parse(bytes: &[u8]) -> Result<(StackMapTable, usize)> {
-    let number_of_entries = ju2_from_bytes(&bytes[0..2])?;
-
-    let mut entries: Vec<StackMapFrame> = vec![];
-
+  fn entries(&self) -> Result<Vec<StackMapFrame>> {
     let mut index = 2;
-
-    for _ in 0..number_of_entries {
-      let (entry, bytes_read) = StackMapFrame::parse(&bytes[index..])?;
-
+    (0..ju2_from_bytes(&self.0[0..2])?).map(|_| {
+      let (entry, bytes_read) = StackMapFrame::parse(&self.0[index..])?;
       index += bytes_read;
-
-      entries.push(entry);
-    }
-
-    Ok((
-      StackMapTable {
-        number_of_entries,
-        entries,
-      },
-      index,
-    ))
-  }
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct LocalVariableTableEntry {
-  start_pc: ju2,
-  length: ju2,
-  name_index: ju2,
-  descriptor_index: ju2,
-  index: ju2,
-}
-
-impl LocalVariableTableEntry {
-  fn parse(bytes: &[u8]) -> Result<(LocalVariableTableEntry, usize)> {
-    let start_pc = ju2_from_bytes(&bytes[0..2])?;
-
-    let length = ju2_from_bytes(&bytes[2..4])?;
-
-    let name_index = ju2_from_bytes(&bytes[4..6])?;
-
-    let descriptor_index = ju2_from_bytes(&bytes[6..8])?;
-
-    let index = ju2_from_bytes(&bytes[8..10])?;
-
-    Ok((
-      LocalVariableTableEntry {
-        start_pc,
-        length,
-        name_index,
-        descriptor_index,
-        index,
-      },
-      10,
-    ))
-  }
-}
-
-// https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.13
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct LocalVariableTable {
-  local_variable_table_length: ju2,
-  local_variable_table: Vec<LocalVariableTableEntry>,
-}
-
-impl LocalVariableTable {
-  fn parse(bytes: &[u8]) -> Result<(LocalVariableTable, usize)> {
-    let local_variable_table_length = ju2_from_bytes(&bytes[0..2])?;
-
-    let mut local_variable_table: Vec<LocalVariableTableEntry> = vec![];
-
-    let mut index = 2;
-
-    for _ in 0..local_variable_table_length {
-      let (entry, bytes_read) = LocalVariableTableEntry::parse(&bytes[index..])?;
-
-      index += bytes_read;
-
-      local_variable_table.push(entry);
-    }
-
-    Ok((
-      LocalVariableTable {
-        local_variable_table_length,
-        local_variable_table,
-      },
-      index,
-    ))
+      Ok(entry)
+    }).collect()
   }
 }
 
@@ -1102,7 +1348,7 @@ impl MethodParameters {
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub(crate) struct EnclosingMethod {
+pub struct EnclosingMethod {
   class_name: String,
   method_name: String,
   method_descriptor: String,
@@ -1192,6 +1438,13 @@ pub struct RecordComponent {
 }
 
 impl RecordComponent {
+  pub fn get_name_index(&self) -> ju2 { self.name_index }
+  pub fn get_descriptor_index(&self) -> ju2 { self.descriptor_index }
+
+  pub fn get_signature_index(&self) -> Option<ju2> {
+    self.attributes.signature_index()
+  }
+
   fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(RecordComponent, usize)> {
     let name_index = ju2_from_bytes(&bytes[0..2])?;
 
@@ -1220,6 +1473,8 @@ pub struct Record {
 }
 
 impl Record {
+  pub fn get_components(&self) -> &[RecordComponent] { &self.components }
+
   fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Record, usize)> {
     let components_count = ju2_from_bytes(&bytes[0..2])?;
 
@@ -1254,7 +1509,7 @@ pub enum AttributeInfoInfoEnum {
   Raw(Vec<ju1>),
   // Critical
   ConstantValue(ConstantValue), /* https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.2 */
-  Code(Code), // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.3
+  Code(Box<Code>), // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.3
   StackMapTable(StackMapTable),
   BootstrapMethods(BootstrapMethods),
   NestHost(NestHost),
@@ -1270,12 +1525,11 @@ pub enum AttributeInfoInfoEnum {
   Record(Record),
   SourceFile(SourceFile), /* https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.10 */
   LineNumberTable(LineNumberTable),
-  LocalVariableTable(LocalVariableTable),
-  LocalVariableTypeTable,
   // ================================================== //
   // Not critical
   SourceDebugExtension,
   Deprecated,
+  Ignored,
   RuntimeVisibleAnnotations(RuntimeVisibleAnnotations),
   RuntimeInvisibleAnnotations(RuntimeInvisibleAnnotations),
   RuntimeVisibleParameterAnnotations,
@@ -1292,10 +1546,6 @@ pub enum AttributeInfoInfoEnum {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct AttributeInfo {
-  attribute_name: String, // not part of original struct
-  attribute_name_index: ju2,
-  attribute_length: ju4,
-  //info: Vec<ju1>,
   info: AttributeInfoInfoEnum,
 }
 
@@ -1311,16 +1561,16 @@ impl AttributeInfo {
 
     index += 4;
 
-    let attribute_name = cp.resolve_name(attribute_name_index)?;
+    let attribute_name = cp.name_at(attribute_name_index)?;
 
     let info_slice = &bytes[index..];
 
     //debug!("{:?}", attribute_name);
-    let (info, bytes_read) = match attribute_name.as_ref() {
+    let (info, bytes_read) = match attribute_name {
       "Code" => {
         let (code, bytes_read) = Code::parse(info_slice, cp)?;
 
-        (AttributeInfoInfoEnum::Code(code), bytes_read)
+        (AttributeInfoInfoEnum::Code(Box::new(code)), bytes_read)
       }
       "SourceFile" => {
         let (source_file, bytes_read) = SourceFile::parse(info_slice)?;
@@ -1380,27 +1630,14 @@ impl AttributeInfo {
         )
       }
       "StackMapTable" => {
-        let (stackmap, bytes_read) = StackMapTable::parse(info_slice)?;
+        let length = attribute_length as usize;
 
-        (AttributeInfoInfoEnum::StackMapTable(stackmap), bytes_read)
-      }
-      "LocalVariableTable" => {
-        let (localtable, bytes_read) = LocalVariableTable::parse(info_slice)?;
-
-        (
-          AttributeInfoInfoEnum::LocalVariableTable(localtable),
-          bytes_read,
-        )
+        (AttributeInfoInfoEnum::StackMapTable(StackMapTable(get_slice_arr(info_slice, 0, length).into())), length)
       }
       "ConstantValue" => {
         let (constant, bytes_read) = ConstantValue::parse(info_slice)?;
 
         (AttributeInfoInfoEnum::ConstantValue(constant), bytes_read)
-      }
-      "LocalVariableTypeTable" => {
-        let (local, bytes_read) = LocalVariableTable::parse(info_slice)?;
-
-        (AttributeInfoInfoEnum::LocalVariableTable(local), bytes_read)
       }
       "BootstrapMethods" => {
         let (methods, bytes_read) = BootstrapMethods::parse(info_slice)?;
@@ -1431,50 +1668,66 @@ impl AttributeInfo {
 
         (AttributeInfoInfoEnum::Record(record), bytes_read)
       }
-      v => notimpl!(v),
+      // Not needed for execution, or not known: those are ignored silently (JVMS 4.7.1).
+      _ => (AttributeInfoInfoEnum::Ignored, attribute_length as usize),
     };
 
     //debug!("    Attribute: {:?}", attribute_name);
     assert_eq!(attribute_length as usize, bytes_read);
 
     let attr = AttributeInfo {
-      attribute_name,
-      attribute_name_index,
-      attribute_length,
       info,
     };
 
     Ok((attr, 2 + 4 + bytes_read))
   }
 
-  pub fn get_name(&self) -> &str {
-    &self.attribute_name
-  }
-
   pub fn get_info(&self) -> &AttributeInfoInfoEnum {
     &self.info
+  }
+
+  pub fn get_info_mut(&mut self) -> &mut AttributeInfoInfoEnum {
+    &mut self.info
+  }
+
+  /// Create a synthetic Code attribute wrapping pre-built bytecode.
+  pub fn synthetic_code(code: Code) -> Self {
+    AttributeInfo {
+      info: AttributeInfoInfoEnum::Code(Box::new(code)),
+    }
   }
 }
 
 #[derive(Debug, Clone)]
 pub struct Attributes {
-  attributes: Vec<AttributeInfo>,
+  pub(crate) attributes: Box<[AttributeInfo]>,
+  /// Few have any.
+  raw: Option<Box<RawAnnotations>>,
+}
+
+/// As the class file has them.
+#[derive(Debug, Clone, Default)]
+struct RawAnnotations {
+  annotations: Option<Box<[ju1]>>,
+  parameter_annotations: Option<Box<[ju1]>>,
+  annotation_default: Option<Box<[ju1]>>,
 }
 
 impl Attributes {
+  pub(crate) fn get_mut(&mut self, index: usize) -> &mut AttributeInfo { &mut self.attributes[index] }
+
   pub fn new(attributes: Vec<AttributeInfo>) -> Attributes {
-    Attributes { attributes }
+    Attributes { attributes: attributes.into(), raw: None }
   }
 
   pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Attributes, usize)> {
-    //debug!("[-] Parsing Attributes");
     let mut attributes: Vec<AttributeInfo> = vec![];
+    let mut raw: Option<Box<RawAnnotations>> = None;
 
     let mut index: usize = 0;
 
     let attributes_count: ju2 = ju2_from_bytes(&bytes[0..2])?;
 
-    //debug!("    Found {:?} attributes", attributes_count);
     index += 2;
 
     for _ in 0..attributes_count {
@@ -1482,16 +1735,34 @@ impl Attributes {
 
       let (attribute, size) = AttributeInfo::parse(slice, cp)?;
 
+      let content = || Some(slice[6..size].into());
+      match cp.name_at(ju2_from_bytes(&slice[0..2])?)? {
+        "RuntimeVisibleAnnotations" => raw.get_or_insert_default().annotations = content(),
+        "RuntimeVisibleParameterAnnotations" => raw.get_or_insert_default().parameter_annotations = content(),
+        "AnnotationDefault" => raw.get_or_insert_default().annotation_default = content(),
+        _ => {}
+      }
+
       index += size;
 
-      attributes.push(attribute);
+      if !matches!(attribute.info, AttributeInfoInfoEnum::Ignored) { attributes.push(attribute); }
     }
 
-    Ok((Attributes { attributes }, index))
+    Ok((Attributes { attributes: attributes.into(), raw }, index))
   }
 
-  pub fn empty() -> Attributes {
-    Attributes { attributes: vec![] }
+  pub fn empty() -> Attributes { Attributes::new(vec![]) }
+
+  pub(crate) fn raw_annotations(&self) -> Option<&[ju1]> { self.raw.as_ref()?.annotations.as_deref() }
+  pub(crate) fn raw_parameter_annotations(&self) -> Option<&[ju1]> { self.raw.as_ref()?.parameter_annotations.as_deref() }
+  pub(crate) fn raw_annotation_default(&self) -> Option<&[ju1]> { self.raw.as_ref()?.annotation_default.as_deref() }
+
+  /// The constant pool index of the generic signature.
+  pub(crate) fn signature_index(&self) -> Option<ju2> {
+    self.attributes.iter().find_map(|a| match &a.info {
+      AttributeInfoInfoEnum::Signature(signature) => Some(signature.get_signature_index()),
+      _ => None,
+    })
   }
 
   pub fn len(&self) -> usize {
@@ -1529,6 +1800,15 @@ impl Attributes {
     None
   }
 
+  pub fn get_record(&self) -> Option<&Record> {
+    for attr in &self.attributes {
+      if let AttributeInfoInfoEnum::Record(r) = attr.get_info() {
+        return Some(r);
+      }
+    }
+    None
+  }
+
   pub fn get_nest_host(&self) -> Option<&NestHost> {
     for attr in &self.attributes {
       if let AttributeInfoInfoEnum::NestHost(c) = attr.get_info() {
@@ -1538,13 +1818,12 @@ impl Attributes {
     None
   }
 
-  pub fn get_by_name(&self, name: &str) -> &AttributeInfo {
-    for a in &self.attributes {
-      if a.get_name() == name {
-        return a;
+  pub fn get_nest_members(&self) -> Option<&NestMembers> {
+    for attr in &self.attributes {
+      if let AttributeInfoInfoEnum::NestMembers(c) = attr.get_info() {
+        return Some(c);
       }
     }
-
-    panic!();
+    None
   }
 }

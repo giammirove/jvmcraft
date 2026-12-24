@@ -1,0 +1,227 @@
+//! What a call instruction calls (HotSpot's ciBytecodeStream::get_method and
+//! LinkResolver, without loading anything).
+
+use super::constant_pool::ConstantPool;
+use super::signature::Signature;
+use super::Unavailable::{self, Unresolved};
+use crate::class_loader::class_file::ClassFile;
+use crate::class_loader::methods::MethodInfo;
+use crate::compiler::dependencies::Dependency;
+use crate::compiler::runtime::dispatch::Selector;
+use crate::runtime::jvm::JavaThread;
+use crate::runtime::types::FieldRef;
+
+/// Methods and classes stay as long as the VM.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum CallTarget {
+    Method(*const MethodInfo),
+    /// Selected by the receiver's class.
+    Selected(Selector),
+    /// MethodHandle.invokeBasic: the method of the receiver's LambdaForm.
+    InvokeBasic { form: FieldRef, vmentry: FieldRef, vmtarget: FieldRef },
+    /// MethodHandle.linkToStatic and so on: the method of the MemberName, which is the last
+    /// argument and isn't passed on.
+    LinkTo { linker: Linker, vmtarget: FieldRef, vmindex: FieldRef },
+    /// invokedynamic that wasn't linked yet: the adapter in the CallSiteLink whose address is the
+    /// last argument, which isn't passed on.
+    Adapter,
+}
+
+/// Virtual and Interface select a method for the receiver, by the index in the MemberName.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Linker { Static, Special, Virtual, Interface }
+
+pub(crate) struct CallSite {
+    pub(crate) target: CallTarget,
+    pub(crate) has_receiver: bool,
+    /// Of the arguments on the operand stack, with the receiver, and the result.
+    pub(crate) signature: Signature,
+    /// The last argument, if linking the site made one: where the reference is, which the
+    /// collector keeps up to date.
+    pub(crate) appendix: Option<usize>,
+    /// What the target is right for.
+    pub(crate) dependency: Option<Dependency>,
+}
+
+pub(crate) const INVOKEVIRTUAL: u8 = 0xb6;
+pub(crate) const INVOKESPECIAL: u8 = 0xb7;
+pub(crate) const INVOKESTATIC: u8 = 0xb8;
+pub(crate) const INVOKEINTERFACE: u8 = 0xb9;
+pub(crate) const INVOKEDYNAMIC: u8 = 0xba;
+
+impl<'a> ConstantPool<'a> {
+    pub(crate) fn call_site(&self, op: u8, index: usize) -> Result<CallSite, Unavailable> {
+        if op == INVOKEDYNAMIC { return self.dynamic_call_site(index); }
+        let (class, name, desc) = self.holder.resolve_method_ref(index as u16).map_err(|_| Unresolved)?;
+        let class = self.vm.loaded_class(&class).ok_or(Unresolved)?;
+        let has_receiver = op != INVOKESTATIC;
+        let signature = Signature::parse(&desc, has_receiver);
+        let site = |target| Ok(CallSite { target, has_receiver, signature: signature.clone(), appendix: None, dependency: None });
+        let direct = |m: &MethodInfo| site(CallTarget::Method(m));
+        let selected = |(target, dependency)| Ok(CallSite { dependency, ..site(target)? });
+
+        if matches!(class.get_name(), "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle")
+            && class.get_methods().iter().any(|m| m.get_name() == name && m.has_polymorphic_signature()) {
+            let member = |name| self.well_known_field("java/lang/invoke/MemberName", name);
+            let link_to = |linker| site(CallTarget::LinkTo { linker, vmtarget: member("vmtarget")?, vmindex: member("vmindex")? });
+            return match &*name {
+                "invokeBasic" => site(CallTarget::InvokeBasic {
+                    form: self.well_known_field("java/lang/invoke/MethodHandle", "form")?,
+                    vmentry: self.well_known_field("java/lang/invoke/LambdaForm", "vmentry")?,
+                    vmtarget: member("vmtarget")?,
+                }),
+                "linkToStatic" => link_to(Linker::Static),
+                "linkToSpecial" => link_to(Linker::Special),
+                "linkToVirtual" => link_to(Linker::Virtual),
+                "linkToInterface" => link_to(Linker::Interface),
+                _ => self.method_handle_call_site(index, signature),
+            };
+        }
+        match op {
+            INVOKESTATIC => {
+                let method = self.find_method(class, &name, &desc)?.filter(|m| m.is_static()).ok_or(Unresolved)?;
+                // SAFETY: the holder outlives its method.
+                if !self.vm.is_initialized(unsafe { &*method.holder() }) { return Err(Unresolved); }
+                direct(method)
+            }
+            INVOKESPECIAL => {
+                let mut method = self.find_method(class, &name, &desc)?.ok_or(Unresolved)?;
+                // JVMS 6.5: super.method() is that of the direct superclass.
+                let is_super_call = name != "<init>" && !method.is_private() && !class.is_interface()
+                    && !std::ptr::eq(class, self.holder) && self.holder.has_parent();
+                if is_super_call {
+                    let parent = self.vm.loaded_class(self.holder.get_parent_name()).ok_or(Unresolved)?;
+                    method = self.find_method(parent, &name, &desc)?.ok_or(Unresolved)?;
+                }
+                if method.is_static() { return Err(Unresolved); }
+                direct(method)
+            }
+            INVOKEINTERFACE => {
+                if !class.is_interface() { return Err(Unresolved); }
+                let is_wanted = |m: &MethodInfo| m.get_name() == name && m.get_descriptor() == desc && !m.is_static();
+                let (_, interfaces) = self.supertypes(class)?;
+                for i in std::iter::once(class).chain(interfaces) {
+                    let Some(index) = i.get_methods().iter().position(|m| is_wanted(m)) else { continue };
+                    let method = &i.get_methods()[index];
+                    return if method.is_private() { direct(method) } else { site(CallTarget::Selected(Selector::Interface { interface: i, index })) };
+                }
+                self.virtual_target(self.vm.loaded_class("java/lang/Object").ok_or(Unresolved)?, &name, &desc).and_then(selected)
+            }
+            _ => self.virtual_target(class, &name, &desc).and_then(selected),
+        }
+    }
+
+    /// What a call of `method` through a MemberName calls, if it selects.
+    pub(crate) fn selected_target(&self, method: &MethodInfo) -> Result<(CallTarget, Option<Dependency>), Unavailable> {
+        // SAFETY: the holder outlives its method.
+        let holder = unsafe { method.holder().as_ref() }.ok_or(Unresolved)?;
+        if !holder.is_interface() { return self.virtual_target(holder, method.get_name(), method.get_descriptor()); }
+        if method.is_private() { return Ok((CallTarget::Method(method), None)); }
+        let index = holder.get_methods().iter().position(|m| std::ptr::eq(&**m, method)).ok_or(Unresolved)?;
+        Ok((CallTarget::Selected(Selector::Interface { interface: holder, index }), None))
+    }
+
+    /// LinkResolver::linktime_resolve_virtual_method
+    fn virtual_target(&self, class: &ClassFile, name: &str, desc: &str) -> Result<(CallTarget, Option<Dependency>), Unavailable> {
+        const ACC_FINAL: u16 = 0x10;
+        let (classes, _) = self.supertypes(class)?;
+        let declared = classes.iter().flat_map(|c| c.get_methods()).find(|m| m.get_name() == name && m.get_descriptor() == desc);
+        if let Some(m) = declared {
+            if m.is_static() { return Err(Unresolved); }
+            // Method::can_be_statically_bound
+            let is_final = (m.get_access_flags() | class.get_access_flags()) & ACC_FINAL != 0 && !class.is_array_klass;
+            if m.is_private() || (is_final && !m.is_abstract()) { return Ok((CallTarget::Method(&**m), None)); }
+        }
+        // Without a declaration it comes from an interface.
+        if !class.vtable_built.load(std::sync::atomic::Ordering::Acquire) { return Err(Unresolved); }
+        let index = class.vtable.iter().position(|e| e.get_name() == name && e.get_descriptor() == desc).ok_or(Unresolved)?;
+        let selector = Selector::Virtual { class: classes[0], index };
+        Ok(match Dependency::unique_concrete_method(classes[0], selector) {
+            Some((method, dependency)) => (CallTarget::Method(method), Some(dependency)),
+            None => (CallTarget::Selected(selector), None),
+        })
+    }
+
+    /// The superclasses of a class, itself first, and all its superinterfaces.
+    fn supertypes(&self, class: &ClassFile) -> Result<(Vec<&'a ClassFile>, Vec<&'a ClassFile>), Unavailable> {
+        let loaded = |name: &str| self.vm.loaded_class(name).ok_or(Unresolved);
+        let mut classes = vec![loaded(class.get_name())?];
+        while let Some(c) = classes.last().filter(|c| c.has_parent()) { classes.push(loaded(c.get_parent_name())?); }
+        let mut interfaces: Vec<&ClassFile> = vec![];
+        let mut names: Vec<_> = classes.iter().map(|c| c.get_interfaces_arc()).collect();
+        while let Some(some) = names.pop() {
+            for name in some.iter() {
+                let i = loaded(name)?;
+                if interfaces.iter().any(|&known| std::ptr::eq(known, i)) { continue; }
+                interfaces.push(i);
+                names.push(i.get_interfaces_arc());
+            }
+        }
+        Ok((classes, interfaces))
+    }
+
+    /// JVMS 5.4.3.3
+    fn find_method(&self, class: &ClassFile, name: &str, desc: &str) -> Result<Option<&'a MethodInfo>, Unavailable> {
+        let (classes, interfaces) = self.supertypes(class)?;
+        let find = |c: &&'a ClassFile| -> Option<&'a MethodInfo> {
+            c.get_methods().iter().find(|m| m.get_name() == name && m.get_descriptor() == desc).map(|m| &**m)
+        };
+        if let Some(m) = classes.iter().find_map(find) { return Ok(Some(m)); }
+        let inherited: Vec<_> = interfaces.iter().filter_map(find).filter(|m| !m.is_static() && !m.is_private()).collect();
+        // The maximally-specific ones: no other interface that has the method extends theirs.
+        let mut specific = vec![];
+        for m in &inherited {
+            let mut is_overridden = false;
+            for other in &inherited {
+                if std::ptr::eq(m.holder(), other.holder()) { continue; }
+                // SAFETY: the holder outlives its method.
+                let (_, extended) = self.supertypes(unsafe { &*other.holder() })?;
+                is_overridden |= extended.iter().any(|&i| std::ptr::eq(i, m.holder()));
+            }
+            if !is_overridden { specific.push(*m); }
+        }
+        let mut concrete = specific.iter().filter(|m| !m.is_abstract());
+        match (concrete.next(), concrete.next()) {
+            (Some(_), Some(_)) => Err("call to a method of several interfaces".into()),
+            (one, _) => Ok(one.or(specific.first()).copied()),
+        }
+    }
+
+    pub(crate) fn well_known_field(&self, class: &str, name: &str) -> Result<FieldRef, Unavailable> {
+        let layout = self.vm.loaded_class(class).ok_or(Unresolved)?.field_layout_if_built().ok_or(Unresolved)?;
+        layout.find_field(class, name).ok_or(Unresolved)
+    }
+
+    /// A call of MethodHandle.invoke, invokeExact or a VarHandle accessor. A linked one calls its adapter, with the
+    /// appendix behind the arguments (Interpreter: invokehandle).
+    fn method_handle_call_site(&self, index: usize, signature: Signature) -> Result<CallSite, Unavailable> {
+        let linked = self.holder.resolved_virtuals.get(index).and_then(|a| a.get()).ok_or(Unresolved)?;
+        if linked.vtable_slot != JavaThread::INVOKEHANDLE_SLOT { return Err(Unresolved); }
+        let appendix = self.holder.resolved_references.get(index).and_then(|r| r.get()).ok_or(Unresolved)?;
+        Ok(CallSite {
+            target: CallTarget::Method(linked.linked_method as *const MethodInfo),
+            has_receiver: true,
+            signature,
+            appendix: Some(appendix as *const _ as usize),
+            dependency: None,
+        })
+    }
+
+    /// That of an invokedynamic without its appendix, linked or not.
+    pub(crate) fn dynamic_signature(&self, index: usize) -> Option<Signature> {
+        Some(Signature::parse(&self.holder.resolve_invokedynamic(index as u16).ok()?.2, false))
+    }
+
+    /// The same for invokedynamic.
+    fn dynamic_call_site(&self, index: usize) -> Result<CallSite, Unavailable> {
+        let linked = self.holder.resolved_indy.get(index).and_then(|a| a.get()?.linked()).ok_or(Unresolved)?;
+        let (_, _, descriptor) = self.holder.resolve_invokedynamic(index as u16).map_err(|_| Unresolved)?;
+        Ok(CallSite {
+            target: CallTarget::Method(linked.code.method_ptr),
+            has_receiver: false,
+            signature: Signature::parse(&descriptor, false),
+            appendix: Some(&raw const linked.appendix as usize),
+            dependency: None,
+        })
+    }
+}

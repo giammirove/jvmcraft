@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install  # that of rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint
+      - run: cargo check --no-default-features  # without the compilers, as on ARM
+
+  # What needs no tests of others: `make test` downloads OpenJDK's, Mauve and Minecraft.
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: runtime
+          key: jdk-${{ runner.os }}-${{ hashFiles('scripts/setup-jdk.sh') }}
+      - run: make
+      - run: scripts/setup-jdk.sh 25
+      - name: The same output as HotSpot
+        run: scripts/outcheck.sh
+        env:
+          OUTCHECK_JOBS: 3

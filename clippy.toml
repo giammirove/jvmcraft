@@ -1,0 +1,2 @@
+# The handlers of the interpreter have 8 arguments: its registers. A new frame has 10 parts.
+too-many-arguments-threshold = 10

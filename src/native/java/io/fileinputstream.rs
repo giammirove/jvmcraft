@@ -3,140 +3,206 @@ use color_eyre::eyre::{eyre, Result};
 use log::warn;
 use std::ffi::CString;
 
-impl JVM {
-  pub(crate) fn native_dispatcher_java_io_fileinputstream(
-    &mut self,
-    name: &str,
-    type_str: &str,
-  ) -> Result<Option<types::Type>> {
+impl JavaThread {
+  /// Link-time native lookup (HotSpot NativeLookup): selects the handler
+  /// once per call site; the site caches the returned entry.
+  #[allow(unused_variables)]
+  pub(crate) fn lookup_java_io_fileinputstream(_class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
     match (name, type_str) {
-      ("initIDs", "()V") => self.exec_native_java_io_fileinputstream_init_ids(),
-      ("open0", "(Ljava/lang/String;)V") => self.exec_native_java_io_fileinputstream_open0(),
-      ("read0", "()I") => self.exec_native_java_io_fileinputstream_read0(),
-      ("readBytes", "([BII)I") => self.exec_native_java_io_fileinputstream_read_bytes(),
-      _ => Err(eyre!(errors::InternalError::NativeNotImplemented(
-        "java/io/FileInputStream".to_string(),
-        name.to_owned(),
-        type_str.to_owned()
-      ))),
+      ("initIDs", "()V") => Self::nat_fileinputstream_init_i_ds,
+      ("open0", "(Ljava/lang/String;)V") => Self::nat_fileinputstream_open0,
+      ("read0", "()I") => Self::nat_fileinputstream_read0,
+      ("readBytes", "([BII)I") => Self::nat_fileinputstream_read_bytes,
+      ("skip0", "(J)J") => Self::nat_fileinputstream_skip0,
+      ("available0", "()I") => Self::nat_fileinputstream_available0,
+      _ => Self::nat_fileinputstream,
     }
   }
 
-  fn exec_native_java_io_fileinputstream_init_ids(&mut self) -> Result<Option<types::Type>> {
-    warn!("java/io/FileInputStream.initIDs not supported");
-
-    let ret_value = types::Type::Boolean(false);
-    self.push_stack(ret_value)?;
-    Ok(Some(ret_value))
+  /// `("initIDs", "()V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_init_i_ds(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_init_ids()
   }
 
-  fn exec_native_java_io_fileinputstream_open0(&mut self) -> Result<Option<types::Type>> {
-    let filepath_ref = self.pop_stack()?.as_ref()?; // String
-    let this_ref = self.pop_stack()?.as_ref()?; // java/io/FileInputStream
+  /// `("open0", "(Ljava/lang/String;)V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_open0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_open0(args)
+  }
 
-    let filepath = self.heap.get_string(filepath_ref)?;
-    let this = self.heap.get_obj_instance_mut(this_ref)?;
+  /// `("read0", "()I")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_read0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_read0(args)
+  }
+
+  /// `("readBytes", "([BII)I")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_read_bytes(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_read_bytes(args)
+  }
+
+  /// `("skip0", "(J)J")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_skip0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_skip0(args)
+  }
+
+  /// `("available0", "()I")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream_available0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.exec_native_java_io_fileinputstream_available0(args)
+  }
+
+  /// `_`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_fileinputstream(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    Err(eyre!(errors::InternalError::NativeNotImplemented(
+            "java/io/FileInputStream".to_string(),
+            name.to_owned(),
+            type_str.to_owned()
+          )))
+  }
+
+  /// FileInputStream.available0() — 1:1 with HotSpot's io_util_md.c
+  /// handleAvailable: for a char/fifo/socket fd use ioctl(FIONREAD); for a
+  /// regular file return (size - current position) via fstat + lseek. Returns
+  /// the count clamped to i32 (JNI narrows the jlong). Was hardcoded to 0,
+  /// which broke InputStream.available() for every FileInputStream — including
+  /// the FileInputStream that Class.getResourceAsStream opens for a class/data
+  /// resource (readAllBytes still worked, but available()==0 broke code that
+  /// pre-sizes buffers or checks availability; Mauve ObjectInputStream.
+  /// ClassLoaderTest's MyClassLoader.defineClass relied on it).
+  fn exec_native_java_io_fileinputstream_available0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    let this_ref = args.recv().as_ref(); // java/io/FileInputStream
+    let this = vm!(self, heap).get_obj_view(this_ref)?;
+    let fd_ref = this.get_field("fd")?.as_ref();
+    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
+    let fd = fd_obj.get_field("fd")?.as_int();
+
+    if fd < 0 {
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", "Stream Closed").0);
+      return Ok(types::Slot::NONE);
+    }
+
+    // fstat to classify the fd.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut size: i64 = -1;
+    if unsafe { libc::fstat(fd, &mut st) } != -1 {
+      let mode = st.st_mode & libc::S_IFMT;
+      if mode == libc::S_IFCHR || mode == libc::S_IFIFO || mode == libc::S_IFSOCK {
+        // Pipe/char/socket: ask the kernel how many bytes are ready.
+        let mut n: libc::c_int = 0;
+        let r = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+        if r >= 0 {
+          let ret = types::Slot::int(n.max(0));
+          return Ok(ret);
+        }
+      } else if mode == libc::S_IFREG {
+        size = st.st_size;
+      }
+    }
+
+    // Regular file (or fstat/ioctl fallthrough): available = size - current pos.
+    let current = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+    if current == -1 {
+      let ret = types::Slot::int(0);
+      return Ok(ret);
+    }
+    if size < current {
+      size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+      if size == -1 || unsafe { libc::lseek(fd, current, libc::SEEK_SET) } == -1 {
+        let ret = types::Slot::int(0);
+        return Ok(ret);
+      }
+    }
+
+    // Clamp the jlong byte count to i32 as the JNI layer does.
+    let avail = (size - current).clamp(0, i32::MAX as i64) as i32;
+    let ret = types::Slot::int(avail);
+    Ok(ret)
+  }
+
+  fn exec_native_java_io_fileinputstream_init_ids(&mut self) -> Result<types::Slot> {
+    warn!("java/io/FileInputStream.initIDs not supported");
+    // initIDs is ()V — no return value
+    Ok(types::Slot::NONE)
+  }
+
+  fn exec_native_java_io_fileinputstream_open0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    let filepath_ref = args.params[0].as_ref(); // String
+    let this_ref = args.recv().as_ref(); // java/io/FileInputStream
+
+    let filepath = vm!(self, heap).get_string(filepath_ref)?;
 
     let c_path = CString::new(filepath.clone())?;
 
-    let fd = unsafe { libc::open(c_path.as_ptr(), 666) };
+    let this = self.gc_root(this_ref);
+    let fd = self.blocking_native(true, || unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) });
+    let this = vm!(self, heap).get_obj_view(this.get())?;
 
     if fd < 0 {
-      return Err(eyre!(errors::JavaException::FileNotFound(filepath)));
+      let msg = format!("{} ({})", filepath, std::io::Error::last_os_error());
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/FileNotFoundException", &msg).0); return Ok(types::Slot::NONE);
     }
 
-    let fd_ref = this.get_field("fd")?.as_ref()?; // java/io/FileDescriptor
-    let fd_obj = self.heap.get_obj_instance_mut(fd_ref)?;
+    // HotSpot rejects directories at open time (open(2) on a dir succeeds on
+    // Unix, but read(2) would fail): fstat and, if a directory, close + throw
+    // FileNotFoundException "<path> (Is a directory)".
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0
+      && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+    {
+      self.blocking_native(true, || unsafe { libc::close(fd) });
+      let msg = format!("{} (Is a directory)", filepath);
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/FileNotFoundException", &msg).0); return Ok(types::Slot::NONE);
+    }
 
-    fd_obj.put_field("fd", types::Type::Integer(fd))?;
+    let fd_ref = this.get_field("fd")?.as_ref(); // java/io/FileDescriptor
+    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
 
-    Ok(None)
+    fd_obj.put_field("fd", types::Slot::int(fd))?;
+
+    Ok(types::Slot::NONE)
   }
 
-  fn exec_native_java_io_fileinputstream_read_bytes(&mut self) -> Result<Option<types::Type>> {
-    let read_len = self.pop_ioperand()? as usize;
-    let offset = self.pop_ioperand()? as usize;
-    let array_ref = self.pop_stack()?.as_ref()?; // [B
-    let this_ref = self.pop_stack()?.as_ref()?; // java/io/FileInputStream
-
-    let this = self.heap.get_obj_instance_mut(this_ref)?;
-    let fd_ref = this.get_field("fd")?.as_ref()?;
-    let fd_obj = self.heap.get_obj_instance_mut(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_integer()?;
-
-    let array = self.heap.get_array_instance_mut(array_ref)?;
-    let array_len = array.get_elements().len();
-
-    if offset + read_len > array_len {
-      return Err(eyre!(errors::JavaException::ArrayIndexOutOfBounds(
-        offset + read_len,
-        array_len
-      )));
-    }
-
-    let mut buffer = vec![0u8; array_len];
-
-    let bytes_read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, array_len) };
-
-    match bytes_read.cmp(&0) {
-      std::cmp::Ordering::Less => {
-        return Err(eyre!(errors::JavaException::IO(format!(
-          "Failed to to read from {}",
-          fd
-        ))));
-      }
-      std::cmp::Ordering::Equal => {
-        let ret_value = types::Type::Integer(-1);
-        self.push_stack(ret_value)?;
-        return Ok(Some(ret_value)); // EOF
-      }
-      _ => {}
-    };
-
-    for (i, buf) in buffer.iter().enumerate().take(bytes_read as usize) {
-      array.set(offset + i, types::Type::Byte(*buf as i8))?;
-    }
-
-    let ret_value = types::Type::Integer(bytes_read as i32);
-    self.push_stack(ret_value)?;
-    Ok(Some(ret_value))
+  fn exec_native_java_io_fileinputstream_read_bytes(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    self.io_read_bytes(args.recv().as_ref(), args.params[0].as_ref(), args.params[1].as_int(), args.params[2].as_int())
   }
 
-  fn exec_native_java_io_fileinputstream_read0(&mut self) -> Result<Option<types::Type>> {
-    let this_ref = self.pop_stack()?.as_ref()?; // java/io/FileInputStream
+  /// FileInputStream.skip0(long n) — HotSpot lseeks SEEK_CUR by n and returns
+  /// the number of bytes actually skipped (end - cur).
+  fn exec_native_java_io_fileinputstream_skip0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    let to_skip = args.params[0].as_long();
+    let this_ref = args.recv().as_ref(); // java/io/FileInputStream
 
-    let this = self.heap.get_obj_instance_mut(this_ref)?;
-    let fd_ref = this.get_field("fd")?.as_ref()?;
-    let fd_obj = self.heap.get_obj_instance(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_integer()?;
+    let this = vm!(self, heap).get_obj_view(this_ref)?;
+    let fd_ref = this.get_field("fd")?.as_ref();
+    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
+    let fd = fd_obj.get_field("fd")?.as_int();
 
     if fd < 0 {
-      return Err(eyre!(errors::JavaException::IO(
-        "Failed to to read from inputstream".to_string()
-      )));
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", "Stream Closed").0);
+      return Ok(types::Slot::NONE);
     }
 
-    let mut buffer = vec![0u8; 1];
+    let cur = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+    if cur < 0 {
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", "Seek error").0);
+      return Ok(types::Slot::NONE);
+    }
+    let end = unsafe { libc::lseek(fd, to_skip, libc::SEEK_CUR) };
+    if end < 0 {
+      self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", "Seek error").0);
+      return Ok(types::Slot::NONE);
+    }
 
-    let bytes_read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, 1) };
+    let ret = types::Slot::long((end - cur) as i64);
+    Ok(ret)
+  }
 
-    match bytes_read.cmp(&0) {
-      std::cmp::Ordering::Less => {
-        return Err(eyre!(errors::JavaException::IO(format!(
-          "Failed to to read from {}",
-          fd
-        ))));
-      }
-      std::cmp::Ordering::Equal => {
-        let ret_value = types::Type::Integer(-1);
-        self.push_stack(ret_value)?;
-        return Ok(Some(ret_value)); // EOF
-      }
-      _ => {}
-    };
-
-    let ret_value = types::Type::Integer(buffer[0] as i32);
-    self.push_stack(ret_value)?;
-    Ok(Some(ret_value))
+  fn exec_native_java_io_fileinputstream_read0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
+    self.io_read_single(args.recv().as_ref())
   }
 }

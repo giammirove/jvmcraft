@@ -1,0 +1,15 @@
+[package]
+name = "jvmcraft_jni_test"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone helper library used by JNI dispatch tests in the parent crate.
+# Built into a cdylib that Java's `System.load(...)` can dlopen, with JNI
+# functions (`Java_TestJniDispatch_*`) the Rust integration tests verify.
+# Not part of the main jvmcraft workspace — built ad-hoc by the Makefile.
+
+[lib]
+name = "jvmcraft_jni_test"
+crate-type = ["cdylib"]
+
+[dependencies]

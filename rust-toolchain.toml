@@ -1,0 +1,5 @@
+# Nightly is required for the threaded interpreter (`explicit_tail_calls`,
+# see src/runtime/jvm/threaded.rs). Pinned so builds are reproducible.
+[toolchain]
+channel = "nightly-2025-08-16"
+components = ["clippy", "rustfmt"]

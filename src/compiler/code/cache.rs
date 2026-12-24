@@ -1,0 +1,124 @@
+//! The memory of compiled code and stubs (HotSpot's CodeCache).
+
+use super::debug_info::DebugInformation;
+use super::exception_cache::ExceptionCache;
+use super::nmethod::{CompiledCode, Nmethod};
+use crate::class_loader::methods::MethodInfo;
+use crate::compiler::{ci::signature::Signature, options::Options, runtime::adapters::I2cAdapter, runtime::call_linking::CallStubs, Bailout, CompLevel};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+/// -XX:ReservedCodeCacheSize with -XX:TieredStopAtLevel=1. The kernel provides the
+/// pages as they are used.
+const RESERVED_SIZE: usize = 48 << 20;
+/// -XX:CodeCacheSegmentSize of such a VM: what is allocated starts and ends with a segment.
+const SEGMENT_SIZE: usize = 64;
+const SEGMENTS: usize = RESERVED_SIZE / SEGMENT_SIZE;
+const MAPPING_SIZE: usize = RESERVED_SIZE + SEGMENTS * size_of::<AtomicPtr<Nmethod>>();
+
+pub(crate) struct CodeCache {
+    /// The code, and behind it the owner of each segment.
+    base: *mut u8,
+    allocated: Mutex<Allocated>,
+    pub(crate) call_stubs: Mutex<CallStubs>,
+}
+
+#[derive(Default)]
+struct Allocated {
+    bytes: usize,
+    /// Boxed: methods point to them.
+    #[allow(clippy::vec_box)]
+    nmethods: Vec<Box<Nmethod>>,
+}
+
+// SAFETY: `base` is written only below `allocated.bytes`, under its lock, before
+// the address is given out.
+unsafe impl Send for CodeCache {}
+unsafe impl Sync for CodeCache {}
+
+impl CodeCache {
+    pub(crate) fn reserve() -> std::io::Result<Self> {
+        // SAFETY: a new anonymous mapping.
+        let base = unsafe {
+            libc::mmap(std::ptr::null_mut(), MAPPING_SIZE, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0)
+        };
+        if base == libc::MAP_FAILED { return Err(std::io::Error::last_os_error()); }
+        Ok(CodeCache { base: base as *mut u8, allocated: Mutex::default(), call_stubs: Mutex::default() })
+    }
+
+    /// The compiled method in each segment, null for other code (CodeHeap's segment map).
+    fn owners(&self) -> &[AtomicPtr<Nmethod>] {
+        // SAFETY: within the mapping, which starts out as zeros, and only used here.
+        unsafe { std::slice::from_raw_parts(self.base.add(RESERVED_SIZE).cast(), SEGMENTS) }
+    }
+
+    /// Copy position-independent code into the cache.
+    pub(crate) fn add(&self, code: &[u8]) -> Result<*const u8, Bailout> { self.copy(&mut self.allocated.lock(), code) }
+
+    fn copy(&self, allocated: &mut Allocated, code: &[u8]) -> Result<*const u8, Bailout> {
+        let start = allocated.bytes.next_multiple_of(SEGMENT_SIZE);
+        if start + code.len() > RESERVED_SIZE { return Err("CodeCache is full"); }
+        allocated.bytes = start + code.len();
+        // SAFETY: within the mapping (checked above) and not given out yet.
+        unsafe {
+            let entry = self.base.add(start);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), entry, code.len());
+            Ok(entry)
+        }
+    }
+
+    /// nmethod::new_nmethod
+    pub(crate) fn install(&self, method: &MethodInfo, level: CompLevel, osr_bci: Option<usize>, code: CompiledCode, i2c: I2cAdapter) -> Result<*mut Nmethod, Bailout> {
+        let signature = Signature::of_code(method, osr_bci);
+        let mut allocated = self.allocated.lock();
+        let mut nmethod = Box::new(Nmethod {
+            method,
+            level,
+            osr_bci,
+            osr_link: std::ptr::null(),
+            code: self.copy(&mut allocated, &code.code)?,
+            entries: code.entries,
+            call_sites: code.call_sites,
+            size: code.code.len(),
+            debug_info: DebugInformation::new(&code.debug_info),
+            frame_size: code.frame_size,
+            unwind: code.unwind,
+            deoptimization: code.deoptimization,
+            original_pc: code.original_pc,
+            faults: code.faults,
+            not_entrant: AtomicBool::default(),
+            exception_cache: ExceptionCache::default(),
+            _objects: code.objects,
+            i2c,
+            result: signature.result,
+            size_of_parameters: signature.params.iter().map(|p| p.size()).sum(),
+        });
+        let address: *mut Nmethod = &mut *nmethod;
+        let start = nmethod.code_begin() - self.base as usize;
+        for owner in &self.owners()[start / SEGMENT_SIZE..(start + nmethod.size).div_ceil(SEGMENT_SIZE)] {
+            owner.store(address, Ordering::Release);
+        }
+        if Options::get().perf_map { nmethod.write_to_perf_map(); }
+        allocated.nmethods.push(nmethod);
+        Ok(address)
+    }
+
+    /// CodeCache::find_blob: the compiled method with the address `pc` in its code.
+    /// Without a lock: every exception and every walk of a stack asks for each frame.
+    pub(crate) fn find(&self, pc: usize) -> Option<&Nmethod> {
+        let owner = self.owners().get(pc.wrapping_sub(self.base as usize) / SEGMENT_SIZE)?;
+        // SAFETY: null, or complete before it was stored; boxed, and never removed.
+        let nmethod = unsafe { owner.load(Ordering::Acquire).as_ref() }?;
+        (pc < nmethod.code_begin() + nmethod.size).then_some(nmethod)
+    }
+}
+
+impl Drop for CodeCache {
+    fn drop(&mut self) {
+        super::signals::remove(self);
+        // SAFETY: the mapping made by `reserve`; the VM, and all its Java threads,
+        // are gone.
+        unsafe { libc::munmap(self.base as *mut libc::c_void, MAPPING_SIZE); }
+    }
+}

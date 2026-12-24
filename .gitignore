@@ -1,15 +1,52 @@
+# The JDKs whose classes JVMCraft runs (scripts/setup-jdk.sh)
+/runtime/
+# All else that is downloaded or made here: Minecraft and its server, benchmarks, logs
+/local/
 /target
-/jdk
-/trash
+tests/native_jni_test/target
+/tests/native/*.so
 /classes
 *.profraw
 /coverage
 /java
-/samples/*.class
 *.class
-Cargo.lock
-java_modules
-openjdk-23.0.2
-openjdk
-minecraft
 log
+
+# Runtime artifacts (logs, crash dumps, scratch output)
+/crash-reports/
+/debug/
+/logs/
+*.log
+*.out
+*.tmp
+/error.log
+
+# Minecraft server runtime state (generated on launch)
+banned-ips.json
+banned-players.json
+ops.json
+usercache.json
+whitelist.json
+world/
+
+# Loose scratch files written by ad-hoc test runs
+/1
+frozen_serial
+raftmpfile
+tmpfile
+.claude/
+/core
+
+# Scratch/session artifacts (accidentally committed once; never again)
+failed_test
+openjdk.tar.gz
+chat*.json
+logging
+wow
+tee
+test_data.bin
+profile.json.gz
+
+# Minecraft server runtime config (generated on launch; may hold rcon.password)
+server.properties
+eula.txt

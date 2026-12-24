@@ -1,12 +1,13 @@
+use std::sync::Arc;
 use color_eyre::eyre::Result;
 use log::debug;
 
 use super::constant_pool::ConstantPool;
 use crate::utils::*;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Interfaces {
-  interfaces: Vec<String>,
+  interfaces: Arc<Vec<String>>,
 }
 
 impl Interfaces {
@@ -35,18 +36,22 @@ impl Interfaces {
       interfaces.push(intername);
     }
 
-    Ok((Interfaces { interfaces }, index))
+    Ok((Interfaces { interfaces: Arc::new(interfaces) }, index))
   }
 
   pub fn empty() -> Interfaces {
-    Interfaces { interfaces: vec![] }
+    Interfaces { interfaces: Arc::new(vec![]) }
   }
 
   pub fn add_interface(&mut self, interface: String) {
-    self.interfaces.push(interface)
+    Arc::make_mut(&mut self.interfaces).push(interface)
   }
 
   pub fn get_interfaces(&self) -> &Vec<String> {
     &self.interfaces
+  }
+
+  pub fn clone_arc(&self) -> Arc<Vec<String>> {
+    self.interfaces.clone()
   }
 }
