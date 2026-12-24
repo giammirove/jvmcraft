@@ -29,7 +29,6 @@ impl Opr {
     pub(crate) fn is_stack(self) -> bool { matches!(self, Opr::Slot(_) | Opr::Arg(_) | Opr::Out(_)) }
 }
 
-pub(crate) fn is_float(ty: BasicType) -> bool { matches!(ty, BasicType::Float | BasicType::Double) }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BinOp { Add, Sub, Mul, Div, And, Or, Xor }

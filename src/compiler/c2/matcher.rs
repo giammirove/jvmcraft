@@ -10,7 +10,7 @@ use crate::compiler::asm::x86_64::{Alu, CountBits, Reg, ShiftKind, Sse};
 use crate::compiler::ci::call_site::CallTarget;
 use crate::compiler::ci::intrinsics::BitOp;
 use crate::compiler::ci::signature::BasicType;
-use crate::compiler::runtime::adapters::{java_calling_convention, ArgLocation};
+use crate::compiler::runtime::stubs::{java_calling_convention, ArgLocation};
 use crate::compiler::runtime::call_linking::LINK_TO_MEMBER;
 use crate::compiler::runtime::fmod::{drem, frem};
 use crate::compiler::runtime::macro_assembler::{ARRAY_LENGTH_OFFSET, KLASS_OFFSET, PRIMARY_SUPERS_OFFSET};

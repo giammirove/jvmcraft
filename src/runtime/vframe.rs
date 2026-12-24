@@ -15,7 +15,8 @@ use crate::runtime::jvm::JavaThread;
 pub(crate) enum VFrame<'a> {
     Interpreted(&'a Frame),
     #[cfg(jit)]
-    Compiled { method: &'a MethodInfo, bci: usize },
+    /// `depth`: how many methods are inlined in this one, down to the call.
+    Compiled { method: &'a MethodInfo, bci: usize, frame: CompiledFrame<'a>, depth: usize },
     /// A native method: class, name and descriptor.
     Native([&'a str; 3]),
 }
@@ -100,7 +101,7 @@ impl<'a> Iterator for VframeStream<'a> {
             let is_last = positions.len() == 0;
             self.compiled = if is_last { frame.sender(self.thread).map(|f| (f, 0)) } else { Some((frame, index + 1)) };
             // SAFETY: a method outlives its code.
-            return Some(VFrame::Compiled { method: unsafe { &*method }, bci });
+            return Some(VFrame::Compiled { method: unsafe { &*method }, bci, frame, depth: index });
         }
         // SAFETY: a NativeFrame outlives the native call it describes.
         if let Some(native) = unsafe { self.native.as_ref() }.filter(|n| n.depth >= self.remaining) {
@@ -123,7 +124,7 @@ impl<'a> VframeStream<'a> {
             // SAFETY: an anchor is in a frame that is still active.
             let anchor = unsafe { self.anchor.as_ref() }.filter(|a| a.depth >= self.remaining)?;
             // Both are on the native stack, which grows down.
-            if !self.native.is_null() && (self.native as usize) < anchor.last_sp as usize { return None; }
+            if !self.native.is_null() && (self.native as usize) < std::ptr::from_ref(anchor) as usize { return None; }
             self.anchor = anchor.prev;
             let first = self.thread.last_compiled_frame(anchor);
             if first.is_some() { return first; }

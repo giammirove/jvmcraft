@@ -1,9 +1,7 @@
 //! What the code of both compilers has in common (macroAssembler_x86.cpp, and stubs of
 //! sharedRuntime_x86_64.cpp).
 
-use super::adapters::THREAD;
-use super::deoptimization::run_unpacked_frame;
-use super::exceptions::{throw_stack_overflow, unwind_exception};
+use super::stubs::{run_unpacked_frame, throw_stack_overflow, unwind_exception, THREAD};
 use super::frames::CompiledState;
 use super::vm_calls::VmCall;
 use super::Environment;
@@ -44,8 +42,8 @@ const UNROLLED_CLEAR: i32 = 64;
 const PREFETCH_DISTANCE: i32 = 256;
 const CACHE_LINE: i32 = 64;
 const PAGE_SIZE: i32 = 4096;
-const POLLING_PAGE: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, polling_page)) as i32);
-const STACK_LIMIT: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, stack_limit)) as i32);
+const POLLING_PAGE: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, machine.polling_page)) as i32);
+const STACK_LIMIT: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, machine.stack_limit)) as i32);
 
 impl Assembler {
     /// MacroAssembler::safepoint_poll: a read that faults if the VM wants a safepoint. Gives

@@ -416,10 +416,17 @@ pub(crate) fn threads_for(compiler: CompilerKind, queue_size: usize) -> usize {
     }
 }
 /// os::free_memory
+#[cfg(not(target_family = "wasm"))]
 fn free_memory() -> usize {
     // SAFETY: sysinfo fills it.
     let info = unsafe { let mut info: libc::sysinfo = std::mem::zeroed(); libc::sysinfo(&mut info); info };
     info.freeram as usize * info.mem_unit as usize
+}
+/// There it is what the memory can grow to.
+#[cfg(target_family = "wasm")]
+fn free_memory() -> usize {
+    // SAFETY: no preconditions.
+    unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) as usize * libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
 /// -XX:CICompilerCountPerCPU, a third of them for C1. If there is only one compiler, it has all.

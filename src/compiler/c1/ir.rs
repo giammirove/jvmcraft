@@ -60,6 +60,8 @@ impl Const {
     pub(crate) fn as_immediate(self) -> Option<i32> { self.as_integer().and_then(|v| i32::try_from(v).ok()) }
 }
 
+pub(crate) fn is_float(ty: BasicType) -> bool { matches!(ty, BasicType::Float | BasicType::Double) }
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ArithOp { Add, Sub, Mul, Div, Rem, And, Or, Xor }
 
@@ -294,11 +296,12 @@ impl Instr {
 /// From an instruction to an exception handler that covers it (XHandler).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExceptionEdge {
-    pub(crate) handler: BlockId,
+    /// None: the interpreter runs it, for which the frame is deoptimized.
+    pub(crate) handler: Option<BlockId>,
     /// How many calls up from the instruction's method the handler's is.
     pub(crate) depth: usize,
     pub(crate) handler_bci: usize,
-    /// The index in `Block::exception_states` of the handler.
+    /// The index in `Block::exception_states` of the handler, if there is one.
     pub(crate) state: usize,
 }
 
@@ -345,6 +348,20 @@ impl End {
         };
         a.into_iter().chain(b)
     }
+}
+
+/// LIRGenerator::create_lookup_ranges: neighbouring keys with the same target,
+/// without those of the default.
+pub(crate) fn switch_ranges(cases: &[(i32, BlockId)], default: BlockId) -> Vec<(i32, i32, BlockId)> {
+    let mut ranges: Vec<(i32, i32, BlockId)> = vec![];
+    for &(key, to) in cases {
+        if to == default { continue; }
+        match ranges.last_mut() {
+            Some((_, high, t)) if *t == to && high.checked_add(1) == Some(key) => *high = key,
+            _ => ranges.push((key, key, to)),
+        }
+    }
+    ranges
 }
 
 /// The locals and the operand stack (ValueStack). A long or double is one entry
@@ -494,7 +511,7 @@ impl Ir {
         let get = |id: StateId| &self.states[id.0 as usize];
         std::iter::successors(id.map(get), move |s| self.scopes[s.scope.0 as usize].caller.map(|c| get(c.state)))
     }
-    fn state_values(&self, id: Option<StateId>) -> impl Iterator<Item = Value> + '_ {
+    pub(crate) fn state_values(&self, id: Option<StateId>) -> impl Iterator<Item = Value> + '_ {
         self.nested_states(id).flat_map(|s| s.state.locals.iter().flatten().chain(&s.state.stack).copied())
     }
     pub(crate) const ENTRY: BlockId = BlockId(0);
@@ -534,7 +551,7 @@ impl Ir {
         let mut new_index: Vec<Vec<Option<usize>>> = states.iter().map(|s| vec![None; s.len()]).collect();
         let mut kept: Vec<Vec<State>> = vec![vec![]; states.len()];
         let mut keep = |e: &mut ExceptionEdge| {
-            let h = e.handler.idx();
+            let Some(h) = e.handler.map(BlockId::idx) else { return };
             e.state = *new_index[h][e.state].get_or_insert_with(|| {
                 kept[h].push(states[h][e.state].clone());
                 kept[h].len() - 1
@@ -632,8 +649,8 @@ impl Ir {
         for block in &mut self.blocks {
             block.end.map_successors(new_id);
             for h in &mut block.handlers { *h = new_id(*h); }
-            for e in &mut block.end_handlers { e.handler = new_id(e.handler); }
-            for v in &block.instrs { for e in &mut self.instrs[v.idx()].handlers { e.handler = new_id(e.handler); } }
+            for e in &mut block.end_handlers { e.handler = e.handler.map(new_id); }
+            for v in &block.instrs { for e in &mut self.instrs[v.idx()].handlers { e.handler = e.handler.map(new_id); } }
             for phi in &block.phis {
                 let Node::Phi { block, .. } = &mut self.instrs[phi.idx()].node else { unreachable!("not a phi") };
                 *block = new_id(*block);

@@ -9,9 +9,8 @@
 //! - Code that nothing may enter any more has a jump at its entry, by which its callers
 //!   link their calls anew.
 
-use super::adapters::{c2i_entry, ArgumentRegisters, INT_ARGS, METHOD, THREAD};
-use super::dispatch::{interface_call, InterfaceMethods, Selector, INTERFACE, INTERFACE_INDEX, ITABLE_OFFSET, VTABLE_OFFSET};
-use super::exceptions::throw_incompatible_class_change;
+use super::dispatch::{InterfaceMethods, Selector, ITABLE_OFFSET, VTABLE_OFFSET};
+use super::stubs::{c2i_entry, interface_call, throw_incompatible_class_change, ArgumentRegisters, INTERFACE, INTERFACE_INDEX, INT_ARGS, METHOD, THREAD};
 use crate::class_loader::{class_file::{CachedMethodCode, CallSiteLink, ClassFile, ResolvedCallSite}, methods::MethodInfo};
 use crate::compiler::asm::x86_64::{Alu, Assembler, Cc, Label, Mem, Reg};
 use crate::compiler::ci::call_site::{CallTarget, Linker};

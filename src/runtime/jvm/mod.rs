@@ -985,17 +985,6 @@ impl JavaThread {
     #[inline]
     pub(crate) fn transition_to_native(&mut self, blocked: bool) {
         self.may_collect();
-        // Publish our stable JavaThread address so a GC coordinator can walk our
-        // frames while we're safepoint-safe. The JavaThread struct is at a fixed
-        // address while the thread runs (descending into calls doesn't move it),
-        // so capturing `self` here — at the point we're about to block — is the
-        // address it will still be at when scanned. (For the main thread this is
-        // after the JVM has settled at its final location; for spawned threads
-        // the JavaThread lives in the run closure's frame.)
-        if self.vm_id != 0 {
-            let ptr = self as *const JavaThread as usize;
-            vm_direct!(self, thread_registry).set_self_ptr(self.vm_id, ptr);
-        }
         self.sync.set_state(if blocked {
             super::sync::thread_state::BLOCKED
         } else {
@@ -1147,24 +1136,24 @@ impl JavaThread {
         use crate::runtime::vframe::VFrame;
         const MAX_CRITICAL_STACK_DEPTH: usize = 10;
         let buf = self.arena.buf();
-        for f in self.java_vframes().take(MAX_CRITICAL_STACK_DEPTH) {
-            let VFrame::Interpreted(f) = f else { continue };
-            let (mp, cp) = (f.method_ptr(), f.class_file_ptr());
-            if mp.is_null() || cp.is_null() { continue; }
-            let (method, class) = unsafe { (&*mp, &*cp) };
-            if !method.is_scoped() { continue; }
+        for vframe in self.java_vframes().take(MAX_CRITICAL_STACK_DEPTH) {
+            let Some(method) = vframe.method().filter(|m| m.is_scoped()) else { continue };
             // classFileParser honours @Scoped only for privileged (boot /
             // platform loader = named JDK module) classes.
-            let name = class.get_name();
-            let pkg = name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let pkg = vframe.class_name().rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if vm!(self, class_loader).modulemanager.boot_package_location(pkg).is_none() {
                 continue;
             }
-            let map = class.mask_for(method, self.stopped_at(f));
-            return map.is_some_and(|m| m.local_refs.iter().any(|&li| {
-                let idx = f.local_start + li;
-                idx < buf.len() && buf[idx].0 == session
-            }));
+            return match vframe {
+                // SAFETY: the class of a frame stays.
+                VFrame::Interpreted(f) => unsafe { &*f.class_file_ptr() }.mask_for(method, self.stopped_at(f)).is_some_and(|m| m.local_refs.iter().any(|&li| {
+                    let idx = f.local_start + li;
+                    idx < buf.len() && buf[idx].0 == session
+                })),
+                #[cfg(jit)]
+                VFrame::Compiled { frame, depth, .. } => frame.local_references(depth).contains(&session),
+                VFrame::Native(_) => false,
+            };
         }
         false
     }
@@ -1205,10 +1194,15 @@ impl JavaThread {
             // No collection runs now: refs are stable.
             let session = session_root.get();
             let error = error_root.get();
+            // SAFETY of both: no thread runs Java code now.
+            #[cfg(jit)]
+            unsafe { jvm.deoptimize_last_frame(); }
             if jvm.async_exception.0 == 0 && jvm.is_in_scoped_access(session) {
                 jvm.async_exception = types::Slot::obj_ref(error);
             }
             vm_direct!(jvm, thread_registry).for_each_other_thread(jvm.vm_id, |jt| {
+                #[cfg(jit)]
+                unsafe { jt.deoptimize_last_frame(); }
                 if jt.async_exception.0 == 0 && jt.is_in_scoped_access(session) {
                     jt.async_exception = types::Slot::obj_ref(error);
                 }
@@ -1750,7 +1744,12 @@ impl JVM {
     /// without it.
     #[cfg(jit)]
     pub(crate) fn start_compiler(&mut self) -> Result<()> {
-        self.start_compilers([Box::new(crate::compiler::c1::C1), Box::new(crate::compiler::c2::C2)])
+        #[cfg(target_arch = "x86_64")]
+        let optimizing = crate::compiler::c2::C2;
+        // Nothing is compiled at its level there.
+        #[cfg(target_family = "wasm")]
+        let optimizing = crate::compiler::c1::C1;
+        self.start_compilers([Box::new(crate::compiler::c1::C1), Box::new(optimizing)])
     }
     #[cfg(jit)]
     pub(crate) fn start_compilers(&mut self, compilers: [Box<dyn crate::compiler::Compiler>; 2]) -> Result<()> {
@@ -1759,6 +1758,7 @@ impl JVM {
         let ci = crate::compiler::ci::Ci::new(vm!(self, class_loader), vm!(self, erroneous_classes), std::sync::Arc::clone(&self.vm.world));
         let stress = vm!(self, heap).gc.stress_compiled;
         // All polls of compiled code go to the VM then.
+        #[cfg(target_arch = "x86_64")]
         if stress { vm_direct!(self, world).poll().page().stay_protected(); }
         vm_mut!(self, heap).has_compiler = true;
         *vm_mut!(self, compile_broker) = Some(crate::compiler::broker::CompileBroker::new(compilers, ci, !stress)?);
@@ -2670,7 +2670,7 @@ impl JavaThread {
         // stop_the_world() blocks until we drop this at a poll.
         self.acquire_heap_access();
         #[cfg(jit)]
-        self.compiled.enter_stack();
+        self.compiled.machine.enter_stack();
         self.dispatch_loop_inner(min_frames)
     }
 

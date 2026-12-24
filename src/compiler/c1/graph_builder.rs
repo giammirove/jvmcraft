@@ -20,6 +20,10 @@ use crate::runtime::oopmap::cp_adapter::oop_map_at;
 use crate::runtime::types::{ElemType, Slot};
 use std::rc::Rc;
 
+/// Otherwise the interpreter runs all exception handlers, and the code has only the ways that don't
+/// throw. In WebAssembly a handler could be entered only from inside the blocks of what it covers.
+const COMPILES_HANDLERS: bool = !cfg!(target_family = "wasm");
+
 /// A block under construction: one of a method's BlockList, an entry block, or what comes
 /// behind an inlined call.
 #[derive(Default)]
@@ -202,9 +206,13 @@ impl<'a> GraphBuilder<'a> {
         let mut locals = self.state.locals.clone();
         for depth in 0.. {
             for handler_bci in scope.handlers.covering(bci).into_iter().filter(|_| depth >= outside) {
+                if !COMPILES_HANDLERS {
+                    edges.push(ExceptionEdge { handler: None, depth, handler_bci, state: 0 });
+                    continue;
+                }
                 let handler = scope.block(scope.list.by_bci[&handler_bci]);
                 let state = self.enter_handler(handler, &locals);
-                edges.push(ExceptionEdge { handler, depth, handler_bci, state });
+                edges.push(ExceptionEdge { handler: Some(handler), depth, handler_bci, state });
                 if !self.block_handlers.contains(&handler) { self.block_handlers.push(handler); }
             }
             let Some(caller) = &scope.caller else { break };

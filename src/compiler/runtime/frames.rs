@@ -5,9 +5,11 @@
 //! code through an adapter and ends with a call to Rust code, which leaves an anchor.
 
 use super::deoptimization::{UnpackedFrame, UnpackedObject};
+use super::stubs::MachineState;
 use crate::compiler::broker::CompileBroker;
-use crate::compiler::code::{debug_info::CallInfo, nmethod::Nmethod};
-use crate::runtime::jvm::JavaThread;
+use crate::compiler::ci::signature::BasicType;
+use crate::compiler::code::{debug_info::CallInfo, nmethod::{Nmethod, ValueSource}};
+use crate::runtime::{jvm::JavaThread, safepoint::WorldLock};
 use crate::vm;
 
 /// What a JavaThread has for compiled code.
@@ -15,14 +17,7 @@ use crate::vm;
 pub(crate) struct CompiledState {
     /// Set while compiled code waits for VM code.
     pub(crate) frame_anchor: *const JavaFrameAnchor,
-    /// What polls read (SafepointMechanism::polling_page).
-    pub(crate) polling_page: usize,
-    /// Compiled code doesn't call anything with the stack pointer below this.
-    pub(crate) stack_limit: usize,
-    /// On-stack replacement doesn't start below this.
-    osr_limit: usize,
-    /// The pthread that the limits are for.
-    stack_owner: libc::pthread_t,
+    pub(crate) machine: MachineState,
     /// For the exception handler about to run (JavaThread::exception_oop).
     pub(crate) exception_oop: u64,
     /// Between a deoptimized frame and the interpreted ones for it (vframe_array_head).
@@ -36,46 +31,14 @@ pub(crate) struct CompiledState {
 }
 
 impl CompiledState {
-    pub(crate) fn new(polling_page: usize) -> Self {
-        CompiledState { polling_page, frame_anchor: std::ptr::null(), stack_limit: 0, osr_limit: 0, stack_owner: 0, exception_oop: 0, unpacked_frames: vec![], unpacked_objects: vec![], vm_calls: 0,
-            unwinding: None }
+    pub(crate) fn new(world: &WorldLock) -> Self {
+        CompiledState { machine: MachineState::new(world), frame_anchor: std::ptr::null(), exception_oop: 0, unpacked_frames: vec![], unpacked_objects: vec![], vm_calls: 0, unwinding: None }
     }
-    /// Room for VM code that compiled code calls: HotSpot's guard zones. The frames of this VM need
-    /// more than StackShadowPages.
-    fn shadow_zone() -> usize { (176 << 10) + ((crate::runtime::arguments::flags().StackShadowPages as usize) << 12) }
-
-    /// Know the stack of the thread that runs now.
+    /// Whether there is enough of the stack to enter compiled code. Otherwise the interpreter runs
+    /// a method, even if it is compiled.
     #[inline(always)]
-    pub(crate) fn enter_stack(&mut self) {
-        // SAFETY: no preconditions.
-        let owner = unsafe { libc::pthread_self() };
-        if self.stack_owner != owner { self.initialize_stack_limit(owner); }
-    }
-
-    /// Whether code for on-stack replacement can start. Unlike in HotSpot it runs above the
-    /// frame that it replaces, and that again above it once the code is deoptimized. A loop
-    /// that does so many times must leave the program enough of the stack.
-    pub(crate) fn has_room_for_osr(&self) -> bool {
-        let here = 0u8;
-        &raw const here as usize > self.osr_limit
-    }
-
-    /// JavaThread::record_stack_base_and_size
-    #[cold]
-    fn initialize_stack_limit(&mut self, owner: libc::pthread_t) {
-        let (mut base, mut size) = (std::ptr::null_mut(), 0);
-        // SAFETY: the attributes of the thread itself.
-        let bottom = unsafe {
-            let mut attributes = std::mem::zeroed();
-            assert_eq!(libc::pthread_getattr_np(owner, &mut attributes), 0, "the stack of a thread is unknown");
-            libc::pthread_attr_getstack(&attributes, &mut base, &mut size);
-            libc::pthread_attr_destroy(&mut attributes);
-            base as usize
-        };
-        self.stack_limit = bottom + Self::shadow_zone();
-        self.osr_limit = bottom + (size / 2).max(Self::shadow_zone());
-        self.stack_owner = owner;
-    }
+    pub(crate) fn has_room(&self) -> bool { self.machine.has_room(self.frame_anchor) }
+    pub(crate) fn has_room_for_osr(&self) -> bool { self.machine.has_room_for_osr(self.frame_anchor) }
 }
 
 /// Where the youngest frame of a group is: its stack pointer before the call to Rust
@@ -121,6 +84,18 @@ impl<'a> CompiledFrame<'a> {
         unsafe { Self::at(vm!(thread, compile_broker).as_ref()?, self.sp.byte_add(self.nmethod.frame_size).add(1)) }
     }
 
+    /// compiledVFrame::locals: the references in the locals of a method, which has `depth` others
+    /// inlined down to the call. None are known if the frame can't go on in the interpreter.
+    pub(crate) fn local_references(&self, depth: usize) -> Vec<u64> {
+        let states = self.info.unpack().states;
+        let Some(state) = states.get(depth) else { return vec![] };
+        state.locals.iter().flatten().filter_map(|&(ty, source)| match source {
+            // SAFETY: a slot of the frame.
+            ValueSource::Frame(offset) if ty == BasicType::Object => Some(unsafe { *(self.sp.byte_offset(offset as isize) as *const u64) }),
+            _ => None,
+        }).collect()
+    }
+
     /// frame::oops_do: where it has references.
     fn oops(&self) -> impl Iterator<Item = *mut u64> + 'a {
         let sp = self.sp;
@@ -136,6 +111,17 @@ impl JavaThread {
     pub(crate) fn last_compiled_frame(&self, anchor: &JavaFrameAnchor) -> Option<CompiledFrame<'_>> {
         // SAFETY: an anchor is in a frame that is still active.
         unsafe { CompiledFrame::at(vm!(self, compile_broker).as_ref()?, anchor.last_sp) }
+    }
+
+    /// CloseScopedMemoryClosure: the youngest Java frame goes on in the interpreter if it is a
+    /// compiled one, as it may have checked already that a memory session is open.
+    ///
+    /// # Safety
+    /// The thread doesn't run compiled code meanwhile.
+    pub(crate) unsafe fn deoptimize_last_frame(&self) {
+        if !self.is_in_compiled_code() { return; }
+        // SAFETY: see above.
+        if let Some(frame) = self.compiled_frames().next() { unsafe { frame.deoptimize(); } }
     }
 
     /// All compiled frames, the youngest first.

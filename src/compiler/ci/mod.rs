@@ -63,6 +63,9 @@ impl Ci {
     /// While it is held no collection moves objects. For a short time only.
     pub(crate) fn heap_access(&self) -> HeapAccess { self.world.acquire_nested() }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn poll_word(&self) -> usize { self.world.poll().word().as_ptr() as usize }
+
     /// A class by its internal name, if it is loaded. It stays as long as the VM.
     pub(crate) fn loaded_class(&self, name: &str) -> Option<&ClassFile> {
         // SAFETY: as above.

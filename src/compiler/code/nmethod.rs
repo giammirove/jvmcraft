@@ -2,23 +2,31 @@
 
 use super::debug_info::{CallInfo, DebugInformation};
 use super::exception_cache::ExceptionCache;
-use super::super::{ci::signature::BasicType, runtime::adapters::I2cAdapter, CompLevel};
+use super::super::{ci::signature::BasicType, CompLevel};
 use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::methods::MethodInfo;
 use crate::compiler::ci::objects::ObjectConstant;
 use crate::compiler::dependencies::Dependency;
-use crate::compiler::runtime::call_linking::{CallSite, Entries};
+#[cfg(target_arch = "x86_64")]
+use crate::compiler::runtime::{call_linking::{CallSite, Entries}, stubs::I2cAdapter};
 use crate::runtime::{arena::UNPACKED_SLOTS, frame::UNPACKED_FRAMES};
+#[cfg(target_arch = "x86_64")]
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a compiler returns.
 #[derive(Default)]
 pub(crate) struct CompiledCode {
-    /// Position-independent machine code. On-stack replacement enters at its start.
+    /// Position-independent machine code. On-stack replacement enters at its start. In
+    /// WebAssembly: a module.
     pub(crate) code: Vec<u8>,
+    /// Its address (`reserve_code`), from which the others count.
+    #[cfg(target_family = "wasm")]
+    pub(crate) begin: usize,
+    #[cfg(target_arch = "x86_64")]
     pub(crate) entries: Entries,
     /// By ascending address.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) call_sites: Vec<CallSite>,
     /// Of each call, by ascending address.
     pub(crate) debug_info: Vec<DebugInfo>,
@@ -32,6 +40,7 @@ pub(crate) struct CompiledCode {
     pub(crate) original_pc: usize,
     /// By ascending address: accesses of objects that can be null and polls, and where the code
     /// goes on if they fault (ImplicitExceptionTable and SafepointBlob).
+    #[cfg(target_arch = "x86_64")]
     pub(crate) faults: Vec<(Range<usize>, usize)>,
     /// What the code assumes about the loaded classes.
     pub(crate) dependencies: Vec<Dependency>,
@@ -142,10 +151,15 @@ pub(crate) struct Nmethod {
     /// The next one of the method's OSR nmethods.
     pub(crate) osr_link: *const Nmethod,
     pub(super) code: *const u8,
+    #[cfg(target_family = "wasm")]
+    pub(super) module: Vec<u8>,
+    #[cfg(target_arch = "x86_64")]
     pub(crate) entries: Entries,
+    #[cfg(target_arch = "x86_64")]
     pub(crate) call_sites: Vec<CallSite>,
     pub(super) size: usize,
     /// How the interpreter calls it.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) i2c: I2cAdapter,
     pub(crate) result: BasicType,
     /// Slots of its parameters on the interpreter's stack.
@@ -155,6 +169,7 @@ pub(crate) struct Nmethod {
     pub(super) unwind: usize,
     pub(super) deoptimization: usize,
     pub(crate) original_pc: usize,
+    #[cfg(target_arch = "x86_64")]
     pub(super) faults: Vec<(Range<usize>, usize)>,
     pub(super) not_entrant: AtomicBool,
     pub(crate) exception_cache: ExceptionCache,
@@ -179,6 +194,7 @@ impl Nmethod {
     pub(crate) fn size(&self) -> usize { self.size }
     pub(crate) fn code_begin(&self) -> usize { self.code as usize }
     /// CodeCache::write_perf_map. Best effort, as there.
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn write_to_perf_map(&self) {
         use std::io::Write;
         // SAFETY: a method outlives its code, and the holder its method.
@@ -194,6 +210,7 @@ impl Nmethod {
     }
     /// nmethod::continuation_for_implicit_null_exception and SharedRuntime::get_poll_stub: where the
     /// code goes on after a fault at `pc`. None: none is expected there.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn continuation_for_fault(&self, pc: usize) -> Option<usize> {
         let at = pc - self.code_begin();
         let i = self.faults.partition_point(|(access, _)| access.end <= at);

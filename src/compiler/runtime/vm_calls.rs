@@ -1,15 +1,10 @@
 //! Calls from compiled code to the VM (HotSpot's c1_Runtime1 and
 //! SharedRuntime::generate_handler_blob).
 //!
-//! A call goes through a stub that saves all registers, so that compiled code can
-//! make it with anything in them. The arguments are in the first words of the frame;
-//! the result comes back in `RESULT`. An exception goes on as `exceptions` says.
+//! How compiled code makes them is in `stubs`. An exception goes on as `exceptions` says.
 
-use super::adapters::THREAD;
-use super::exceptions;
 use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::x86_64::{Alu, Assembler, Mem, Reg, Xmm};
 use crate::runtime::cardtable::mark_range;
 use crate::runtime::compressed_oops::NarrowOop;
 use crate::runtime::jvm::JavaThread;
@@ -18,8 +13,6 @@ use crate::vm;
 
 /// Words at the bottom of a frame for the arguments. NewMultiArray has more.
 pub(crate) const ARGUMENTS: usize = 2;
-/// A stub changes this register only.
-pub(crate) const RESULT: Reg = Reg::R10;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -101,59 +94,6 @@ impl TrapReason {
     pub(crate) fn invalidates(self) -> bool { matches!(self, TrapReason::Unresolved | TrapReason::NullAssert | TrapReason::NullSeen | TrapReason::UnstableIf) }
 }
 
-/// With the return address these leave the stack aligned to 16 bytes.
-const SAVED: [Reg; 15] = {
-    use Reg::*;
-    [Rax, Rcx, Rdx, Rbx, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15]
-};
-
-/// Where a stub saves a register: bytes from the stack pointer before the call.
-pub(crate) fn saved_register_offset(r: Reg) -> i32 {
-    let i = SAVED.iter().position(|&s| s == r).expect("a register that stubs save");
-    -8 * (i as i32 + 2)
-}
-
-const XMM_BYTES: i32 = 8 * 16;
-/// Of a stub's frame with the return address.
-const BELOW_SP: i32 = XMM_BYTES + 8 * (SAVED.len() as i32 + 1);
-
-/// The same for the lower half of a floating-point register.
-pub(crate) fn saved_float_register_offset(Xmm(x): Xmm) -> i32 { 8 * x as i32 - BELOW_SP }
-
-pub(crate) fn gen_stub(call: VmCall) -> Vec<u8> {
-    let mut a = Assembler::default();
-    for r in SAVED { a.push(r); }
-    a.alu_imm(true, Alu::Sub, Reg::Rsp, XMM_BYTES);
-    for x in 0..16 { a.store_fp(true, Mem::new(Reg::Rsp, 8 * x as i32), Xmm(x)); }
-    a.mov(true, Reg::Rdi, THREAD);
-    a.lea(Reg::Rsi, Mem::new(Reg::Rsp, BELOW_SP));
-    a.mov_imm(Reg::Rdx, call as usize as i64);
-    a.mov_imm(Reg::Rax, enter_vm as usize as i64);
-    a.call(Reg::Rax);
-    a.store(true, Mem::new(Reg::Rsp, BELOW_SP + saved_register_offset(RESULT)), Reg::Rax);
-    for x in 0..16 { a.load_fp(true, Xmm(x), Mem::new(Reg::Rsp, 8 * x as i32)); }
-    a.alu_imm(true, Alu::Add, Reg::Rsp, XMM_BYTES);
-    for r in SAVED.into_iter().rev() { a.pop(r); }
-    a.ret();
-    a.finish()
-}
-
-/// `last_sp`: the stack pointer of the compiled frame. The return address is below.
-unsafe extern "C" fn enter_vm(thread: *mut JavaThread, last_sp: *mut usize, call: VmCall) -> u64 {
-    // SAFETY: called by a stub, on the thread itself, with its frame.
-    unsafe {
-        if call == VmCall::FetchUnrollInfo {
-            (*thread).fetch_unroll_info(last_sp as *const u64);
-            return 0;
-        }
-        exceptions::enter_vm(thread, last_sp, |thread| {
-            let result = call.run(thread, last_sp as *const u64);
-            if !call.is_leaf() || thread.has_pending() { thread.deoptimize_a_lot(); }
-            result
-        })
-    }
-}
-
 impl VmCall {
     pub(crate) const ALL: [VmCall; 21] = {
         use VmCall::*;
@@ -162,11 +102,11 @@ impl VmCall {
     };
 
     /// JRT_LEAF: unless it throws, no collection happens and the caller isn't deoptimized.
-    fn is_leaf(self) -> bool { matches!(self, VmCall::CheckCast | VmCall::CheckReceiver | VmCall::InstanceOf | VmCall::StoreCheck | VmCall::MonitorExit) }
+    pub(super) fn is_leaf(self) -> bool { matches!(self, VmCall::CheckCast | VmCall::CheckReceiver | VmCall::InstanceOf | VmCall::StoreCheck | VmCall::MonitorExit) }
 
     /// The arguments are as the variants say. Those with references among the
     /// arguments don't collect before they are done with them.
-    fn run(self, thread: &mut JavaThread, arguments: *const u64) -> u64 {
+    pub(super) fn run(self, thread: &mut JavaThread, arguments: *const u64) -> u64 {
         // SAFETY: a frame has at least these.
         let [x, y] = unsafe { *(arguments as *const [u64; ARGUMENTS]) };
         // SAFETY: compiled code passes the address of a class, which stays.

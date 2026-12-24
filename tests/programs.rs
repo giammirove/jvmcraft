@@ -46,7 +46,7 @@ macro_rules! programs {
 }
 
 programs! { print, prints_the_same, PROGRAMS:
-    AnnotationDefaultTest AnnotationTest AtomicTest CallSitesTest ChannelErrorsTest CHMRemoveTest CHMResizeTest CHMRetryTest
+    AnnotationDefaultTest AnnotationTest ArenaCloseTest AtomicTest CallSitesTest ChannelErrorsTest CHMRemoveTest CHMResizeTest CHMRetryTest
     CatchTest CatchTest2 ClinitFailTest ComparatorTest ComputeIfAbsentTest ComputeTest
     ConcatTest ConcurrentHashMapTest ConsumerArgTest Ctor6Test CtorDBBR CtorDBBR2 CtorDBBR3
     CtorDBBR4 CtorDBBR5 CtorDBBR6 CtorDeep CtorExact CtorLongTest CtorMemSeg CtorReflect

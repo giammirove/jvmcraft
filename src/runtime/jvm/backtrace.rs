@@ -110,7 +110,7 @@ impl JavaThread {
             // pc is past its opcode, but not past the instruction.
             VFrame::Interpreted(f) => (f.method_ptr(), f.pc.saturating_sub(1)),
             #[cfg(jit)]
-            VFrame::Compiled { method, bci } => (method, bci),
+            VFrame::Compiled { method, bci, .. } => (method, bci),
         }
     }
 

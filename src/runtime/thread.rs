@@ -34,7 +34,7 @@ impl JavaThread {
             native_frame: std::ptr::null(),
             stack_walk: std::ptr::null_mut(),
             #[cfg(jit)]
-            compiled: crate::compiler::runtime::frames::CompiledState::new(vm.world.poll().page().address()),
+            compiled: crate::compiler::runtime::frames::CompiledState::new(&vm.world),
             vm: vm.clone(),
             vm_ptr: vm.shared_ptr(),
             sync: Arc::new(ThreadSync::new()),

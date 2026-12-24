@@ -10,7 +10,7 @@ use crate::compiler::ci::call_site::{CallTarget, Linker};
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::nmethod::Resume;
 use crate::compiler::runtime::fmod::{drem, frem};
-use crate::compiler::runtime::adapters::{java_calling_convention, ArgLocation};
+use crate::compiler::runtime::stubs::{java_calling_convention, ArgLocation};
 use crate::compiler::runtime::vm_calls::ARGUMENTS;
 use crate::runtime::types::{ElemType, Slot};
 
@@ -75,11 +75,11 @@ impl<'a> LirGenerator<'a> {
     /// LIRGenerator::state_for. `after`: how to go on behind the bytecode, if that is what
     /// the state is for.
     fn info(&mut self, scope: ScopeId, bci: usize, edges: &[ExceptionEdge], state: Option<StateId>, after: Resume) -> Info {
-        let handlers = edges.iter().map(|e| HandlerEntry {
-            block: e.handler,
+        let handlers = edges.iter().filter_map(|e| Some((e, e.handler?))).map(|(e, block)| HandlerEntry {
+            block,
             depth: e.depth,
             bci: e.handler_bci,
-            phis: self.used_phis(e.handler).into_iter().map(|phi| {
+            phis: self.used_phis(block).into_iter().map(|phi| {
                 let value = self.ir.exception_phi_operand(phi, e.state);
                 (self.ir.instr(phi).ty, self.operand(value), self.operand(phi))
             }).collect(),
@@ -610,18 +610,4 @@ impl<'a> LirGenerator<'a> {
         });
         self.ops.extend(ops);
     }
-}
-
-/// LIRGenerator::create_lookup_ranges: neighbouring keys with the same target,
-/// without those of the default.
-fn switch_ranges(cases: &[(i32, BlockId)], default: BlockId) -> Vec<(i32, i32, BlockId)> {
-    let mut ranges: Vec<(i32, i32, BlockId)> = vec![];
-    for &(key, to) in cases {
-        if to == default { continue; }
-        match ranges.last_mut() {
-            Some((_, high, t)) if *t == to && high.checked_add(1) == Some(key) => *high = key,
-            _ => ranges.push((key, key, to)),
-        }
-    }
-    ranges
 }

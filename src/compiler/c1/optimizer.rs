@@ -3,7 +3,6 @@
 
 use super::canonicalizer::canonicalize_if;
 use super::ir::*;
-use super::lir::is_float;
 use crate::compiler::ci::signature::BasicType;
 
 /// IR::optimize_blocks

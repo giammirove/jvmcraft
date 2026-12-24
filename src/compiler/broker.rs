@@ -4,7 +4,7 @@ use super::code::cache::CodeCache;
 use super::dependencies::Dependents;
 use super::options::Options;
 use super::runtime::{adapters::AdapterLibrary, Environment};
-use super::{ci::{signature::Signature, Ci}, code::{nmethod::{DebugInfo, Nmethod}, signals}, policy, Bailout, CompLevel, Compiler, CompilerKind};
+use super::{ci::Ci, code::nmethod::{DebugInfo, Nmethod}, policy, Bailout, CompLevel, Compiler, CompilerKind};
 use crate::class_loader::methods::MethodInfo;
 use parking_lot::{Condvar, Mutex};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -81,7 +81,8 @@ impl CompileBroker {
     pub(crate) fn new([c1, c2]: [Box<dyn Compiler>; 2], vm: Ci, fast_allocation: bool) -> std::io::Result<Self> {
         policy::initialize();
         let cache = Box::new(CodeCache::reserve()?);
-        signals::add(&cache)?;
+        #[cfg(target_arch = "x86_64")]
+        super::code::signals::add(&cache)?;
         let env = Environment::new(&cache, vm, fast_allocation).map_err(std::io::Error::other)?;
         let station = |compiler, kind| Station { compiler, kind, queue: Mutex::default(), queue_size: AtomicUsize::default(), work: Condvar::new(), done: Condvar::new() };
         let shared = Arc::new(Shared {
@@ -223,11 +224,10 @@ impl Shared {
         loop {
             let mut code = compiler.compile(method, level, osr_bci, &self.env)?;
             if !code.debug_info.iter().all(DebugInfo::can_be_unpacked) { return Err("too many interpreted frames"); }
-            let i2c = self.adapters.i2c(&self.cache, self.adapters.entry_for(Signature::of_code(method, osr_bci)))?;
             let dependencies = std::mem::take(&mut code.dependencies);
             // A class loaded or a call site changed meanwhile: the next code will know it.
             let Some(mut registration) = self.dependents.validate(&dependencies, &self.env.vm) else { continue };
-            let nmethod = self.cache.install(method, level, osr_bci, code, i2c)?;
+            let nmethod = self.cache.install(method, level, osr_bci, code, &self.adapters)?;
             registration.add(dependencies, nmethod);
             let state = &method.compilation;
             // SAFETY: just installed, for as long as the code cache.

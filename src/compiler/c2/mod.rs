@@ -30,7 +30,7 @@ mod unroll;
 use super::ci::signature::Signature;
 use super::code::nmethod::CompiledCode;
 use super::options::Options;
-use super::runtime::{adapters::java_calling_convention, Environment};
+use super::runtime::{stubs::java_calling_convention, Environment};
 use super::{Bailout, CompLevel, Compiler};
 use crate::class_loader::methods::MethodInfo;
 

@@ -25,7 +25,7 @@ pub(crate) mod pending_references;
 pub mod ops;
 pub mod compressed_oops;
 pub mod concurrent_map;
-#[cfg(jit)]
+#[cfg(all(jit, target_arch = "x86_64"))]
 pub(crate) mod polling_page;
 pub mod safepoint;
 pub mod sync;

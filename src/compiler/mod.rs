@@ -1,9 +1,13 @@
 //! Compilers and what they share.
 
+// WebAssembly has C1 without profiles only.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 pub(crate) mod asm;
 pub(crate) mod bit_set;
 pub(crate) mod broker;
 pub(crate) mod c1;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod c2;
 pub(crate) mod ci;
 pub(crate) mod code;
@@ -12,13 +16,13 @@ pub(crate) mod method_data;
 pub(crate) mod options;
 pub(crate) mod policy;
 pub(crate) mod runtime;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 
 use crate::class_loader::methods::MethodInfo;
 use code::nmethod::{CompiledCode, Nmethod};
 use method_data::MethodData;
-use runtime::adapters::{c2i_entry, AdapterEntry};
+use runtime::{adapters::AdapterEntry, stubs::CompiledEntry};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
@@ -65,8 +69,7 @@ pub(crate) struct MethodState {
     /// Method::_method_data, once there is code that counts.
     data: OnceLock<Box<MethodData>>,
     code: AtomicPtr<Nmethod>,
-    /// Where compiled code enters the method: its code, or `c2i_entry`.
-    from_compiled_entry: AtomicPtr<u8>,
+    from_compiled_entry: CompiledEntry,
     /// Method::_adapter, once needed.
     pub(crate) adapter: AtomicPtr<AdapterEntry>,
     /// Those for on-stack replacement (InstanceKlass::osr_nmethods).
@@ -100,7 +103,7 @@ impl Default for MethodState {
             rate: Default::default(),
             data: Default::default(),
             code: AtomicPtr::default(),
-            from_compiled_entry: AtomicPtr::new(c2i_entry as *mut u8),
+            from_compiled_entry: CompiledEntry::default(),
             adapter: AtomicPtr::default(),
             osr_nmethods: AtomicPtr::default(),
             was_compiled: AtomicBool::default(),
@@ -122,6 +125,9 @@ impl MethodState {
     pub(crate) fn ensure_data(&self, code: &[u8]) -> &MethodData { self.data.get_or_init(|| Box::new(MethodData::new(code))) }
     pub(crate) fn data(&self) -> Option<&MethodData> { self.data.get().map(|d| &**d) }
     pub(crate) fn was_compiled(&self) -> bool { self.was_compiled.load(Ordering::Relaxed) }
+    /// That of its `CompiledEntry`.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn number(&self) -> Result<u32, Bailout> { self.from_compiled_entry.number() }
     fn predicate_failed(&self) { self.predicate_failed.store(true, Ordering::Relaxed); }
     /// Compilation::is_optimistic
     pub(crate) fn is_optimistic(&self) -> bool { !self.predicate_failed.load(Ordering::Relaxed) }
@@ -136,7 +142,7 @@ impl MethodState {
         let code = code as *const Nmethod as *mut Nmethod;
         if self.code.load(Ordering::Acquire) != code { return; }
         // In this order: nobody compiles the method again before it is without code.
-        self.from_compiled_entry.store(c2i_entry as *mut u8, Ordering::Release);
+        self.from_compiled_entry.clear();
         let _ = self.code.compare_exchange(code, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
     }
     fn not_compilable(&self, level: CompLevel, is_osr: bool) -> &AtomicBool {
@@ -154,7 +160,7 @@ impl MethodState {
     pub(crate) fn set_code(&self, code: &Nmethod) {
         self.was_compiled.store(true, Ordering::Relaxed);
         let old = self.code.swap(code as *const Nmethod as *mut Nmethod, Ordering::AcqRel);
-        self.from_compiled_entry.store(code.verified_entry() as *mut u8, Ordering::Release);
+        self.from_compiled_entry.set(code);
         // SAFETY: nmethods live as long as the code cache.
         if let Some(old) = unsafe { old.as_ref() } { old.make_not_used(); }
     }

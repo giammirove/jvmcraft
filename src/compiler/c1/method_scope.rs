@@ -52,9 +52,6 @@ pub(super) struct Caller<'a> {
 
 impl<'a> MethodScope<'a> {
     pub(super) fn new(method: &'a MethodInfo, vm: &'a Ci, osr_bci: Option<usize>) -> Result<Self, Bailout> {
-        // Closing a memory session looks at their locals (is_in_scoped_access), for
-        // which HotSpot deoptimizes them.
-        if method.is_scoped() { return Err("@Scoped method"); }
         let attribute = method.get_code().ok_or("no code")?;
         let code = &attribute.get_code_vec()[..];
         let max_locals = attribute.get_max_locals() as usize;

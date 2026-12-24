@@ -6,12 +6,9 @@
 //! replaces the return address: by that of a handler in the calling method, or of the
 //! code that leaves the frame, which then comes back here for the next caller.
 
-use super::adapters::THREAD;
 use super::frames::{CompiledFrame, JavaFrameAnchor};
 use crate::class_loader::class_file::ClassFile;
-use crate::compiler::asm::x86_64::Reg;
 use crate::runtime::jvm::JavaThread;
-use crate::runtime::types::Oop;
 use crate::{vm, vm_mut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -38,78 +35,6 @@ pub(super) unsafe fn enter_vm(thread: *mut JavaThread, last_sp: *mut usize, run:
     result
 }
 
-const _: () = assert!(matches!(THREAD, Reg::R15));
-
-/// Declares code to jump to with the return address on top of the stack, as a method
-/// is entered. It runs `$run` as if the caller had called that.
-macro_rules! entry_for_caller {
-    ($(#[$doc:meta])* $name:ident, $run:expr) => {
-        $(#[$doc])*
-        #[unsafe(naked)]
-        pub(crate) unsafe extern "C" fn $name() {
-            unsafe extern "C" fn run(thread: *mut JavaThread, last_sp: *mut usize) -> u64 {
-                let run: fn(&mut JavaThread) -> u64 = $run;
-                // SAFETY: called by the code below.
-                unsafe {
-                    $crate::compiler::runtime::exceptions::enter_vm(thread, last_sp, |thread| {
-                        let result = run(thread);
-                        thread.deoptimize_a_lot();
-                        result
-                    })
-                }
-            }
-            std::arch::naked_asm!(
-                "mov rdi, r15",
-                "lea rsi, [rsp + 8]",
-                "sub rsp, 8",
-                "call {run}",
-                "add rsp, 8",
-                // The caller takes a result from the register for its type.
-                "movq xmm0, rax",
-                "ret",
-                run = sym run,
-            )
-        }
-    };
-}
-
-pub(super) use entry_for_caller;
-
-entry_for_caller!(
-    /// Where a method goes that has left its frame with an exception pending.
-    unwind_exception, |_| 0);
-entry_for_caller!(
-    /// For a method that has no room for its frame.
-    throw_stack_overflow, |thread| thread.throw("java/lang/StackOverflowError", None));
-
-/// For an interface call to an object of a class that doesn't implement it: entered as those
-/// of `entry_for_caller`, with the receiver in rsi and the interface in rax.
-#[unsafe(naked)]
-pub(super) unsafe extern "C" fn throw_incompatible_class_change() {
-    unsafe extern "C" fn run(thread: *mut JavaThread, last_sp: *mut usize, receiver: *const Oop, interface: *const ClassFile) -> u64 {
-        // SAFETY: called by the code below. The receiver is alive, and classes stay.
-        unsafe {
-            let (class, interface) = ((*receiver).klass.get().expect("the class of an object"), &*interface);
-            enter_vm(thread, last_sp, |thread| {
-                thread.throw_not_implemented(class.get_name(), interface.get_name());
-                thread.deoptimize_a_lot();
-                0
-            })
-        }
-    }
-    std::arch::naked_asm!(
-        "mov rdx, rsi",
-        "mov rcx, rax",
-        "mov rdi, r15",
-        "lea rsi, [rsp + 8]",
-        "sub rsp, 8",
-        "call {run}",
-        "add rsp, 8",
-        "ret",
-        run = sym run,
-    )
-}
-
 impl JavaThread {
     /// Where the exception that is pending goes on. None: with the caller, an adapter.
     fn exception_continuation(&mut self, anchor: &JavaFrameAnchor) -> Option<usize> {
@@ -130,6 +55,8 @@ impl JavaThread {
         if self.compiled.unwinding.is_none() {
             let mut recursive_exception = false;
             let handler = self.find_exception_handler(&frame, &mut recursive_exception);
+            // SAFETY: this is its thread.
+            if cfg!(target_family = "wasm") && handler.is_some() { unsafe { frame.deoptimize(); } }
             // The interpreter looks for the handler again.
             if handler.is_some() && frame.is_deoptimized() { return Some(frame.nmethod.deoptimization_entry()); }
             // The exception leaves these methods.

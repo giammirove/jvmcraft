@@ -12,13 +12,11 @@
 //!
 //! No collection can happen in between: the values are nowhere else.
 
-use super::adapters::THREAD;
-use super::exceptions::entry_for_caller;
 use super::frames::CompiledFrame;
-use super::vm_calls::{saved_float_register_offset, saved_register_offset, TrapReason, RESULT};
+use super::stubs::result_offset;
+use super::vm_calls::TrapReason;
 use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::x86_64::{Reg, Xmm};
 use crate::compiler::ci::bytecode_stream::BytecodeStream;
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::ci::objects::ObjectConstant;
@@ -64,15 +62,6 @@ enum UnpackedValue {
     /// Another one that isn't there.
     Missing(usize),
 }
-
-const _: () = assert!(matches!(THREAD, Reg::R15));
-
-entry_for_caller!(
-    /// Where the deoptimization handler goes once it has left the frame.
-    run_unpacked_frame, |thread| thread.run_unpacked_frame().unwrap_or_else(|e| {
-        thread.set_pending_report(&e);
-        0
-    }));
 
 fn describe(method: &MethodInfo, bci: usize) -> String {
     // SAFETY: a class outlives its methods.
@@ -130,13 +119,7 @@ impl Nmethod {
                 frame.stack.extend(std::iter::repeat_n(self.read(sp, source, *ty), ty.size()));
             }
             if let Resume::After { result, in_vm_result } = *resume {
-                // AbstractInterpreter::deopt_continue_after_entry
-                let place = match result {
-                    _ if in_vm_result => saved_register_offset(RESULT),
-                    BasicType::Float | BasicType::Double => saved_float_register_offset(Xmm(0)),
-                    _ => saved_register_offset(Reg::Rax),
-                };
-                let value = self.read(sp, &ValueSource::Frame(place), result);
+                let value = self.read(sp, &ValueSource::Frame(result_offset(result, in_vm_result)), result);
                 frame.stack.extend(std::iter::repeat_n(value, result.size()));
             }
             if *resume != Resume::Reexecute {
@@ -170,7 +153,7 @@ impl JavaThread {
     pub(super) fn fetch_unroll_info(&mut self, sp: *const u64) {
         // SAFETY: a deoptimized frame; compiled code stays.
         let (nmethod, info) = unsafe {
-            let handler = *sp.sub(1) as usize;
+            let handler = *(sp as *const usize).sub(1);
             let broker = vm!(self, compile_broker).as_ref().expect("a compiler");
             let nmethod = broker.find_nmethod(handler).expect("called by compiled code");
             (nmethod, nmethod.debug_info_at(*sp.byte_add(nmethod.original_pc) as usize).unpack())
@@ -232,7 +215,7 @@ impl JavaThread {
 
     /// Deoptimization::unpack_frames, and then the interpreter. The bits of the
     /// method's result.
-    fn run_unpacked_frame(&mut self) -> Result<u64> {
+    pub(super) fn run_unpacked_frame(&mut self) -> Result<u64> {
         let mut frames = std::mem::take(&mut self.compiled.unpacked_frames);
         if frames.is_empty() { return Ok(0); }
         let objects = std::mem::take(&mut self.compiled.unpacked_objects);

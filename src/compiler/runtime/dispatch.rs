@@ -1,13 +1,8 @@
 //! How compiled code selects a method by its receiver: what HotSpot's klassVtable and
 //! klassItable are in memory, and VtableStubs::create_itable_stub.
 
-use super::adapters::{METHOD, THREAD};
-use super::exceptions::throw_incompatible_class_change;
 use crate::class_loader::class_file::{ClassFile, ItableEntry};
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::x86_64::Reg;
-use crate::compiler::FROM_COMPILED_ENTRY_OFFSET;
-use crate::runtime::types::Oop;
 use std::mem::offset_of;
 
 type Method = *const MethodInfo;
@@ -34,14 +29,14 @@ pub(crate) struct DispatchTables {
 }
 
 #[repr(C)]
-pub(super) struct InterfaceMethods {
-    pub(super) interface: *const ClassFile,
+pub(crate) struct InterfaceMethods {
+    pub(crate) interface: *const ClassFile,
     /// By index in the interface.
-    pub(super) methods: *const Method,
+    pub(crate) methods: *const Method,
 }
 
 pub(crate) const VTABLE_OFFSET: i32 = (offset_of!(ClassFile, dispatch) + offset_of!(DispatchTables, methods)) as i32;
-pub(super) const ITABLE_OFFSET: i32 = (offset_of!(ClassFile, dispatch) + offset_of!(DispatchTables, interfaces)) as i32;
+pub(crate) const ITABLE_OFFSET: i32 = (offset_of!(ClassFile, dispatch) + offset_of!(DispatchTables, interfaces)) as i32;
 
 impl DispatchTables {
     pub(crate) fn new(methods: Vec<Method>, itable: &[ItableEntry]) -> Self {
@@ -91,38 +86,4 @@ impl std::fmt::Debug for DispatchTables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "DispatchTables({} methods, {} interfaces)", self.owned.0.len(), self.owned.2.len())
     }
-}
-
-/// Of a call through `interface_call`: the interface and the index of its method.
-pub(crate) const INTERFACE: Reg = Reg::Rax;
-pub(crate) const INTERFACE_INDEX: Reg = Reg::R10;
-
-const _: () = assert!(matches!((METHOD, THREAD, INTERFACE, INTERFACE_INDEX), (Reg::Rbx, Reg::R15, Reg::Rax, Reg::R10)));
-
-/// MethodHandle.linkToInterface: select the method for the receiver, which is the first
-/// argument, and enter it.
-#[unsafe(naked)]
-pub(crate) unsafe extern "C" fn interface_call() {
-    std::arch::naked_asm!(
-        "mov ebx, [rsi + {klass}]",
-        "mov rbx, [rbx + {itable}]",
-        "2:",
-        "mov r11, [rbx]",
-        "cmp r11, rax",
-        "je 3f",
-        "add rbx, {entry_size}",
-        "test r11, r11",
-        "jnz 2b",
-        "jmp {miss}",
-        "3:",
-        "mov rbx, [rbx + {methods}]",
-        "mov rbx, [rbx + r10 * 8]",
-        "jmp [rbx + {entry}]",
-        klass = const offset_of!(Oop, klass),
-        itable = const ITABLE_OFFSET,
-        entry_size = const size_of::<InterfaceMethods>(),
-        methods = const offset_of!(InterfaceMethods, methods),
-        entry = const FROM_COMPILED_ENTRY_OFFSET,
-        miss = sym throw_incompatible_class_change,
-    )
 }

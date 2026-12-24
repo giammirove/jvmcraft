@@ -6,7 +6,7 @@ use super::ci::bytecode_stream::{Bytecode, BytecodeStream};
 use super::ci::signature::{BasicType, Signature};
 use super::method_data::ProfileKind;
 use super::runtime::Environment;
-use super::runtime::adapters::{java_calling_convention, ArgLocation};
+use super::runtime::stubs::{java_calling_convention, ArgLocation};
 use super::{code::nmethod::CompiledCode, Bailout, CompLevel, Compiler};
 use crate::class_loader::methods::MethodInfo;
 use crate::runtime::{jvm::JVM, types::Slot};

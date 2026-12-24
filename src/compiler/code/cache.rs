@@ -4,7 +4,7 @@ use super::debug_info::DebugInformation;
 use super::exception_cache::ExceptionCache;
 use super::nmethod::{CompiledCode, Nmethod};
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::{ci::signature::Signature, options::Options, runtime::adapters::I2cAdapter, runtime::call_linking::CallStubs, Bailout, CompLevel};
+use crate::compiler::{ci::signature::Signature, options::Options, runtime::{adapters::AdapterLibrary, call_linking::CallStubs}, Bailout, CompLevel};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -69,8 +69,9 @@ impl CodeCache {
     }
 
     /// nmethod::new_nmethod
-    pub(crate) fn install(&self, method: &MethodInfo, level: CompLevel, osr_bci: Option<usize>, code: CompiledCode, i2c: I2cAdapter) -> Result<*mut Nmethod, Bailout> {
+    pub(crate) fn install(&self, method: &MethodInfo, level: CompLevel, osr_bci: Option<usize>, code: CompiledCode, adapters: &AdapterLibrary) -> Result<*mut Nmethod, Bailout> {
         let signature = Signature::of_code(method, osr_bci);
+        let i2c = adapters.entry_for(signature.clone()).i2c(self)?;
         let mut allocated = self.allocated.lock();
         let mut nmethod = Box::new(Nmethod {
             method,

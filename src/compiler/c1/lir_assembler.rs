@@ -2,7 +2,7 @@
 
 use crate::compiler::method_data::{row_cells, NULL_SEEN_CELL, TYPE_PROFILE_WIDTH};
 use crate::compiler::policy::InvocationCounter;
-use super::ir::{BlockId, CompareOp, Cond, Const, Conversion, ShiftOp};
+use super::ir::{is_float, BlockId, CompareOp, Cond, Const, Conversion, ShiftOp};
 use crate::compiler::ci::intrinsics::Update;
 use super::lir::*;
 use crate::class_loader::class_file::{CallSiteLink, ClassFile, ResolvedCallSite, STATIC_FIELD_OFFSET_BASE};
@@ -10,10 +10,11 @@ use crate::class_loader::methods::MethodInfo;
 use crate::compiler::asm::x86_64::*;
 use crate::compiler::ci::{call_site::CallTarget, signature::BasicType};
 use crate::compiler::code::nmethod::{CompiledCode, DebugInfo, FrameState, ValueSource};
-use crate::compiler::runtime::adapters::{INT_ARGS, THREAD};
+use crate::compiler::runtime::stubs::{INT_ARGS, THREAD};
 use crate::compiler::runtime::call_linking::CallAssembler;
 use crate::compiler::runtime::macro_assembler::{ARRAY_LENGTH_OFFSET, KLASS_OFFSET, THREAD_OBJECT_OFFSET};
-use crate::compiler::runtime::vm_calls::{saved_float_register_offset, saved_register_offset, TrapReason, VmCall, ARGUMENTS, RESULT};
+use crate::compiler::runtime::stubs::{saved_float_register_offset, saved_register_offset, RESULT};
+use crate::compiler::runtime::vm_calls::{TrapReason, VmCall, ARGUMENTS};
 use crate::compiler::runtime::Environment;
 use crate::runtime::arraycopy::generic_arraycopy;
 use crate::runtime::compressed_oops;

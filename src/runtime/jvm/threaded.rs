@@ -779,7 +779,7 @@ macro_rules! enter_bytecode {
         #[cfg(jit)]
         if COUNT {
             let nmethod = (*cached.method_ptr).compilation.code();
-            if !nmethod.is_null() {
+            if !nmethod.is_null() && (*(*$c).jvm).compiled.has_room() {
                 become enter_compiled($pc, $sp, std::ptr::null_mut(), $c, $t, nmethod as u64, Ft::uninit(), Dt::uninit())
             }
         }
@@ -1441,7 +1441,7 @@ unsafe fn notify_policy_of_call(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *
         let frame = (*c).frame;
         let method = &*(*frame).method_ptr();
         if let Some(broker) = &vm!(jvm, compile_broker) { crate::compiler::policy::invocation_event(broker, method); }
-        let Some(nmethod) = method.compilation.code().as_ref() else {
+        let Some(nmethod) = method.compilation.code().as_ref().filter(|_| jvm.compiled.has_room()) else {
             next_in!(V, pc, sp, l, c, t, tos, Ft::uninit(), Dt::uninit())
         };
         let caller = &mut *frame.sub(1);

@@ -67,7 +67,7 @@ pub struct SafepointPoll {
     /// The bits above.
     word: std::sync::atomic::AtomicU32,
     /// Compiled code reads this page, and can't while the word isn't zero.
-    #[cfg(jit)]
+    #[cfg(all(jit, target_arch = "x86_64"))]
     page: super::polling_page::PollingPage,
 }
 
@@ -75,25 +75,25 @@ impl SafepointPoll {
     fn new() -> Self {
         SafepointPoll {
             word: std::sync::atomic::AtomicU32::new(0),
-            #[cfg(jit)]
+            #[cfg(all(jit, target_arch = "x86_64"))]
             page: super::polling_page::PollingPage::new().expect("a page for polls"),
         }
     }
-    /// For the interpreter.
+    /// For the interpreter, and in WebAssembly for compiled code too.
     pub(crate) fn word(&self) -> &std::sync::atomic::AtomicU32 { &self.word }
-    #[cfg(jit)]
+    #[cfg(all(jit, target_arch = "x86_64"))]
     pub(crate) fn page(&self) -> &super::polling_page::PollingPage { &self.page }
 
     #[inline]
     pub(crate) fn arm(&self, bits: u32) {
         let _before = self.word.fetch_or(bits, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(jit)]
+        #[cfg(all(jit, target_arch = "x86_64"))]
         if _before == 0 { self.page.update(&self.word); }
     }
     #[inline]
     fn disarm(&self, bits: u32) {
         let _before = self.word.fetch_and(!bits, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(jit)]
+        #[cfg(all(jit, target_arch = "x86_64"))]
         if _before != 0 && _before & !bits == 0 { self.page.update(&self.word); }
     }
 }

@@ -9,7 +9,7 @@
 
 use crate::compiler::bit_set::BitSet;
 use super::block_order::BlockOrder;
-use super::ir::{BlockId, Ir};
+use super::ir::{is_float, BlockId, Ir};
 use super::lir::*;
 use crate::compiler::asm::x86_64::Xmm;
 use crate::compiler::ci::signature::BasicType;

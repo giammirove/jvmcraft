@@ -11,7 +11,7 @@ use super::arrays::EQUAL_PLACES;
 use crate::compiler::ci::intrinsics::Rounding;
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::nmethod::Resume;
-use crate::compiler::runtime::adapters::{ArgLocation, THREAD};
+use crate::compiler::runtime::stubs::{ArgLocation, THREAD};
 use crate::compiler::runtime::macro_assembler::{FPU_SCRATCH, SCRATCH};
 use crate::compiler::runtime::vm_calls::TrapReason;
 
