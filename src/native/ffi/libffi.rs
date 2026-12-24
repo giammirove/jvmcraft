@@ -67,11 +67,12 @@ fn ffi_type(descriptor: &str) -> Result<*mut FfiType> {
 /// FFI_DEFAULT_ABI: FFI_UNIX64 on x86_64, else FFI_SYSV.
 const DEFAULT_ABI: u32 = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
 
-/// Calls the function of a native method. The types are the first characters of descriptors,
-/// and a small result has only its own bits.
+/// Calls the function of a native method. The types are the first characters of descriptors, that of the
+/// result behind those of the arguments, and a small result has only its own bits.
 ///
 /// SAFETY: `function` has that signature.
-pub(crate) unsafe fn call_jni(function: *const c_void, arg_types: &[u8], args: &[u64], return_type: u8) -> Result<u64> {
+pub(crate) unsafe fn call_jni(function: *const c_void, types: &[u8], args: &[u64]) -> Result<u64> {
+    let (&return_type, arg_types) = types.split_last().expect("the type of the result");
     let name = |ty: u8| match ty {
         b'L' | b'[' => "J",
         b'V' => "V", b'Z' => "Z", b'B' => "B", b'C' => "C", b'S' => "S",

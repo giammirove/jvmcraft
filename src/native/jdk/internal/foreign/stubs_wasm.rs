@@ -2,6 +2,7 @@
 //! addresses have 64 bits, and so have those that the functions of web/ take and return.
 
 use color_eyre::eyre::Result;
+use smallvec::SmallVec;
 
 use super::{DowncallStub, Storage, Type, UpcallStub, CAPTURES_ERRNO};
 use crate::native::ffi::call_jni;
@@ -26,7 +27,7 @@ impl DowncallStub {
     /// SAFETY: the values are those of the leaf's parameters.
     pub(super) unsafe fn call(&self, jt: &mut JavaThread, types: &[Type], values: &[u64], result: Type) -> Result<Slot> {
         let (mut target, mut captured_state) = (0, 0);
-        let (mut arg_types, mut args) = (Vec::with_capacity(types.len()), Vec::with_capacity(types.len()));
+        let (mut arg_types, mut args) = (SmallVec::<[u8; 24]>::new(), SmallVec::<[u64; 24]>::new());
         for (i, storage) in self.arguments.iter().enumerate() {
             match *storage {
                 None | Some(VECTOR_COUNT) => {}
@@ -38,9 +39,10 @@ impl DowncallStub {
                 Some(_) => { arg_types.push(types[i].descriptor()); args.push(values[i]); }
             }
         }
+        arg_types.push(result.descriptor());
         // SAFETY: that the function has these parameters is up to who made its handle, a restricted method.
         let call = || unsafe {
-            let value = call_jni(target as usize as *const _, &arg_types, &args, result.descriptor());
+            let value = call_jni(target as usize as *const _, &arg_types, &args);
             (value, errno_for_java(errno()))
         };
         let (value, errno) = if self.needs_transition { jni::call_native(jt, |_| Ok(()), |()| call(), |r| r)? } else { call() };

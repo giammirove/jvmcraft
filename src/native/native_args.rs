@@ -227,15 +227,26 @@ impl NativeSignature {
 }
 
 /// A linked native: the selected handler plus its precomputed signature.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LinkedNative {
     pub entry: NativeEntry,
     pub sig: NativeSignature,
     /// Class, name and descriptor, in the frame-name pool (VM lifetime).
     pub method: [*const str; 3],
+    /// What a call through JNI needs, once there was one.
+    pub(crate) jni: std::sync::OnceLock<JniSignature>,
 }
 
-// SAFETY: `method` points to immutable strings that are never freed.
+/// The types of a function for JNI, and the class that it gets if it is static.
+#[derive(Clone, Debug)]
+pub(crate) struct JniSignature {
+    /// The first characters of the descriptors, with those of the environment and of the class or
+    /// receiver, and at last that of the result.
+    pub(crate) types: Box<[u8]>,
+    pub(crate) class: *const crate::class_loader::class_file::ClassFile,
+}
+
+// SAFETY: `method` points to immutable strings that are never freed, and classes stay.
 unsafe impl Send for LinkedNative {}
 unsafe impl Sync for LinkedNative {}
 
@@ -254,6 +265,7 @@ impl LinkedNative {
             entry: JavaThread::lookup_native(class_name, name, descriptor),
             sig: NativeSignature::parse(descriptor),
             method: [class_name, name, descriptor].map(crate::runtime::frame::pool_str),
+            jni: Default::default(),
         }
     }
 }
@@ -281,7 +293,7 @@ impl NativeLink {
 impl Clone for NativeLink {
     fn clone(&self) -> Self {
         let l = Self::new();
-        if let Some(e) = self.0.get() { let _ = l.0.set(*e); }
+        if let Some(e) = self.0.get() { let _ = l.0.set(e.clone()); }
         l
     }
 }

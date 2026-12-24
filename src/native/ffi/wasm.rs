@@ -54,18 +54,17 @@ fn make_caller(types: &[u8]) -> Caller {
     unsafe { std::mem::transmute::<usize, Caller>(link(&module.finish(&name, 1)) as usize) }
 }
 
-/// Calls the function of a native method. The types are the first characters of descriptors,
-/// and a small result has only its own bits.
+/// Calls the function of a native method. The types are the first characters of descriptors, that of the
+/// result behind those of the arguments, and a small result has only its own bits.
 ///
 /// SAFETY: `function` has that signature.
-pub(crate) unsafe fn call_jni(function: *const c_void, arg_types: &[u8], args: &[u64], return_type: u8) -> Result<u64> {
-    debug_assert_eq!(arg_types.len(), args.len());
-    let types: smallvec::SmallVec<[u8; 24]> = arg_types.iter().copied().chain([return_type]).collect();
+pub(crate) unsafe fn call_jni(function: *const c_void, types: &[u8], args: &[u64]) -> Result<u64> {
+    debug_assert_eq!(types.len(), args.len() + 1);
     // Not borrowed during the call, which can come back here.
-    let known = CALLERS.with_borrow(|callers| callers.get(&*types).copied());
+    let known = CALLERS.with_borrow(|callers| callers.get(types).copied());
     let caller = known.unwrap_or_else(|| {
-        let caller = make_caller(&types);
-        CALLERS.with_borrow_mut(|callers| callers.insert(types.as_slice().into(), caller));
+        let caller = make_caller(types);
+        CALLERS.with_borrow_mut(|callers| callers.insert(types.into(), caller));
         caller
     });
     Ok(unsafe { caller(function, args.as_ptr()) })

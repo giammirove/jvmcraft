@@ -93,7 +93,7 @@ impl JavaThread {
     match linked.entry {
       NativeEntry::Native(f) => self.in_native_frame(linked, |jvm| f(jvm, args, class_name, name, type_str)),
       NativeEntry::Intrinsic(_) => Err(eyre!("{class_name}.{name}{type_str} takes its arguments from the operand stack")),
-      NativeEntry::Jni => self.in_native_frame(linked, |jvm| match jvm.try_jni_dispatch(linked.method, args, class_name, type_str)? {
+      NativeEntry::Jni => self.in_native_frame(linked, |jvm| match jvm.try_jni_dispatch(linked, args)? {
         Some(v) => Ok(v),
         None => Self::lookup_builtin_native(class_name, name, type_str)(jvm, args, class_name, name, type_str),
       }),
@@ -3688,8 +3688,8 @@ impl JavaThread {
       let message = format!("'{}'", crate::runtime::jni::external_method_name(class_name, name, type_str));
       return Err(self.alloc_exception_msg("java/lang/UnsatisfiedLinkError", &message).into());
     }
-    let method = [class_name, name, type_str].map(crate::runtime::frame::pool_str);
-    if let Some(result) = self.try_jni_dispatch(method, args, class_name, type_str)? {
+    let linked = crate::native::native_args::LinkedNative::link(class_name, name, type_str);
+    if let Some(result) = self.try_jni_dispatch(&linked, args)? {
       return Ok(result);
     }
     eprintln!("[NATIVE_MISS] {} {} {}", class_name, name, type_str);
@@ -3704,28 +3704,22 @@ impl JavaThread {
   /// loaded library exports its symbol.
   fn try_jni_dispatch(
     &mut self,
-    method: [*const str; 3],
+    linked: &crate::native::native_args::LinkedNative,
     args: &crate::native::native_args::NativeArgs,
-    class_name: &str,
-    descriptor: &str,
   ) -> Result<Option<types::Slot>> {
     use crate::runtime::{jni, jni_handles};
-    let Some(function) = vm!(self, nativelibs).function_of(method) else { return Ok(None) };
-    let result_type = descriptor.as_bytes()[descriptor.rfind(')').unwrap() + 1];
-    let (mut types, mut values) = (vec![b'L'; 2], vec![jni::jni_env() as u64]);
-    types.extend(jni::parameter_types(descriptor));
+    let Some(function) = vm!(self, nativelibs).function_of(linked.method) else { return Ok(None) };
+    let signature = match linked.jni.get() { Some(known) => known, None => self.link_jni(linked)? };
+    let types = &signature.types[..];
+    let result_type = types[types.len() - 1];
     let result = jni::call_native(self, |jvm| {
-      // The arguments first: getting the mirror can make one.
-      let params: Vec<u64> = args.params.iter().zip(&types[2..])
-        .map(|(v, ty)| if matches!(ty, b'L' | b'[') { jvm.jni_handles.make(v.as_ref()) } else { v.0 }).collect();
-      let receiver = match args.receiver {
-        Some(r) => r,
-        None => vm!(jvm, heap).alloc_class_obj(vm_mut!(jvm, class_loader), class_name)?,
-      };
-      values.push(jvm.jni_handles.make(receiver));
-      values.extend(params);
+      // SAFETY: classes stay.
+      let receiver = match args.receiver { Some(r) => r, None => jvm.mirror_of(unsafe { &*signature.class })? };
+      let handles = &mut jvm.jni_handles;
+      let mut values: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![jni::jni_env() as u64, handles.make(receiver)];
+      values.extend(args.params.iter().zip(&types[2..]).map(|(v, ty)| if matches!(ty, b'L' | b'[') { handles.make(v.as_ref()) } else { v.0 }));
       Ok(values)
-    }, |values| unsafe { crate::native::ffi::call_jni(function, &types, &values, result_type) },
+    }, |values| unsafe { crate::native::ffi::call_jni(function, types, &values) },
     |result| result.map(|result| match result_type {
       // Of a small type only that many bits are defined.
       b'V' => types::Slot::NONE,
@@ -3740,6 +3734,18 @@ impl JavaThread {
       _ => types::Slot::obj_ref(unsafe { jni_handles::resolve(result) }),
     }))??;
     Ok(Some(if self.has_pending() { types::Slot::NONE } else { result }))
+  }
+
+  #[cold]
+  fn link_jni<'a>(&mut self, linked: &'a crate::native::native_args::LinkedNative) -> Result<&'a crate::native::native_args::JniSignature> {
+    // SAFETY: strings of the pool.
+    let [class, _, descriptor] = linked.method.map(|s| unsafe { &*s });
+    let mut types = vec![b'L'; 2];
+    types.extend(crate::runtime::jni::parameter_types(descriptor));
+    types.push(descriptor.as_bytes()[descriptor.rfind(')').expect("a method's descriptor") + 1]);
+    let mirror = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), class)?;
+    let class = vm!(self, heap).mirror_klass(mirror)?;
+    Ok(linked.jni.get_or_init(|| crate::native::native_args::JniSignature { types: types.into(), class }))
   }
 
   fn jna_extract_native_arg(&self, r: ju4) -> Option<u64> {
