@@ -1291,13 +1291,16 @@ impl BootstrapMethods {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct MethodParameter {
   name_index: ju2,
   access_flags: ju2,
 }
 
 impl MethodParameter {
+  /// 0: it has no name.
+  pub fn name_index(&self) -> ju2 { self.name_index }
+  pub fn access_flags(&self) -> ju2 { self.access_flags }
+
   fn parse(bytes: &[u8]) -> Result<(MethodParameter, usize)> {
     let name_index = ju2_from_bytes(&bytes[0..2])?;
 
@@ -1314,13 +1317,13 @@ impl MethodParameter {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct MethodParameters {
-  parameters_count: ju1,
   parameters: Vec<MethodParameter>,
 }
 
 impl MethodParameters {
+  pub fn parameters(&self) -> &[MethodParameter] { &self.parameters }
+
   fn parse(bytes: &[u8]) -> Result<(MethodParameters, usize)> {
     let parameters_count = bytes[0];
 
@@ -1337,10 +1340,7 @@ impl MethodParameters {
     }
 
     Ok((
-      MethodParameters {
-        parameters_count,
-        parameters,
-      },
+      MethodParameters { parameters },
       index,
     ))
   }

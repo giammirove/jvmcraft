@@ -18,10 +18,11 @@ pub const DIRTY: u8 = 1;
 
 mod imp {
     use super::*;
+    use crate::os_memory::{self, Access};
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     /// User addresses are below 2^47 (x86-64 without LA57 hints, macOS arm64).
-    const ADDRESS_BITS: usize = 47;
+    const ADDRESS_BITS: usize = if cfg!(target_pointer_width = "32") { 32 } else { 47 };
 
     static BASE: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -30,13 +31,10 @@ mod imp {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let len = 1usize << (ADDRESS_BITS - CARD_SHIFT);
-            let p = unsafe {
-                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE, -1, 0)
-            };
-            assert!(p != libc::MAP_FAILED, "cannot reserve the card table: {}", std::io::Error::last_os_error());
+            let p = os_memory::reserve(0, len, Access::ReadWrite)
+                .unwrap_or_else(|| panic!("cannot reserve the card table: {}", std::io::Error::last_os_error()));
             #[cfg(target_os = "linux")]
-            unsafe { libc::madvise(p, len, libc::MADV_DONTDUMP); }
+            unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_DONTDUMP); }
             BASE.store(p as *mut u8, Ordering::Release);
         });
     }

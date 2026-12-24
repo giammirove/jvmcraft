@@ -518,7 +518,7 @@ impl JavaThread {
     self.link_to_dispatch(link_name, member_name_ref, &raw_params, param_cat2, ret_is_void, ret_is_cat2)
   }
 
-  #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+  #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), target_family = "wasm")))]
   pub(crate) fn exec_native_link_to_native(&mut self, _: &str) -> Result<Option<types::Slot>> {
     Err(eyre!("foreign downcalls are unavailable on this platform"))
   }

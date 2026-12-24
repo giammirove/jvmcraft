@@ -3,6 +3,7 @@
 
 use color_eyre::eyre::Result;
 
+use super::{IOS_EOF, IOS_INTERRUPTED, IOS_UNAVAILABLE};
 use crate::native::native_args::NativeArgs;
 use crate::runtime::jvm::{vm, JavaThread};
 use crate::runtime::types::Slot;
@@ -18,11 +19,6 @@ const DATAGRAM_DISPATCHER: &str = "sun/nio/ch/DatagramDispatcher";
 const MAP_RO: i32 = 0;
 const MAP_RW: i32 = 1;
 const MAP_PV: i32 = 2;
-
-/// IOStatus
-const IOS_EOF: i32 = -1;
-const IOS_UNAVAILABLE: i32 = -2;
-const IOS_INTERRUPTED: i32 = -3;
 
 /// Of Linux and macOS.
 const IOV_MAX: usize = 1024;

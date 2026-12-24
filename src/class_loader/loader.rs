@@ -141,10 +141,8 @@ impl ClassLoader {
         if Self::location_is_jar(location) {
             let z = self.jar(location)?;
             let entry = format!("{}.class", name);
-            if !z.contains(&entry) {
-                return Ok(None);
-            }
-            let bytes = z.read(&entry)?;
+            let Some(entry) = z.runtime_entry(&entry) else { return Ok(None) };
+            let bytes = z.read(entry)?;
             Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes)?))
         } else {
             use std::io::ErrorKind;

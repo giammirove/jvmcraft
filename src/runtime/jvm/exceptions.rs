@@ -93,6 +93,11 @@ impl JavaThread {
         errors::PendingException(r)
     }
 
+    /// throwUnixException of UnixNativeDispatcher.c
+    pub(crate) fn throw_unix(&mut self, errno: i32) -> color_eyre::eyre::Result<types::Slot> {
+        Err(self.alloc_exception_int("sun/nio/fs/UnixException", crate::utils::errno_for_java(errno)).into())
+    }
+
     /// Allocate exception with int field (e.g. errno) WITHOUT calling constructor.
     /// Backtrace populated inline (see alloc_exception).
     pub(crate) fn alloc_exception_int(&mut self, class: &str, val: i32) -> errors::PendingException {

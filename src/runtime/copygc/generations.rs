@@ -20,6 +20,7 @@
 //!    collection; the next collection is then a full one. A promotion therefore
 //!    never fails, and there is no promotion-failure path.
 
+use crate::os_memory::{self, Access};
 use crate::runtime::compressed_oops::NarrowOop;
 use crate::class_loader::class_file::ReferenceFields;
 use crate::runtime::arena::{commit_accounting, page_bytes, reservation_bytes, AllocToken, INSTANCE_HEADER_SLOTS};
@@ -131,22 +132,19 @@ impl Reservation {
     /// Address space for objects, where compressed references can point.
     fn heap(len: usize) -> Self {
         let len = align_up(len, page_bytes());
-        Reservation { base: crate::runtime::compressed_oops::reserve_heap(len, libc::PROT_NONE), len }
+        Reservation { base: crate::runtime::compressed_oops::reserve_heap(len, Access::None), len }
     }
-    fn new(len: usize, prot: libc::c_int) -> Self {
+    fn new(len: usize, access: Access) -> Self {
         let len = align_up(len, page_bytes());
-        let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, prot,
-                libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE, -1, 0)
-        };
-        assert!(p != libc::MAP_FAILED, "cannot reserve {} bytes of heap: {}", len, std::io::Error::last_os_error());
-        Reservation { base: p as usize, len }
+        let base = os_memory::reserve(0, len, access)
+            .unwrap_or_else(|| panic!("cannot reserve {len} bytes of heap: {}", std::io::Error::last_os_error()));
+        Reservation { base, len }
     }
     fn end(&self) -> usize { self.base + self.len }
 }
 
 impl Drop for Reservation {
-    fn drop(&mut self) { unsafe { libc::munmap(self.base as *mut libc::c_void, self.len); } }
+    fn drop(&mut self) { unsafe { os_memory::release(self.base, self.len); } }
 }
 
 /// HotSpot ContiguousSpace over a VirtualSpace. All fields are byte addresses.
@@ -187,11 +185,9 @@ impl ContiguousSpace {
         assert!(top <= self.end, "heap address space exhausted: need {} bytes, reserved {}",
             top - self.bottom, self.end - self.bottom);
         let to = align_up(top, COMMIT_GRANULE).min(self.end);
-        let rc = unsafe {
-            libc::mprotect(self.committed as *mut libc::c_void, to - self.committed,
-                libc::PROT_READ | libc::PROT_WRITE)
-        };
-        assert_eq!(rc, 0, "cannot commit heap memory: {}", std::io::Error::last_os_error());
+        // SAFETY: in the reservation of this space.
+        let is_done = unsafe { os_memory::commit(self.committed, to - self.committed) };
+        assert!(is_done, "cannot commit heap memory: {}", std::io::Error::last_os_error());
         commit_accounting((to - self.committed) as isize);
         self.committed = to;
     }
@@ -201,11 +197,9 @@ impl ContiguousSpace {
         let from = align_up(limit.max(self.top + 1), COMMIT_GRANULE);
         if from >= self.committed { return; }
         let len = self.committed - from;
-        let p = unsafe {
-            libc::mmap(from as *mut libc::c_void, len, libc::PROT_NONE,
-                libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE | libc::MAP_FIXED, -1, 0)
-        };
-        assert!(p != libc::MAP_FAILED, "cannot uncommit heap memory: {}", std::io::Error::last_os_error());
+        // SAFETY: in the reservation of this space, and above its last object.
+        let is_done = unsafe { os_memory::uncommit(from, len) };
+        assert!(is_done, "cannot uncommit heap memory: {}", std::io::Error::last_os_error());
         commit_accounting(-(len as isize));
         self.committed = from;
     }
@@ -252,7 +246,7 @@ impl OldGen {
     fn new(capacity: usize) -> Self {
         let reservation = Reservation::heap(reservation_bytes());
         let offsets = Reservation::new((reservation.len >> CARD_SHIFT) * std::mem::size_of::<u32>(),
-            libc::PROT_READ | libc::PROT_WRITE);
+            Access::ReadWrite);
         OldGen { space: ContiguousSpace::new(reservation.base, reservation.end()), offsets, capacity, _reservation: reservation }
     }
 
@@ -771,7 +765,7 @@ mod tests {
 
     #[test]
     fn test_space_commit_and_uncommit() {
-        let r = Reservation::new(16 * COMMIT_GRANULE, libc::PROT_NONE);
+        let r = Reservation::new(16 * COMMIT_GRANULE, Access::None);
         let mut s = ContiguousSpace::new(r.base, r.end());
         let p = s.allocate(5 * COMMIT_GRANULE);
         unsafe { *((p + 5 * COMMIT_GRANULE - 8) as *mut u64) = 7; }

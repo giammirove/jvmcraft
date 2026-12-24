@@ -15,6 +15,10 @@ use std::{
   path::Path,
 };
 
+/// Of all threads but the main one. HotSpot has 1 MB (-Xss); the deepest chains of calls in Minecraft need 1.5 MB.
+/// Much larger ones slow down starting many threads on macOS, whose kernel maps them under one lock.
+pub(crate) const STACK_SIZE: usize = 2 * 1024 * 1024;
+
 impl JavaThread {
   pub(crate) fn exec_native_platform_properties(&mut self) -> Result<types::Slot> {
     // SystemProps$Raw.platformProperties() returns a String[FIXED_LENGTH]
@@ -57,13 +61,17 @@ impl JavaThread {
     let default_os_name = "Mac OS X";
     #[cfg(target_os = "linux")]
     let default_os_name = "Linux";
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // WebAssembly is none of the platforms that Java knows. The class library is that of Linux on x86-64,
+    // and what is native here behaves like it.
+    #[cfg(target_family = "wasm")]
+    let default_os_name = "Linux";
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_family = "wasm")))]
     let default_os_name = std::env::consts::OS;
     #[cfg(target_arch = "aarch64")]
     let default_os_arch = "aarch64";
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_family = "wasm"))]
     let default_os_arch = "amd64"; // Java spells x86_64 "amd64" (os.arch)
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_family = "wasm")))]
     let default_os_arch = std::env::consts::ARCH;
     let os_name = default_os_name;
     let os_arch = default_os_arch;
@@ -777,14 +785,6 @@ impl JavaThread {
 
     // Like HotSpot: defer thread spawn until after bootstrap completes.
     // Prevents races on ClassLoader/Heap during class loading.
-    //
-    // Stack size: HotSpot's interpreter recurses on the native stack for
-    // each Java method call, and Minecraft's world-gen pipeline goes deep
-    // (Mojang dispatch + LambdaForm + ConcurrentHashMap.computeIfAbsent).
-    // macOS's default 8MB thread stack overflows here, manifesting as a
-    // CPU-level "Illegal instruction: 4" with no panic message because the
-    // overflow corrupts the return address. Use the same 64MB we give the
-    // main thread.
     if !vm!(self, bootstrap_complete).load(std::sync::atomic::Ordering::Relaxed) {
       vm!(self, deferred_threads).push((is_daemon, Box::new(spawn_fn)));
     } else {
@@ -797,17 +797,7 @@ impl JavaThread {
         if name_ref == 0 { return None; }
         vm!(self, heap).get_string(name_ref).ok()
       })();
-      // Stack size: 2MB for spawned threads (was 64MB). Most Java threads need
-      // <1MB; Minecraft worldgen's deepest dispatch + LambdaForm chains peak ~1.5MB.
-      // macOS's kernel serializes on the VM lock for large mmap reservations, so
-      // 64MB × many concurrent threads causes massive sys-time overhead (observed:
-      // 8-thread jcstress 3.3x slower than single-threaded due to mmap contention).
-      // 2MB eliminates the bottleneck while providing ample headroom. The main
-      // thread keeps its large stack (set at process launch, not here).
-      // HotSpot default: -Xss1m (1MB) for most platforms, tunable via -Xss.
-      // 2MB gives ample headroom for deep Minecraft dispatch chains while
-      // avoiding the macOS mmap-contention the prior 64MB caused.
-      let mut builder = std::thread::Builder::new().stack_size(2 * 1024 * 1024);
+      let mut builder = std::thread::Builder::new().stack_size(STACK_SIZE);
       if let Some(n) = java_thread_name { builder = builder.name(n); }
       let handle = builder.spawn(spawn_fn).expect("thread spawn failed");
       // HotSpot os::create_thread: "Wait until child thread is either
@@ -945,7 +935,6 @@ impl JavaThread {
       Ok(meta) => {
         let file_obj = vm!(self, heap).get_obj_view(attr_ref)?;
 
-        // Example: populate fields (names may vary by JDK)
         file_obj.put_field("st_mode", types::Slot::int(meta.mode() as i32))?;
 
         file_obj.put_field("st_ino", types::Slot::long(meta.ino() as i64))?;
@@ -976,10 +965,7 @@ impl JavaThread {
 
         Ok(types::Slot::int(0))
       }
-      Err(_) => {
-        // TODO: Map error to errno if desired
-        Ok(types::Slot::int(-1))
-      }
+      Err(e) => Ok(types::Slot::int(crate::utils::errno_for_java(e.raw_os_error().unwrap_or(libc::EINVAL)))),
     }
 
   }
@@ -1089,7 +1075,7 @@ impl JavaThread {
 
     if fd < 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
 
     Ok(types::Slot::int(fd))

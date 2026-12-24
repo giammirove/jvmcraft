@@ -86,14 +86,37 @@ pub(crate) const EXIT_INVOKE_SLOW: usize = 3;
 #[cfg(jit)]
 pub(crate) const EXIT_RETURNED: usize = 4;
 #[inline(always)]
-fn special(kind: usize) -> Exit { Exit { pc: std::ptr::null(), sp: kind as *mut Slot } }
+fn special(kind: usize) -> Exit { Exit::new(std::ptr::null(), kind as *mut Slot) }
 
 /// Where threaded execution stopped: `pc` points at the opcode to run next
 /// (not yet executed), `sp` is the operand-stack top.
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
-pub(crate) struct Exit {
-    pub(crate) pc: *const u8,
-    pub(crate) sp: *mut Slot,
+pub(crate) struct Exit { pc: *const u8, sp: *mut Slot }
+
+#[cfg(target_pointer_width = "64")]
+impl Exit {
+    #[inline(always)]
+    fn new(pc: *const u8, sp: *mut Slot) -> Self { Exit { pc, sp } }
+    #[inline(always)]
+    pub(crate) fn pc(&self) -> *const u8 { self.pc }
+    #[inline(always)]
+    pub(crate) fn sp(&self) -> *mut Slot { self.sp }
+}
+
+/// In WebAssembly one number, as a function that returns something in memory can't end in a tail call.
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+pub(crate) struct Exit(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl Exit {
+    #[inline(always)]
+    fn new(pc: *const u8, sp: *mut Slot) -> Self { Exit((pc as usize as u64) << 32 | sp as usize as u64) }
+    #[inline(always)]
+    pub(crate) fn pc(&self) -> *const u8 { (self.0 >> 32) as usize as *const u8 }
+    #[inline(always)]
+    pub(crate) fn sp(&self) -> *mut Slot { self.0 as usize as *mut Slot }
 }
 
 /// The float and double top-of-stack registers (HotSpot keeps both in xmm0).
@@ -125,7 +148,7 @@ pub(crate) unsafe fn enter(pc: *const u8, sp: *mut Slot, locals: *mut Slot, ctx:
 #[inline(never)]
 #[rustc_align(64)] // cache-line aligned, like HotSpot's CodeEntryAlignment
 unsafe fn bail(pc: *const u8, sp: *mut Slot, _l: *mut Slot, _c: *mut Ctx, _t: *const Handler, _tos: u64, _ft: Ft, _dt: Dt) -> Exit {
-    Exit { pc, sp }
+    Exit::new(pc, sp)
 }
 
 /// The same conditions under which the regular loop's back-edge `safepoint!`
@@ -187,7 +210,7 @@ macro_rules! sp_op {
 /// Bail out of a handler: run this bytecode in the regular loop.
 macro_rules! bail {
     ($pc:ident, $sp:ident) => {
-        return Exit { pc: $pc, sp: $sp }
+        return Exit::new($pc, $sp)
     };
 }
 
@@ -459,7 +482,7 @@ macro_rules! cond_branch {
             if taken {
                 let off = unsafe { i16_at(pc, 1) };
                 if off < 0 && unsafe { poll_armed(c) } {
-                    return Exit { pc, sp: $sp };
+                    return Exit::new(pc, $sp);
                 }
                 count_branch!(V, off, pc, unsafe { $sp.sub($pop) }, l, c, t, tos, Ft::uninit(), Dt::uninit());
                 next!(unsafe { pc.offset(off as isize) }, unsafe { $sp.sub($pop) }, l, c, t, tos)
@@ -488,7 +511,7 @@ cond_branch!(op_if_acmpeq_fast, 2, |sp| rd(sp, 2).as_ref() == rd(sp, 1).as_ref()
 #[inline(never)]
 #[rustc_align(64)] // cache-line aligned, like HotSpot's CodeEntryAlignment
 unsafe fn op_if_acmpeq<const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *mut Ctx, t: *const Handler, tos: u64, _ft: Ft, _dt: Dt) -> Exit {
-    if unsafe { guard_on() } { return Exit { pc, sp }; }
+    if unsafe { guard_on() } { return Exit::new(pc, sp); }
     unsafe { become op_if_acmpeq_fast::<COUNT>(pc, sp, l, c, t, tos, Ft::uninit(), Dt::uninit()) }
 }
 cond_branch!(op_if_acmpne, 2, |sp| rd(sp, 2).as_ref() != rd(sp, 1).as_ref());
@@ -499,7 +522,7 @@ unsafe fn op_goto_w<const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *mut Slo
         ((*pc.add(1) as i32) << 24) | ((*pc.add(2) as i32) << 16) | ((*pc.add(3) as i32) << 8) | (*pc.add(4) as i32)
     };
     if off < 0 && unsafe { poll_armed(c) } {
-        return Exit { pc, sp };
+        return Exit::new(pc, sp);
     }
     count_branch!(V, off, pc, sp, l, c, t, tos, Ft::uninit(), Dt::uninit());
     next!(unsafe { pc.offset(off as isize) }, sp, l, c, t, tos)
@@ -1104,7 +1127,7 @@ unsafe fn op_invokespecial<const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *
                 become op_invokespecial_cold(pc, sp, l, c, t, tos, Ft::uninit(), Dt::uninit())
             }
         }
-        Exit { pc, sp }
+        Exit::new(pc, sp)
     }
 }
 
@@ -1129,7 +1152,7 @@ macro_rules! switch_jump {
     ($pc:ident, $sp:ident, $l:ident, $c:ident, $t:ident, $tos:ident, $off:expr) => {{
         let off: i32 = $off;
         if off < 0 && unsafe { poll_armed($c) } {
-            return Exit { pc: $pc, sp: $sp };
+            return Exit::new($pc, $sp);
         }
         count_branch!(V, off, $pc, unsafe { $sp.sub(1) }, $l, $c, $t, $tos, Ft::uninit(), Dt::uninit());
         next!(unsafe { $pc.offset(off as isize) }, unsafe { $sp.sub(1) }, $l, $c, $t, $tos)
@@ -1192,7 +1215,7 @@ unsafe fn op_invokedynamic<const COUNT: bool>(pc: *const u8, sp: *mut Slot, _l: 
                 lean_enter!(c, t, pc, sp, 5, &site.code, site.arg_slots + 1);
             }
         }
-        Exit { pc, sp }
+        Exit::new(pc, sp)
     }
 }
 
@@ -1205,7 +1228,7 @@ unsafe fn op_invokespecial_cold(pc: *const u8, sp: *mut Slot, _l: *mut Slot, c: 
             Some(cached) if !e.is_native && e.intrinsic_id == 0
                 && e.mh_link == crate::class_loader::class_file::MH_LINK_NONE
                 && !cached.is_static && (*sp.sub(e.arg_slots as usize + 1)).as_ref() != 0 => cached,
-            _ => return Exit { pc, sp },
+            _ => return Exit::new(pc, sp),
         };
         let f = &mut *(*c).frame;
         f.pc = pc.offset_from(f.code_ptr) as usize + 3;
@@ -1231,7 +1254,7 @@ unsafe fn unlock_and_return<const IN: usize>(pc: *const u8, sp: *mut Slot, l: *m
     unsafe {
         let f = &mut *(*c).frame;
         if !(&mut *(*c).jvm).monitor_exit(f.sync_obj_ref) {
-            return Exit { pc, sp: write_back::<IN>(sp, tos, ft, dt) };
+            return Exit::new(pc, write_back::<IN>(sp, tos, ft, dt));
         }
         f.sync_obj_ref = 0;
         let h = *t.add(IN + *pc as usize);
@@ -1254,7 +1277,7 @@ macro_rules! return_handler {
                 let jvm = &mut *(*c).jvm;
                 let f = &mut *(*c).frame;
                 if jvm.frames.len() <= (*c).min_frames.max(1) || (*c).rettrace {
-                    return Exit { pc, sp: write_back::<IN>(sp, tos, ft, dt) };
+                    return Exit::new(pc, write_back::<IN>(sp, tos, ft, dt));
                 }
                 if f.sync_obj_ref != 0 {
                     become unlock_and_return::<IN>(pc, sp, l, c, t, tos, ft, dt)
@@ -1293,7 +1316,7 @@ return_handler!(op_return, V, 0);
 #[rustc_align(64)]
 unsafe fn op_return_register_finalizer(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *mut Ctx, t: *const Handler, tos: u64, ft: Ft, dt: Dt) -> Exit {
     unsafe {
-        if has_finalizer((*l).as_ref()) { return Exit { pc, sp }; }
+        if has_finalizer((*l).as_ref()) { return Exit::new(pc, sp); }
         become op_return::<V>(pc, sp, l, c, t, tos, ft, dt)
     }
 }
@@ -1532,7 +1555,7 @@ macro_rules! bail_in {
     (D, $pc:ident, $sp:ident, $v:ident) => { bail_in!(@ 2, Slot::double($v), $pc, $sp) };
     (@ $n:expr, $slot:expr, $pc:ident, $sp:ident) => {{
         unsafe { *$sp = $slot; }
-        return Exit { pc: $pc, sp: unsafe { $sp.add($n) } }
+        return Exit::new($pc, unsafe { $sp.add($n) })
     }};
 }
 macro_rules! bail_t {
@@ -1632,11 +1655,11 @@ unsafe fn ldc<const IN: usize>(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *m
     unsafe {
         let nsp = write_back::<IN>(sp, tos, ft, dt);
         let cls = (*c).cls;
-        if cls.is_null() { return Exit { pc, sp: nsp }; }
+        if cls.is_null() { return Exit::new(pc, nsp); }
         let cls = &*cls;
         let index = u8_at(pc, 1) as usize;
         let (Some(&tag), Some(&value)) = (cls.constant_pool.tags.get(index), cls.constant_pool.values.get(index)) else {
-            return Exit { pc, sp: nsp };
+            return Exit::new(pc, nsp);
         };
         if tag == 4 {
             leave!(F, pc, (2, nsp, f32::from_bits(value as u32)), l, c, t, tos)
@@ -1663,12 +1686,12 @@ unsafe fn ldc2_w<const IN: usize>(pc: *const u8, sp: *mut Slot, l: *mut Slot, c:
         let cls = &*(*c).cls;
         let index = u16_at(pc, 1);
         let (Some(&tag), Some(&value)) = (cls.constant_pool.tags.get(index), cls.constant_pool.values.get(index)) else {
-            return Exit { pc, sp: nsp };
+            return Exit::new(pc, nsp);
         };
         match tag {
             6 => leave!(D, pc, (3, nsp, f64::from_bits(value)), l, c, t, tos),
             5 => leave!(W, pc, (3, nsp, value), l, c, t, tos),
-            _ => Exit { pc, sp: nsp },
+            _ => Exit::new(pc, nsp),
         }
     }
 }
@@ -1970,7 +1993,7 @@ unsafe fn t_if_acmpeq<const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *mut S
 unsafe fn goto<const IN: usize, const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *mut Ctx, t: *const Handler, tos: u64, ft: Ft, dt: Dt) -> Exit {
     let off = unsafe { i16_at(pc, 1) };
     if off < 0 && unsafe { poll_armed(c) } {
-        return Exit { pc, sp: unsafe { write_back::<IN>(sp, tos, ft, dt) } };
+        return Exit::new(pc, unsafe { write_back::<IN>(sp, tos, ft, dt) });
     }
     count_branch!(IN, off, pc, sp, l, c, t, tos, ft, dt);
     next_in!(IN, unsafe { pc.offset(off as isize) }, sp, l, c, t, tos, ft, dt)
@@ -2093,8 +2116,8 @@ macro_rules! fast_access_0 {
             unsafe {
                 let nsp = write_back::<IN>(sp, tos, ft, dt);
                 let obj = (*l).as_ref();
-                if obj == 0 { return Exit { pc, sp: nsp }; }
-                let Some(e) = fast_entry(c, pc, 2) else { return Exit { pc, sp: nsp } };
+                if obj == 0 { return Exit::new(pc, nsp); }
+                let Some(e) = fast_entry(c, pc, 2) else { return Exit::new(pc, nsp) };
                 leave!($out, pc, (4, nsp, from_slot!($out, e.load_as(obj, $ty))), l, c, t, tos)
             }
         }
@@ -2128,9 +2151,9 @@ unsafe fn getstatic<const IN: usize>(pc: *const u8, sp: *mut Slot, l: *mut Slot,
         let nsp = write_back::<IN>(sp, tos, ft, dt);
         let cls = (*c).cls;
         if cls.is_null() {
-            return Exit { pc, sp: nsp };
+            return Exit::new(pc, nsp);
         }
-        let Some(e) = (&*cls).resolved_statics.get(u16_at(pc, 1)).and_then(|c| c.get()) else { return Exit { pc, sp: nsp } };
+        let Some(e) = (&*cls).resolved_statics.get(u16_at(pc, 1)).and_then(|c| c.get()) else { return Exit::new(pc, nsp) };
         let val = e.load();
         leave_as!(e.tos_state, pc, nsp, val, l, c, t, tos)
     }

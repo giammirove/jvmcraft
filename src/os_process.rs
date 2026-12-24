@@ -173,7 +173,11 @@ pub(crate) fn wait_for_exit(pid: i32, reap_status: bool) -> i32 {
         match crate::utils::errno() { libc::ECHILD => return NOT_A_CHILD, libc::EINTR => {} _ => return -1 }
     }
     if !reap_status {
+        #[cfg(not(target_family = "wasm"))]
         let status = unsafe { info.si_status() };
+        // There are no children.
+        #[cfg(target_family = "wasm")]
+        let status = -1;
         return if matches!(info.si_code, libc::CLD_KILLED | libc::CLD_DUMPED) { 0x80 + status } else { status };
     }
     if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) }
@@ -298,6 +302,19 @@ mod os {
         path.truncate(len.max(0) as usize);
         CommandLine { command: (!path.is_empty()).then_some(path), ..CommandLine::default() }
     }
+}
+
+/// A page has one process, and no facts about it.
+#[cfg(target_family = "wasm")]
+mod os {
+    use super::{CommandLine, Times};
+
+    fn is_this(pid: i32) -> bool { pid == std::process::id() as i32 }
+
+    pub(crate) fn times(pid: i32) -> Option<Times> { is_this(pid).then_some(Times { parent: 0, total: 0, start: 0 }) }
+    pub(crate) fn pids() -> std::io::Result<Vec<i32>> { Ok(vec![std::process::id() as i32]) }
+    pub(crate) fn owner(_pid: i32) -> Option<u32> { None }
+    pub(crate) fn command_line(_pid: i32) -> CommandLine { CommandLine::default() }
 }
 
 pub(crate) use os::{command_line, pids, times};

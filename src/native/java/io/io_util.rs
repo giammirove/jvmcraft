@@ -88,7 +88,7 @@ impl JavaThread {
 }
 
 /// RESTARTABLE of io_util_md.h
-fn restartable(mut call: impl FnMut() -> isize) -> isize {
+pub(crate) fn restartable(mut call: impl FnMut() -> isize) -> isize {
     loop {
         let result = call();
         if result != -1 || errno() != libc::EINTR { return result; }

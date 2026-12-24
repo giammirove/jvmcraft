@@ -136,7 +136,7 @@ pub fn get_default_value(class_name: &str) -> types::Slot {
 pub(crate) fn errno() -> i32 {
   #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
   unsafe { *libc::__error() }
-  #[cfg(any(target_os = "linux", target_os = "android"))]
+  #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
   unsafe { *libc::__errno_location() }
 }
 
@@ -146,13 +146,35 @@ pub(crate) fn error_string(errno: i32) -> String {
   unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }.to_string_lossy().into_owned()
 }
 
+/// The class library has the numbers of Linux compiled in (UnixConstants); those of WebAssembly are others.
+#[cfg(target_family = "wasm")]
+const LINUX_ERRNO: [u8; 76] = [
+  0, 7, 13, 98, 99, 97, 11, 114, 9, 74, 16, 125, 10, 103, 111, 104, 35, 89, 33, 122, 17, 14, 27, 113, 43, 84, 115, 4, 22, 5, 106, 21, 40,
+  24, 31, 90, 72, 36, 100, 102, 101, 23, 105, 19, 2, 8, 37, 67, 12, 42, 92, 28, 38, 107, 20, 39, 131, 88, 0, 25, 6, 75, 130, 1, 32, 71, 93,
+  91, 34, 30, 29, 3, 116, 110, 26, 18,
+];
+
+/// An errno as Java knows it.
+pub(crate) fn errno_for_java(errno: i32) -> i32 {
+  #[cfg(target_family = "wasm")]
+  if let Some(&number) = LINUX_ERRNO.get(errno as usize) { return number as i32; }
+  errno
+}
+
+/// `errno_for_java`, the other way.
+pub(crate) fn errno_from_java(errno: i32) -> i32 {
+  #[cfg(target_family = "wasm")]
+  if let Some(number) = LINUX_ERRNO.iter().position(|&number| number as i32 == errno) { return number as i32; }
+  errno
+}
+
 /// Set thread-local errno (portable twin of `errno()`); used to clear errno
 /// before a syscall whose failure is detected via errno rather than rc.
 #[inline]
 pub(crate) fn set_errno(val: i32) {
   #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
   unsafe { *libc::__error() = val; }
-  #[cfg(any(target_os = "linux", target_os = "android"))]
+  #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
   unsafe { *libc::__errno_location() = val; }
 }
 

@@ -232,7 +232,7 @@ fn reservation_slots() -> usize {
     const SLACK_BYTES: usize = 64 << 20;
     let bytes = super::gc::gc_threshold().max(MIN_BYTES) + SLACK_BYTES;
     let chunk = CHUNK_SLOTS * std::mem::size_of::<Slot>();
-    (bytes.div_ceil(chunk) * CHUNK_SLOTS).min(MAX_CHUNKS * CHUNK_SLOTS)
+    (bytes.div_ceil(chunk) * CHUNK_SLOTS).min(MAX_CHUNKS.saturating_mul(CHUNK_SLOTS))
 }
 
 /// `reservation_slots` in bytes: the address space reserved for eden and for the

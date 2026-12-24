@@ -7,6 +7,10 @@ const M: usize = 1024 * 1024;
 const G: usize = 1024 * M;
 
 /// os::physical_memory (Linux): physical pages * page size.
+#[cfg(target_pointer_width = "32")]
+fn physical_memory() -> usize { 4 * (G - 1) }
+
+#[cfg(target_pointer_width = "64")]
 fn physical_memory() -> usize {
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -17,7 +21,7 @@ fn physical_memory() -> usize {
 /// The memory heap ergonomics size against: MIN2(os::physical_memory(), MaxRAM)
 /// with MaxRAM's x86_64 default of 128 GB (Arguments::set_heap_size).
 fn ergo_phys_mem() -> usize {
-    physical_memory().min(128 * G)
+    physical_memory().min(128usize.saturating_mul(G))
 }
 
 /// HotSpot's default MaxHeapSize flag value, ScaleForWordSize(96*M) on LP64.
@@ -26,7 +30,10 @@ const DEFAULT_MAX_HEAP_SIZE: usize = 96 * M * 13 / 10;
 /// Arguments::max_heap_for_compressed_oops. The addresses compressed references
 /// reach (64 GB less HeapBaseMinAddress) have to hold two ranges of the maximum
 /// size and a bit more, for the young and for the old generation.
+#[cfg(target_pointer_width = "64")]
 const MAX_COMPRESSED_HEAP: usize = 28 * G;
+#[cfg(target_pointer_width = "32")]
+const MAX_COMPRESSED_HEAP: usize = G + G / 2;
 
 /// Maximum heap: -Xmx if set, else HotSpot's ergonomic
 /// MaxHeapSize (Arguments::set_heap_size): MaxRAMPercentage (25%) of

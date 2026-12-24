@@ -4,6 +4,7 @@ use std::mem::{offset_of, size_of};
 
 use color_eyre::eyre::Result;
 
+use super::{IOS_INTERRUPTED, IOS_UNAVAILABLE};
 use crate::native::native_args::NativeArgs;
 use crate::os_net::{Address, SocketAddress};
 use crate::runtime::jvm::{vm, GcRoot, JavaThread};
@@ -17,10 +18,6 @@ const NATIVE_ADDRESS: &str = "sun/nio/ch/NativeSocketAddress";
 const DATAGRAM_CHANNEL: &str = "sun/nio/ch/DatagramChannelImpl";
 const NATIVE_THREAD: &str = "sun/nio/ch/NativeThread";
 const SOCKET_EXCEPTION: &str = "java/net/SocketException";
-
-/// IOStatus
-const IOS_UNAVAILABLE: i32 = -2;
-const IOS_INTERRUPTED: i32 = -3;
 
 const MAX_PACKET_LEN: usize = 65536;
 

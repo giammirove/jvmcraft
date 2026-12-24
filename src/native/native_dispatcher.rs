@@ -1,6 +1,7 @@
 use color_eyre::eyre::{eyre, Result};
 use log::warn;
 
+use crate::native::sun::nio::ch::{IOS_INTERRUPTED, IOS_UNAVAILABLE, IOS_UNSUPPORTED_CASE};
 use crate::class_loader::constant_pool::CpInfoInfoEnum;
 use crate::runtime::{errors, jvm::*, types};
 use crate::utils::ju4;
@@ -179,9 +180,9 @@ impl JavaThread {
     if let Some(native) = Self::lookup_host_names(class_name, name) { return native; }
     if let Some(native) = Self::lookup_zip(class_name, name) { return native; }
     if let Some(native) = Self::lookup_management(class_name, name) { return native; }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_family = "wasm"))]
     if let Some(native) = Self::lookup_foreign(class_name, name) { return native; }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "emscripten"))]
     if let Some(native) = Self::lookup_network(class_name, name) { return native; }
     match (class_name, name, type_str) {
       // ── java.lang.System ───────────────────────────────────────────
@@ -726,12 +727,16 @@ impl JavaThread {
       ("sun/nio/fs/BsdNativeDispatcher", "getmntonname0", "(J)[B") => Self::nat_bsd_native_dispatcher_getmntonname0,
       // ── sun.nio.fs.LinuxNativeDispatcher (Linux) — LinuxNativeDispatcher.c
       // setmntent/getmntent_r/endmntent over /etc/mtab for FileStore APIs.
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", target_os = "emscripten"))]
       ("sun/nio/fs/LinuxNativeDispatcher", "setmntent0", "(JJ)J") => Self::nat_linux_native_dispatcher_setmntent0,
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", target_os = "emscripten"))]
       ("sun/nio/fs/LinuxNativeDispatcher", "getmntent0", "(JLsun/nio/fs/UnixMountEntry;JI)I") => Self::nat_linux_native_dispatcher_getmntent0,
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", target_os = "emscripten"))]
       ("sun/nio/fs/LinuxNativeDispatcher", "endmntent", "(J)V") => Self::nat_linux_native_dispatcher_endmntent,
+      #[cfg(any(target_os = "linux", target_os = "emscripten"))]
+      ("sun/nio/fs/LinuxNativeDispatcher", "directCopy0", "(IIJ)I") => Self::nat_linux_native_dispatcher_direct_copy0,
+      #[cfg(any(target_os = "linux", target_os = "emscripten"))]
+      ("sun/nio/fs/LinuxNativeDispatcher", "posix_fadvise", "(IJJI)I") => Self::nat_linux_native_dispatcher_posix_fadvise,
       // UnixNativeDispatcher.c rewind/getlinelen (declared on the Unix base
       // class; the resolver reports the subclass, e.g. LinuxNativeDispatcher).
       (_, "rewind", "(J)V") if class_name.ends_with("NativeDispatcher") => Self::nat_rewind,
@@ -857,6 +862,7 @@ impl JavaThread {
       // serialization must run the static initializer on the reconstituted class.
       ("java/io/ObjectStreamClass", "initNative", "()V") => Self::nat_object_stream_class_init_native,
       ("java/io/ObjectStreamClass", "hasStaticInitializer", "(Ljava/lang/Class;)Z") => Self::nat_object_stream_class_has_static_initializer,
+      ("java/lang/reflect/Executable", "getParameters0", "()[Ljava/lang/reflect/Parameter;") => Self::nat_executable_get_parameters0,
       ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => Self::nat_array_new_array,
       ("java/lang/reflect/Array", "multiNewArray", "(Ljava/lang/Class;[I)Ljava/lang/Object;") => Self::nat_array_multi_new_array,
       ("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I") => Self::nat_array_get_length,
@@ -920,6 +926,7 @@ impl JavaThread {
       ("jdk/internal/reflect/Reflection", _, _) => Self::lookup_jdk_internal_reflect_reflection(class_name, name, type_str),
       ("jdk/net/LinuxSocketOptions", _, _) => Self::lookup_jdk_net_linux(class_name, name, type_str),
       ("jdk/net/MacOSXSocketOptions", _, _) => Self::lookup_jdk_net_macos(class_name, name, type_str),
+      ("sun/nio/ch/PollSelectorImpl", "poll", "(JII)I") => Self::nat_poll_selector_impl_poll,
       #[cfg(target_os = "linux")]
       ("sun/nio/ch/IOUtil", _, _) => Self::lookup_sun_nio_ch_ioutil(class_name, name, type_str),
       ("java/io/FileInputStream", _, _) => Self::lookup_java_io_fileinputstream(class_name, name, type_str),
@@ -1258,7 +1265,7 @@ impl JavaThread {
   /// `("jdk/internal/vm/ForeignLinkerSupport", "isSupported0", "()Z")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_foreign_linker_support_is_supported0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(cfg!(all(target_os = "linux", target_arch = "x86_64")) as i32))
+    Ok(types::Slot::int(cfg!(any(all(target_os = "linux", target_arch = "x86_64"), target_family = "wasm")) as i32))
   }
 
   /// `("jdk/internal/loader/RawNativeLibraries", "load0", "(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z")`
@@ -2204,7 +2211,7 @@ impl JavaThread {
     let rc = unsafe { libc::statfs(cstr.as_ptr(), &mut buf) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
     #[allow(clippy::unnecessary_cast)] // u32 on macOS
@@ -2231,7 +2238,7 @@ impl JavaThread {
     let nentries = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if nentries <= 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     let bufsize = nentries as usize * std::mem::size_of::<libc::statfs>();
     let buf = unsafe { libc::malloc(bufsize) as *mut libc::statfs };
@@ -2242,7 +2249,7 @@ impl JavaThread {
     if actual <= 0 {
       unsafe { libc::free(buf as *mut libc::c_void); }
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     // Pack [buf_ptr, nentries, pos=0] into native memory as 3 longs
     let iter_ptr = unsafe { libc::malloc(24) as *mut i64 };
@@ -2324,7 +2331,7 @@ impl JavaThread {
     let rc = unsafe { libc::statfs(cstr.as_ptr(), &mut buf) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     let mntonname = unsafe { std::ffi::CStr::from_ptr(buf.f_mntonname.as_ptr()) };
     let bytes: Vec<types::Slot> = mntonname.to_bytes().iter()
@@ -2332,64 +2339,6 @@ impl JavaThread {
     let len = bytes.len();
     let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
     Ok(types::Slot::obj_ref(arr))
-  }
-
-  /// `("sun/nio/fs/LinuxNativeDispatcher", "setmntent0", "(JJ)J")`
-  #[cfg(target_os = "linux")]
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_linux_native_dispatcher_setmntent0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode_addr = args.params[1].as_long() as u64;
-    let path_addr = args.params[0].as_long() as u64;
-    let path = std::ffi::CString::new(vm!(self, nativememory).read_string(path_addr)?)?;
-    let mode = std::ffi::CString::new(vm!(self, nativememory).read_string(mode_addr)?)?;
-    let fp = loop {
-      let fp = unsafe { libc::setmntent(path.as_ptr(), mode.as_ptr()) };
-      if !fp.is_null() || crate::utils::errno() != libc::EINTR { break fp; }
-    };
-    if fp.is_null() {
-      let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
-    }
-    Ok(types::Slot::long(fp as i64))
-  }
-
-  /// `("sun/nio/fs/LinuxNativeDispatcher", "getmntent0", "(JLsun/nio/fs/UnixMountEntry;JI)I")`
-  #[cfg(target_os = "linux")]
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_linux_native_dispatcher_getmntent0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let buf_len = args.params[3].as_int();
-    let buffer = args.params[2].as_long();
-    let entry_ref = args.params[1].as_ref();
-    let fp = args.params[0].as_long() as *mut libc::FILE;
-    let mut ent: libc::mntent = unsafe { std::mem::zeroed() };
-    let m = unsafe {
-      libc::getmntent_r(fp, &mut ent, buffer as usize as *mut libc::c_char, buf_len)
-    };
-    if m.is_null() {
-      return Ok(types::Slot::int(-1));
-    } else {
-      // (field, C string) pairs → UnixMountEntry byte[] fields
-      for (field, ptr) in [("name", ent.mnt_fsname), ("dir", ent.mnt_dir),
-                           ("fstype", ent.mnt_type), ("opts", ent.mnt_opts)] {
-        let s = unsafe { std::ffi::CStr::from_ptr(ptr) };
-        let bytes: Vec<types::Slot> = s.to_bytes().iter()
-          .map(|&b| types::Slot::int(b as i8 as i32)).collect();
-        let len = bytes.len();
-        let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
-        vm!(self, heap).get_obj_view(entry_ref)?.put_field(field, types::Slot::obj_ref(arr))?;
-      }
-      return Ok(types::Slot::int(0));
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/LinuxNativeDispatcher", "endmntent", "(J)V")`
-  #[cfg(target_os = "linux")]
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_linux_native_dispatcher_endmntent(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let fp = args.params[0].as_long() as *mut libc::FILE;
-    unsafe { libc::endmntent(fp); } // always returns 1
-    Ok(types::Slot::NONE)
   }
 
   /// `(_, "rewind", "(J)V") if class_name.ends_with("NativeDispatcher")`
@@ -2400,7 +2349,7 @@ impl JavaThread {
     unsafe { libc::rewind(fp); }
     let saved = crate::utils::errno();
     if unsafe { libc::ferror(fp) } != 0 {
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", saved).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(saved);
     }
     Ok(types::Slot::NONE)
   }
@@ -2420,7 +2369,7 @@ impl JavaThread {
     if unsafe { libc::feof(fp) } != 0 {
       return Ok(types::Slot::int(-1));
     } else if res < 0 {
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", saved).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(saved);
     } else {
       return Ok(types::Slot::int(res as i32));
     }
@@ -2442,7 +2391,7 @@ impl JavaThread {
     let dir = unsafe { libc::opendir(cstr.as_ptr()) };
     if dir.is_null() {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::long(dir as i64))
   }
@@ -2481,8 +2430,8 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_unix_native_dispatcher_strerror(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     let errno = args.params[0].as_int();
-    let msg = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) };
-    let bytes: Vec<types::Slot> = msg.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
+    let msg = crate::utils::error_string(crate::utils::errno_from_java(errno));
+    let bytes: Vec<types::Slot> = msg.as_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
     let len = bytes.len();
     let arr = vm!(self, heap).alloc_array_primitive("B", bytes, len)?;
     Ok(types::Slot::obj_ref(arr))
@@ -2499,7 +2448,7 @@ impl JavaThread {
     let rc = unsafe { libc::lstat(path_cstr.as_ptr(), &mut stat_buf) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
     attrs.put_field("st_mode", types::Slot::int(stat_buf.st_mode as i32))?;
@@ -2523,7 +2472,7 @@ impl JavaThread {
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstat(fd, &mut stat_buf) };
     if rc != 0 {
-      { let errno = crate::utils::errno(); self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE); }
+      return self.throw_unix(crate::utils::errno());
     }
     let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
     attrs.put_field("st_mode", types::Slot::int(stat_buf.st_mode as i32))?;
@@ -2576,7 +2525,7 @@ impl JavaThread {
     let rc = unsafe { libc::mkdir(path_cstr.as_ptr(), mode as libc::mode_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2588,7 +2537,7 @@ impl JavaThread {
     let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
     let rc = unsafe { libc::rmdir(path_cstr.as_ptr()) };
     if rc != 0 {
-      { let errno = crate::utils::errno(); self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE); }
+      return self.throw_unix(crate::utils::errno());
     }
     Ok(types::Slot::NONE)
   }
@@ -2600,7 +2549,7 @@ impl JavaThread {
     let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
     let rc = unsafe { libc::unlink(path_cstr.as_ptr()) };
     if rc != 0 {
-      { let errno = crate::utils::errno(); self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE); }
+      return self.throw_unix(crate::utils::errno());
     }
     Ok(types::Slot::NONE)
   }
@@ -2615,7 +2564,7 @@ impl JavaThread {
     // Matches HotSpot UnixNativeDispatcher.c: returns errno on failure, 0 on
     // success — NOT the raw -1. The Java side does `if (errno != 0) throw
     // UnixException(errno)`, so returning -1 yields "Unknown error: -1".
-    let result = if rc == -1 { crate::utils::errno() } else { 0 };
+    let result = if rc == -1 { crate::utils::errno_for_java(crate::utils::errno()) } else { 0 };
     Ok(types::Slot::int(result))
   }
 
@@ -2629,7 +2578,7 @@ impl JavaThread {
     let rc = unsafe { libc::rename(from_cstr.as_ptr(), to_cstr.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2644,7 +2593,7 @@ impl JavaThread {
     let rc = unsafe { libc::link(old_cstr.as_ptr(), new_cstr.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2659,7 +2608,7 @@ impl JavaThread {
     let rc = unsafe { libc::symlink(old_cstr.as_ptr(), new_cstr.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2673,7 +2622,7 @@ impl JavaThread {
     let rc = unsafe { libc::chmod(path_cstr.as_ptr(), mode as libc::mode_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2686,7 +2635,7 @@ impl JavaThread {
     let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2701,7 +2650,7 @@ impl JavaThread {
     let rc = unsafe { libc::chown(path_cstr.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2716,7 +2665,7 @@ impl JavaThread {
     let rc = unsafe { libc::lchown(path_cstr.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2730,7 +2679,7 @@ impl JavaThread {
     let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2742,7 +2691,7 @@ impl JavaThread {
     let new_fd = unsafe { libc::dup(fd) };
     if new_fd < 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::int(new_fd))
   }
@@ -2761,7 +2710,7 @@ impl JavaThread {
     let rc = unsafe { libc::utimes(path_cstr.as_ptr(), times.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2773,13 +2722,13 @@ impl JavaThread {
     let atime_ns = args.params[1].as_long();
     let fd = args.params[0].as_int();
     let times = [
-      libc::timespec { tv_sec: (atime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (atime_ns % 1_000_000_000) },
-      libc::timespec { tv_sec: (mtime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (mtime_ns % 1_000_000_000) },
+      libc::timespec { tv_sec: (atime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (atime_ns % 1_000_000_000) as _ },
+      libc::timespec { tv_sec: (mtime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (mtime_ns % 1_000_000_000) as _ },
     ];
     let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2795,7 +2744,7 @@ impl JavaThread {
     let fd = unsafe { libc::openat(dirfd, path_cstr.as_ptr(), flags, mode as libc::c_uint) };
     if fd < 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::int(fd))
   }
@@ -2810,7 +2759,7 @@ impl JavaThread {
     let rc = unsafe { libc::unlinkat(dirfd, path_cstr.as_ptr(), flag) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2827,7 +2776,7 @@ impl JavaThread {
     let rc = unsafe { libc::renameat(from_dirfd, from_cstr.as_ptr(), to_dirfd, to_cstr.as_ptr()) };
     if rc != 0 {
       let errno = crate::utils::errno();
-      self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+      return self.throw_unix(errno);
     }
     Ok(types::Slot::NONE)
   }
@@ -2849,7 +2798,7 @@ impl JavaThread {
       }
       Err(_) => {
         let errno = crate::utils::errno();
-        self.pending_exception = Some(self.alloc_exception_int("sun/nio/fs/UnixException", errno).0); return Ok(types::Slot::NONE);
+        return self.throw_unix(errno);
       }
     }
     Ok(types::Slot::NONE)
@@ -3040,6 +2989,9 @@ impl JavaThread {
       let r = self.blocking_native(true, || unsafe { libc::sendfile(dst_fd, src_fd, &mut off, count as usize) });
       (if r < 0 { -1 } else { 0 }, if r < 0 { 0 } else { r as i64 })
     };
+    // Nothing here does it in the system: Java then copies by itself.
+    #[cfg(target_family = "wasm")]
+    let (result, num_bytes) = { crate::utils::set_errno(libc::EINVAL); (-1, 0i64) };
     let ret = if num_bytes > 0 {
       num_bytes
     } else if result == -1 {
@@ -3094,7 +3046,7 @@ impl JavaThread {
     fl.l_start = position as libc::off_t;
     // HotSpot: if size == Long.MAX_VALUE, use 0 (meaning lock to EOF)
     fl.l_len = if size == i64::MAX { 0 } else { size as libc::off_t };
-    fl.l_type = (if shared != 0 { libc::F_RDLCK } else { libc::F_WRLCK }) as _;
+    fl.l_type = (if shared != 0 { F_RDLCK } else { F_WRLCK }) as _;
     let cmd = if block != 0 { libc::F_SETLKW } else { libc::F_SETLK };
     // F_SETLKW blocks until the file lock is acquired — safepoint-safe across
     // it so a contended lock can't deadlock a STW GC. (F_SETLK is
@@ -3128,7 +3080,7 @@ impl JavaThread {
     fl.l_whence = libc::SEEK_SET as i16;
     fl.l_start = position as libc::off_t;
     fl.l_len = if size == i64::MAX { 0 } else { size as libc::off_t };
-    fl.l_type = libc::F_UNLCK as _;
+    fl.l_type = F_UNLCK as _;
     let result = unsafe { libc::fcntl(fd, libc::F_SETLK, &fl) };
     if result < 0 {
       self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", "Release failed").0); return Ok(types::Slot::NONE);
@@ -3223,12 +3175,12 @@ impl JavaThread {
     };
     let cstr = std::ffi::CString::new(path.clone())?;
     let this = self.gc_root(this_ref);
-    let fd = self.blocking_native(true, || unsafe { libc::open(cstr.as_ptr(), flags, 0o644) });
+    let fd = self.blocking_native(true, || unsafe { libc::open(cstr.as_ptr(), flags, 0o666) });
     let this_ref = this.get();
     if fd < 0 {
       // HotSpot throws FileNotFoundException (a subclass of IOException) with
       // "<path> (<strerror>)" — callers catch FNFE specifically.
-      let msg = format!("{} ({})", path, std::io::Error::last_os_error());
+      let msg = format!("{} ({})", path, crate::utils::error_string(crate::utils::errno()));
       self.pending_exception = Some(self.alloc_exception_msg("java/io/FileNotFoundException", &msg).0); return Ok(types::Slot::NONE);
     }
     let fd_obj_ref = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), "java/io/FileDescriptor")?;
@@ -3266,10 +3218,10 @@ impl JavaThread {
     };
     let cstr = std::ffi::CString::new(path.clone())?;
     let this = self.gc_root(this_ref);
-    let fd = self.blocking_native(true, || unsafe { libc::open(cstr.as_ptr(), flags, 0o644) });
+    let fd = self.blocking_native(true, || unsafe { libc::open(cstr.as_ptr(), flags, 0o666) });
     let this_ref = this.get();
     if fd < 0 {
-      let msg = format!("{} ({})", path, std::io::Error::last_os_error());
+      let msg = format!("{} ({})", path, crate::utils::error_string(crate::utils::errno()));
       self.pending_exception = Some(self.alloc_exception_msg("java/io/FileNotFoundException", &msg).0); return Ok(types::Slot::NONE);
     }
     // Reject directories (HotSpot: a dir opens on Unix but is not a valid
@@ -3943,8 +3895,14 @@ pub(crate) mod java_thread_status {
   pub const PARKED_TIMED: i32 = 0x0001 + 0x0080 + 0x0020 + 0x0200;         // parkNanos
 }
 
-// IOStatus constants matching sun/nio/ch/IOStatus (same values as HotSpot)
-const IOS_UNAVAILABLE: i32 = -2;
-const IOS_INTERRUPTED: i32 = -3;
-const IOS_UNSUPPORTED_CASE: i32 = -6;
+#[cfg(not(target_os = "emscripten"))]
+use libc::{F_RDLCK, F_UNLCK, F_WRLCK};
+/// Those of Emscripten's fcntl.h, which the crate `libc` doesn't have.
+#[cfg(target_os = "emscripten")]
+const F_RDLCK: i32 = 0;
+#[cfg(target_os = "emscripten")]
+const F_WRLCK: i32 = 1;
+#[cfg(target_os = "emscripten")]
+const F_UNLCK: i32 = 2;
+
 

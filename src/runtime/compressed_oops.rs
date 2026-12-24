@@ -8,16 +8,20 @@
 //! full address.
 
 use super::types::Slot;
+use crate::os_memory::{self, Access};
 use crate::utils::ju4;
 
 /// LogMinObjAlignmentInBytes: objects take a number of 8-byte slots.
 pub const SHIFT: u32 = 3;
 
-/// OopEncodingHeapMax: the addresses 32 bits can encode.
+/// OopEncodingHeapMax: the addresses 32 bits can encode. WebAssembly has fewer.
+#[cfg(target_pointer_width = "64")]
 pub const ENCODING_HEAP_MAX: usize = (u32::MAX as usize + 1) << SHIFT;
+#[cfg(target_pointer_width = "32")]
+pub const ENCODING_HEAP_MAX: usize = usize::MAX;
 
 /// HeapBaseMinAddress: below it is left to the C heap (brk) and to low mappings.
-const HEAP_BASE_MIN_ADDRESS: usize = 2 << 30;
+const HEAP_BASE_MIN_ADDRESS: usize = if cfg!(target_family = "wasm") { 0 } else { 2 << 30 };
 
 /// narrowOop: a reference as stored in the heap. 0 is null.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,19 +52,17 @@ impl NarrowOop {
 /// Reserve `len` bytes of address space for a heap where compressed references
 /// can point (ReservedHeapSpace::initialize_compressed_heap): try addresses from
 /// HeapBaseMinAddress up until the system grants one.
-pub fn reserve_heap(len: usize, prot: libc::c_int) -> usize {
+pub(crate) fn reserve_heap(len: usize, access: Access) -> usize {
     const STEP: usize = 64 << 20;
     let mut at = HEAP_BASE_MIN_ADDRESS;
-    while at + len <= ENCODING_HEAP_MAX {
-        // The address is only a hint, so nothing already mapped is replaced; the
-        // system may return another one (os::attempt_reserve_memory_at).
-        let p = unsafe {
-            libc::mmap(at as *mut libc::c_void, len, prot,
-                libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE, -1, 0)
-        };
-        if p != libc::MAP_FAILED {
-            if p as usize >= HEAP_BASE_MIN_ADDRESS && p as usize + len <= ENCODING_HEAP_MAX { return p as usize; }
-            unsafe { libc::munmap(p, len); }
+    while at <= ENCODING_HEAP_MAX - len {
+        // The system may return another address (os::attempt_reserve_memory_at).
+        match os_memory::reserve(at, len, access) {
+            Some(p) if p >= HEAP_BASE_MIN_ADDRESS && p <= ENCODING_HEAP_MAX - len => return p,
+            // SAFETY: just reserved.
+            Some(p) => unsafe { os_memory::release(p, len) },
+            None if cfg!(target_family = "wasm") => break,
+            None => {}
         }
         at += STEP;
     }
@@ -83,12 +85,12 @@ mod tests {
     #[test]
     fn test_reservations_are_low_and_disjoint() {
         let len = 100 << 20;
-        let a = reserve_heap(len, libc::PROT_NONE);
-        let b = reserve_heap(len, libc::PROT_NONE);
+        let a = reserve_heap(len, Access::None);
+        let b = reserve_heap(len, Access::None);
         assert!(a + len <= b || b + len <= a);
         for p in [a, b] {
             assert!(p >= HEAP_BASE_MIN_ADDRESS && p + len <= ENCODING_HEAP_MAX);
-            unsafe { libc::munmap(p as *mut libc::c_void, len); }
+            unsafe { os_memory::release(p, len); }
         }
     }
 }

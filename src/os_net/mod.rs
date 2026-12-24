@@ -2,7 +2,7 @@
 //! NetworkInterface.c without the Java part. All of it runs in native code
 //! (`JavaThread::blocking_native`).
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 mod interfaces;
 
 use std::ffi::{c_char, CStr};
@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 pub(crate) use interfaces::*;
 
 #[derive(Clone, Debug, PartialEq)]

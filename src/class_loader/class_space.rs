@@ -2,16 +2,17 @@
 //! so that an object names its class by 32 bits, which are the address itself.
 
 use super::class_file::ClassFile;
+use crate::os_memory::{self, Access};
 use color_eyre::eyre::{eyre, Result};
 use std::alloc::Layout;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, OnceLock};
 
 /// -XX:CompressedClassSpaceSize
-const SIZE: usize = 1 << 30;
+const SIZE: usize = if cfg!(target_family = "wasm") { 128 << 20 } else { 1 << 30 };
 /// Where to look for room: heaps are above (compressed_oops::reserve_heap).
 const LOWEST: usize = 1 << 28;
-const HIGHEST: usize = 1 << 32;
+const HIGHEST: usize = u32::MAX as usize;
 const STEP: usize = 1 << 28;
 
 /// All VMs of the process have one.
@@ -21,15 +22,10 @@ impl ClassSpace {
     fn reserve() -> Self {
         // As in HotSpot, first where machine code has it as an immediate of 31 bits.
         for base in (LOWEST..HIGHEST - SIZE).step_by(STEP) {
-            // SAFETY: the address is a hint, so nothing that is there is replaced.
-            let at = unsafe {
-                libc::mmap(base as *mut libc::c_void, SIZE, libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_NORESERVE, -1, 0)
-            };
-            if at == libc::MAP_FAILED { continue; }
-            if at as usize + SIZE <= HIGHEST { return ClassSpace { top: at as usize, end: at as usize + SIZE, free: vec![] }; }
-            // SAFETY: just mapped.
-            unsafe { libc::munmap(at, SIZE); }
+            let Some(at) = os_memory::reserve(base, SIZE, Access::ReadWrite) else { continue };
+            if at <= HIGHEST - SIZE { return ClassSpace { top: at, end: at + SIZE, free: vec![] }; }
+            // SAFETY: just reserved.
+            unsafe { os_memory::release(at, SIZE); }
         }
         panic!("Could not allocate compressed class space: {} bytes", SIZE);
     }

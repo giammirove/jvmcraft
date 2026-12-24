@@ -5,6 +5,7 @@ mod class_loader;
 #[cfg(jit)]
 mod compiler;
 mod native;
+mod os_memory;
 mod os_net;
 mod os_process;
 mod runtime;

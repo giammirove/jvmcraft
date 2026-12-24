@@ -143,7 +143,7 @@ impl JavaThread {
     let this = vm!(self, heap).get_obj_view(this.get())?;
 
     if fd < 0 {
-      let msg = format!("{} ({})", filepath, std::io::Error::last_os_error());
+      let msg = format!("{} ({})", filepath, crate::utils::error_string(crate::utils::errno()));
       self.pending_exception = Some(self.alloc_exception_msg("java/io/FileNotFoundException", &msg).0); return Ok(types::Slot::NONE);
     }
 

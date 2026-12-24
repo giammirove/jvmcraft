@@ -210,7 +210,7 @@ mod tests {
 
     impl References {
         fn new(kind: ReferenceKind) -> Self {
-            let base = crate::runtime::compressed_oops::reserve_heap(4096, libc::PROT_READ | libc::PROT_WRITE);
+            let base = crate::runtime::compressed_oops::reserve_heap(4096, crate::os_memory::Access::ReadWrite);
             let fields = ReferenceFields { kind, referent: 16, discovered: 20, next: 24, timestamp: Some(32) };
             let r = References { objects: Objects { base, reached: vec![] }, fields };
             for i in 0..2 { unsafe { r.slot(i, 16).store(r.object(i + 2)); } }

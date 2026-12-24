@@ -45,7 +45,12 @@ pub struct ZipArchive {
     entries: HashMap<String, Entry>,
     /// Insertion order of entry names, for enumeration (get_classnames).
     names: Vec<String>,
+    /// For a multi-release jar, the entries that have a variant for this release: name -> name of the variant.
+    versioned: HashMap<String, String>,
 }
+
+/// Runtime.version().feature()
+const RELEASE: u32 = 25;
 
 impl ZipArchive {
     /// Open a jar/zip and parse its central directory.
@@ -116,7 +121,35 @@ impl ZipArchive {
             p = name_start + name_len + extra_len + comment_len;
         }
 
-        Ok(ZipArchive { path: path.to_owned(), entries, names })
+        let mut archive = ZipArchive { path: path.to_owned(), entries, names, versioned: HashMap::default() };
+        if archive.is_multi_release() { archive.find_versioned(); }
+        Ok(archive)
+    }
+
+    /// JarFile::isMultiRelease: the manifest says it in its main attributes, which end with an empty line.
+    fn is_multi_release(&self) -> bool {
+        let manifest = self.read_text("META-INF/MANIFEST.MF").unwrap_or_default();
+        manifest.lines().take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_once(": "))
+            .any(|(name, value)| name.eq_ignore_ascii_case("Multi-Release") && value.eq_ignore_ascii_case("true"))
+    }
+
+    /// The highest version up to ours of each entry in `META-INF/versions/N/`, from 9 on.
+    fn find_versioned(&mut self) {
+        let mut found: HashMap<&str, (u32, &str)> = HashMap::default();
+        for name in &self.names {
+            let Some((version, base)) = name.strip_prefix("META-INF/versions/").and_then(|rest| rest.split_once('/')) else { continue };
+            let Ok(version @ 9..=RELEASE) = version.parse() else { continue };
+            if base.is_empty() || base.starts_with("META-INF/") { continue; }
+            let best = found.entry(base).or_insert((version, name));
+            if version > best.0 { *best = (version, name); }
+        }
+        self.versioned = found.into_iter().map(|(base, (_, name))| (base.to_owned(), name.to_owned())).collect();
+    }
+
+    /// The name of the entry that JarFile::getEntry gives for this one, if there is any.
+    pub fn runtime_entry<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        self.versioned.get(name).map(String::as_str).or_else(|| self.contains(name).then_some(name))
     }
 
     /// True if the archive contains this exact entry name (e.g.
@@ -182,8 +215,8 @@ impl ZipArchive {
     /// All ".class" entry names, in internal form without the extension
     /// (e.g. "com/foo/Bar"). Used to register the jar's packages like a dir.
     pub fn class_names(&self) -> Vec<String> {
-        self.names
-            .iter()
+        let added = self.versioned.keys().filter(|name| !self.contains(name));
+        self.names.iter().filter(|name| !name.starts_with("META-INF/")).chain(added)
             .filter(|n| n.ends_with(".class") && !n.ends_with("module-info.class"))
             .map(|n| n[..n.len() - ".class".len()].to_owned())
             .collect()
@@ -253,5 +286,33 @@ mod tests {
         assert!(za.contains("big.txt"));
         assert_eq!(za.read("META-INF/small.txt").unwrap(), b"hi");
         assert_eq!(za.read("big.txt").unwrap(), big.as_bytes());
+    }
+
+    /// Built by the JDK's `jar`, as above.
+    #[test]
+    fn multi_release() {
+        let jar_bin = format!("{}/bin/jar", crate::runtime::arguments::java_home());
+        if !std::path::Path::new(&jar_bin).exists() { return; }
+        let dir = std::env::temp_dir().join(format!("jvmcraft_zip_versions{}", std::process::id()));
+        for (path, text) in [("base/A.txt", "8"), ("base/B.txt", "8"), ("v11/A.txt", "11"), ("v21/A.txt", "21"), ("v26/A.txt", "26"), ("v21/C.txt", "21")] {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), text).unwrap();
+        }
+        std::fs::write(dir.join("manifest"), "Multi-Release: true\n").unwrap();
+        let pack = Command::new(&jar_bin).current_dir(&dir).args(["cfm", "t.jar", "manifest"])
+            .args(["-C", "base", "A.txt", "-C", "base", "B.txt"]).output().unwrap();
+        assert!(pack.status.success(), "{pack:?}");
+        for (version, name) in [("11", "A"), ("21", "A"), ("26", "A"), ("21", "C")] {
+            let at = dir.join("META-INF/versions").join(version);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::copy(dir.join(format!("v{version}/{name}.txt")), at.join(format!("{name}.txt"))).unwrap();
+        }
+        let add = Command::new(&jar_bin).current_dir(&dir).args(["uf", "t.jar", "META-INF/versions"]).output().unwrap();
+        assert!(add.status.success(), "{add:?}");
+        let archive = ZipArchive::open(dir.join("t.jar").to_str().unwrap()).unwrap();
+        for (name, text) in [("A.txt", "21"), ("B.txt", "8"), ("C.txt", "21")] {
+            assert_eq!(archive.read(archive.runtime_entry(name).unwrap()).unwrap(), text.as_bytes(), "{name}");
+        }
+        assert_eq!(archive.runtime_entry("D.txt"), None);
     }
 }

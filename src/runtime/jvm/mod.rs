@@ -2110,11 +2110,10 @@ impl JavaThread {
 
         // Bootstrap complete — spawn all deferred threads.
         // Like HotSpot: threads created during initPhase1-3 are started after VM is ready.
-        // 64MB stack matches main thread — see comment in native_impl spawn site.
         vm!(self, bootstrap_complete).store(true, std::sync::atomic::Ordering::Relaxed);
         let deferred: Vec<(bool, Box<dyn FnOnce() + Send>)> = std::mem::take(vm!(self, deferred_threads));
         for (is_daemon, spawn_fn) in deferred {
-          let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
+          let builder = std::thread::Builder::new().stack_size(crate::native::native_impl::STACK_SIZE);
           let handle = builder.spawn(spawn_fn).expect("thread spawn failed");
           // Daemon threads don't keep the VM alive for DestroyJavaVM (join_all only
           // waits on non-daemon `handles`) — but we DO keep their handles in a
@@ -3082,9 +3081,9 @@ impl JavaThread {
                     tctx.frame = frame as *mut frame::Frame;
                     tctx.cls = frame.class_ptr;
                     let ex = unsafe { threaded::enter(code.add(lpc), sp.ptr(), locals_base, &mut tctx) };
-                    if ex.pc.is_null() {
+                    if ex.pc().is_null() {
                         // Frame state already written back by the handler.
-                        match ex.sp as usize {
+                        match ex.sp() as usize {
                             threaded::EXIT_BREAK => break 'dispatch,
                             #[cfg(jit)]
                             threaded::EXIT_RETURNED => return Ok(tctx.result),
@@ -3124,8 +3123,8 @@ impl JavaThread {
                     frame = unsafe { &mut *tctx.frame };
                     code = frame.code_ptr;
                     locals_base = unsafe { arena_ptr.add(frame.local_start) };
-                    lpc = unsafe { ex.pc.offset_from(code) } as usize;
-                    sp = hot_ops::Sp(ex.sp);
+                    lpc = unsafe { ex.pc().offset_from(code) } as usize;
+                    sp = hot_ops::Sp(ex.sp());
                 }
                 let pc = lpc;
                 // The threaded loop may have rewritten it.

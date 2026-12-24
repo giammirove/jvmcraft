@@ -1495,6 +1495,7 @@ impl ClassFile {
   }
 
   /// `resolve_name` without a copy.
+  pub(crate) fn constant_pool_size(&self) -> usize { self.constant_pool.size() }
   pub(crate) fn name_at(&self, index: ju2) -> Result<&str> { self.constant_pool.name_at(index) }
 
   pub fn resolve_name(&self, index: ju2) -> Result<String> {

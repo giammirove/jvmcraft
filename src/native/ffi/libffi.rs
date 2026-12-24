@@ -1,4 +1,4 @@
-//! Calls of the native methods of JNI, with libffi.
+//! With libffi.
 
 use color_eyre::eyre::{eyre, Result};
 use std::ffi::c_void;

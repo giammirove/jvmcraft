@@ -1,3 +1,3 @@
 pub mod filedescriptor;
 pub mod fileinputstream;
-mod io_util;
+pub(crate) mod io_util;

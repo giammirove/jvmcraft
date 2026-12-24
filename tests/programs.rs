@@ -50,12 +50,12 @@ programs! { print, prints_the_same, PROGRAMS:
     CatchTest CatchTest2 ClinitFailTest ComparatorTest ComputeIfAbsentTest ComputeTest
     ConcatTest ConcurrentHashMapTest ConsumerArgTest Ctor6Test CtorDBBR CtorDBBR2 CtorDBBR3
     CtorDBBR4 CtorDBBR5 CtorDBBR6 CtorDeep CtorExact CtorLongTest CtorMemSeg CtorReflect
-    CtorSpread DataInputFileTest DataInputTest ExcTest FieldOffsets FieldSetComplexTest
+    CtorSpread DataInputFileTest DataInputTest ExcTest FilesTest FieldOffsets FieldSetComplexTest
     FieldSetManyTest FieldSetReflectTest FieldSetTest ForeignTest GetInterfacesTest GsonReadTest
     HashCodeTest HiddenClassDefine HiddenClassTest IdentityKeyTest LambdaCaptureArgTest
     LambdaCaptureTest LambdaGenTest LambdaIntCaptureTest LambdaMapTest LambdaTest LineSepTest
     LocaleTest LockTest Log4jFactoryTest LogInitTest LogMgrTest LogTest LogTest2 LogTest4
-    LogTest5 LogTest6 LongArgTest MHAsTypeSetterTest MHTypeTest MappedFileTest MemoizerTest MethodRefTest
+    LogTest5 LogTest6 LongArgTest MHAsTypeSetterTest MHTypeTest MappedFileTest ParametersTest MemoizerTest MethodRefTest
     NestedIndyTest NullInvokeTest OffsetTest PkgPrivateCtorTest PluginDatTest PrivTest
     PrivateLambdaTest ProviderTest ProxyInheritTest ProxyMethodTest ProxyTest
     ReflectConstructorTest ReflectInvokeTest ReflectTest2 ResourceBundleTest ResourceTest

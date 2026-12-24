@@ -1,7 +1,7 @@
 //! java.net, on top of `os_net`. Here is what libnet has in net_util.c.
 
 mod inetaddressimpl;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "emscripten"))]
 mod networkinterface;
 
 use color_eyre::eyre::Result;

@@ -170,6 +170,12 @@ impl MethodInfo {
       .into_iter().flatten().filter_map(|&idx| holder.resolve_class_name(idx).ok()).collect()
   }
 
+  /// The MethodParameters attribute, if there is one.
+  pub fn parameters(&self) -> Option<&[crate::class_loader::attributes::MethodParameter]> {
+    self.attributes.attributes.iter()
+      .find_map(|a| if let AttributeInfoInfoEnum::MethodParameters(p) = a.get_info() { Some(p.parameters()) } else { None })
+  }
+
   pub fn get_name(&self) -> &str {
     &self.name
   }
