@@ -88,6 +88,8 @@ pub struct GcState {
     /// them were full.
     pub gc_count: usize,
     pub full_count: usize,
+    /// How long they took: the young ones, and the full ones.
+    pub times: [std::time::Duration; 2],
     /// How many of the full ones cleared all soft references.
     pub clear_count: usize,
     /// CollectedHeap::used_at_last_gc: after the last full collection, in bytes.
@@ -125,6 +127,7 @@ impl GcState {
             max: gc_threshold(),
             gc_count: 0,
             full_count: 0,
+            times: Default::default(),
             clear_count: 0,
             used_at_last_gc: 0,
             soft_reference_clock: 0,

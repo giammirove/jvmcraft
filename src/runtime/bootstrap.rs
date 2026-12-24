@@ -236,11 +236,11 @@ impl JavaThread {
   }
 
   /// The call site of an invokedynamic in `class`, linked now if it isn't yet
-  /// (LinkResolver::resolve_invokedynamic).
-  pub(crate) fn call_site_link(&mut self, class: &'static ClassFile, index: u16) -> Result<&'static CallSiteLink> {
-    let entry = class.resolved_indy.cell(index as usize);
+  /// (LinkResolver::resolve_invokedynamic). `site` is the number in the instruction.
+  pub(crate) fn call_site_link(&mut self, class: &'static ClassFile, site: usize) -> Result<&'static CallSiteLink> {
+    let entry = class.resolved_indy.cell(site);
     if entry.get().is_none() {
-      let site = self.link_call_site(class.get_name(), index);
+      let site = self.link_call_site(class.get_name(), class.call_site_constant(site));
       match self.linked(site) {
         // Of several threads that link the site the first one wins.
         Ok(site) => {
@@ -267,12 +267,12 @@ impl JavaThread {
 
   fn try_invokedynamic(&mut self) -> Result<()> {
     let frame = self.get_current_frame_mut().unwrap();
-    let index = frame.read_ju2()?;
     frame.read_ju2()?;
+    let site = frame.read_ju2()? as usize;
     let class = frame.class_ptr;
     // SAFETY: classes stay as long as the VM.
     let class = unsafe { class.as_ref() }.ok_or_else(|| eyre!("invokedynamic in a method without a class"))?;
-    let site = self.call_site_link(class, index)?.linked().expect("linked");
+    let site = self.call_site_link(class, site)?.linked().expect("linked");
     self.enter_adapter(site.code.method_ptr, site.arg_slots, site.appendix)
   }
 }

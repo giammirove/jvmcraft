@@ -470,6 +470,17 @@ impl GenHeap {
     pub fn eden_used(&self) -> usize { self.eden.used() }
     #[inline(always)]
     pub fn used_bytes(&self) -> usize { self.eden.used() + self.from.used() + self.old.space.used() }
+    /// SerialHeap::initialize_serial: the pools for java.lang.management.
+    pub(crate) fn pool_usage(&self) -> [[usize; 4]; 3] {
+        let survivor = |young: usize| align_down(young / (SURVIVOR_RATIO + 2), GEN_GRAIN).max(GEN_GRAIN);
+        let eden = |young: usize| young - 2 * survivor(young);
+        [
+            [eden(self.new_size), self.eden.used(), self.eden_capacity.max(self.eden.used()), eden(self.max_new_size)],
+            [survivor(self.new_size), self.from.used(), self.survivor_capacity.max(self.from.used()), survivor(self.max_new_size)],
+            [self.old_size, self.old.space.used(), self.old.capacity.max(self.old.space.used()), self.max_old_size],
+        ]
+    }
+
     /// SerialHeap::capacity: eden, one survivor space and the old generation.
     pub fn capacity_bytes(&self) -> usize {
         (self.eden_capacity + self.survivor_capacity + self.old.capacity).max(self.used_bytes())

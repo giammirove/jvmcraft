@@ -111,6 +111,8 @@ pub struct SharedJVM {
     pub(crate) boot_loader_unnamed_module: Option<u32>,
     /// Universe::main_thread_group, in the same storage.
     pub(crate) main_thread_group: std::sync::OnceLock<u32>,
+    /// The objects of java.lang.management, in the same storage: managers and pools.
+    pub(crate) memory_beans: std::sync::OnceLock<[Vec<u32>; 2]>,
     pub(crate) logging_handle: Option<Arc<Mutex<reload::Handle<filter::LevelFilter, Registry>>>>,
     #[cfg(feature = "progress-logging")]
     pub(crate) trace_filter: Vec<String>,
@@ -1663,6 +1665,7 @@ impl JVM {
             next_thread_id: std::sync::atomic::AtomicI64::new(1),
             boot_loader_unnamed_module: None,
             main_thread_group: std::sync::OnceLock::new(),
+            memory_beans: std::sync::OnceLock::new(),
             logging_handle: None,
             #[cfg(feature = "progress-logging")]
             trace_filter: Self::parse_trace_filter(),

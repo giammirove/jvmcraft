@@ -173,7 +173,10 @@ impl JavaThread {
   #[allow(unused_variables)]
   pub(crate) fn lookup_builtin_native(class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
     if let Some(native) = Self::lookup_process(class_name, name) { return native; }
-    if let Some(native) = Self::lookup_mapped_memory(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_files(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_management(class_name, name) { return native; }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(native) = Self::lookup_foreign(class_name, name) { return native; }
     #[cfg(target_os = "linux")]
     if let Some(native) = Self::lookup_network(class_name, name) { return native; }
     match (class_name, name, type_str) {
@@ -568,13 +571,6 @@ impl JavaThread {
       ("jdk/internal/misc/VM", "latestUserDefinedLoader0", "()Ljava/lang/ClassLoader;") => Self::nat_vm_latest_user_defined_loader0,
       ("jdk/internal/misc/VM", "getNanoTimeAdjustment", "(J)J") => Self::nat_vm_get_nano_time_adjustment,
       ("jdk/internal/vm/ForeignLinkerSupport", "isSupported0", "()Z") => Self::nat_foreign_linker_support_is_supported0,
-      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-      ("jdk/internal/foreign/abi/NativeEntryPoint", "makeDowncallStub",
-       "(Ljava/lang/invoke/MethodType;Ljdk/internal/foreign/abi/ABIDescriptor;[Ljdk/internal/foreign/abi/VMStorage;[Ljdk/internal/foreign/abi/VMStorage;ZIZ)J") => Self::nat_native_entry_point_make_downcall_stub,
-      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-      ("jdk/internal/foreign/abi/NativeEntryPoint", "freeDowncallStub0", "(J)Z") => Self::nat_native_entry_point_free_downcall_stub0,
       ("jdk/internal/loader/RawNativeLibraries", "load0",
        "(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z") => Self::nat_raw_native_libraries_load0,
       ("jdk/internal/loader/RawNativeLibraries", "unload0", "(Ljava/lang/String;J)V") => Self::nat_raw_native_libraries_unload0,
@@ -796,12 +792,6 @@ impl JavaThread {
       // (macOS) returns JNI_TRUE in the OpenJDK source's #if (not verified here).
       ("sun/nio/ch/NativeThread", "supportPendingSignals0", "()Z") => Self::nat_native_thread_support_pending_signals0,
       ("sun/nio/ch/NativeThread", "current0", "()J") => Self::nat_native_thread_current0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "read0", "(Ljava/io/FileDescriptor;JI)I") => Self::nat_unix_file_dispatcher_impl_read0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "pread0", "(Ljava/io/FileDescriptor;JIJ)I") => Self::nat_unix_file_dispatcher_impl_pread0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "readv0", "(Ljava/io/FileDescriptor;JI)J") => Self::nat_unix_file_dispatcher_impl_readv0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "write0", "(Ljava/io/FileDescriptor;JI)I") => Self::nat_unix_file_dispatcher_impl_write0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "pwrite0", "(Ljava/io/FileDescriptor;JIJ)I") => Self::nat_unix_file_dispatcher_impl_pwrite0,
-      ("sun/nio/ch/UnixFileDispatcherImpl", "writev0", "(Ljava/io/FileDescriptor;JI)J") => Self::nat_unix_file_dispatcher_impl_writev0,
       ("sun/nio/ch/UnixFileDispatcherImpl", "seek0", "(Ljava/io/FileDescriptor;J)J") => Self::nat_unix_file_dispatcher_impl_seek0,
       // libnio UnixFileDispatcherImpl.c available0 (JDK 25+; FileInputStream /
       // FileChannel available()): FIONREAD for char devices, FIFOs and sockets,
@@ -968,7 +958,6 @@ impl JavaThread {
       ("jdk/net/MacOSXSocketOptions", _, _) => Self::lookup_jdk_net_macos(class_name, name, type_str),
       #[cfg(target_os = "linux")]
       ("sun/nio/ch/Net", _, _) => Self::lookup_sun_nio_ch_net(class_name, name, type_str),
-      ("sun/nio/ch/SocketDispatcher", _, _) => Self::lookup_sun_nio_ch_socketdispatcher(class_name, name, type_str),
       ("sun/nio/ch/IOUtil", _, _) => Self::lookup_sun_nio_ch_ioutil(class_name, name, type_str),
       ("java/io/FileInputStream", _, _) => Self::lookup_java_io_fileinputstream(class_name, name, type_str),
       ("java/io/FileDescriptor", _, _) => Self::lookup_java_io_filedescriptor(class_name, name, type_str),
@@ -1307,36 +1296,6 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_foreign_linker_support_is_supported0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     Ok(types::Slot::int(cfg!(all(target_os = "linux", target_arch = "x86_64")) as i32))
-  }
-
-  /// `("jdk/internal/foreign/abi/NativeEntryPoint", "makeDowncallStub", "(Ljava/lang/invoke/MethodType;Ljdk/internal/foreign/abi/ABIDescriptor;[Ljdk/internal/foreign/abi/VMStorage;[Ljdk/internal/foreign/abi/VMStorage;ZIZ)J")`
-  #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_native_entry_point_make_downcall_stub(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _needs_transition = args.params[6].as_int();
-    let captured_state_mask = args.params[5].as_int();
-    let needs_return_buffer = args.params[4].as_int();
-    let _return_moves = args.params[3];
-    let _argument_moves = args.params[2];
-    let _abi = args.params[1];
-    let _method_type = args.params[0];
-    if needs_return_buffer != 0 || captured_state_mask & !4 != 0 {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/UnsupportedOperationException",
-        "foreign return buffers or requested captured state are not implemented",
-      ).0);
-      return Ok(types::Slot::NONE);
-    }
-    let stub = crate::native::foreign::make_stub(captured_state_mask as u32)?;
-    Ok(types::Slot::long(stub))
-  }
-
-  /// `("jdk/internal/foreign/abi/NativeEntryPoint", "freeDowncallStub0", "(J)Z")`
-  #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_native_entry_point_free_downcall_stub0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let stub = args.params[0].as_long();
-    Ok(types::Slot::int(crate::native::foreign::free_stub(stub) as i32))
   }
 
   /// `("jdk/internal/loader/RawNativeLibraries", "load0", "(Ljdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl;Ljava/lang/String;)Z")`
@@ -3010,78 +2969,6 @@ impl JavaThread {
     self.exec_native_thread_current0()
   }
 
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "read0", "(Ljava/io/FileDescriptor;JI)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_read0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[2].as_int();
-    let address = args.params[1].as_long() as u64;
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let n = self.blocking_native(true, || unsafe { libc::read(fd, address as *mut libc::c_void, len as usize) });
-    let result = convert_return_val(n as i32, true);
-    Ok(types::Slot::int(result))
-  }
-
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "pread0", "(Ljava/io/FileDescriptor;JIJ)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_pread0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_pread0(args)
-  }
-
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "readv0", "(Ljava/io/FileDescriptor;JI)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_readv0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[2].as_int();
-    let address = args.params[1].as_long() as u64;
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let n = self.blocking_native(true, || unsafe { libc::readv(fd, address as *const libc::iovec, len) });
-    let result = convert_long_return_val(n as i64, true);
-    Ok(types::Slot::long(result))
-  }
-
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "write0", "(Ljava/io/FileDescriptor;JI)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_write0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[2].as_int();
-    let address = args.params[1].as_long() as u64;
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let n = self.blocking_native(true, || unsafe { libc::write(fd, address as *const libc::c_void, len as usize) });
-    let result = convert_return_val(n as i32, false);
-    Ok(types::Slot::int(result))
-  }
-
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "pwrite0", "(Ljava/io/FileDescriptor;JIJ)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_pwrite0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let offset = args.params[3].as_long();
-    let len = args.params[2].as_int();
-    let address = args.params[1].as_long() as u64;
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let n = self.blocking_native(true, || unsafe { libc::pwrite(fd, address as *const libc::c_void, len as usize, offset as libc::off_t) });
-    let result = convert_return_val(n as i32, false);
-    Ok(types::Slot::int(result))
-  }
-
-  /// `("sun/nio/ch/UnixFileDispatcherImpl", "writev0", "(Ljava/io/FileDescriptor;JI)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_file_dispatcher_impl_writev0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let len = args.params[2].as_int();
-    let address = args.params[1].as_long() as u64;
-    let fd_ref = args.params[0].as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let n = self.blocking_native(true, || unsafe { libc::writev(fd, address as *const libc::iovec, len) });
-    let result = convert_long_return_val(n as i64, false);
-    Ok(types::Slot::long(result))
-  }
-
   /// `("sun/nio/ch/UnixFileDispatcherImpl", "seek0", "(Ljava/io/FileDescriptor;J)J")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_unix_file_dispatcher_impl_seek0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -3215,7 +3102,8 @@ impl JavaThread {
       let errno = crate::utils::errno();
       if errno == libc::EAGAIN { IOS_UNAVAILABLE as i64 }
       else if errno == libc::EINTR { IOS_INTERRUPTED as i64 }
-      else { IOS_THROWN as i64 }
+      else if errno == libc::EINVAL { IOS_UNSUPPORTED_CASE as i64 }
+      else { return Err(self.io_exception(errno, "Transfer failed")); }
     } else { 0i64 };
     Ok(types::Slot::long(ret))
   }
@@ -4093,7 +3981,7 @@ impl JavaThread {
       values.push(jvm.jni_handles.make(receiver));
       values.extend(params);
       Ok(values)
-    }, |values| unsafe { crate::native::foreign::call_jni(function, &types, &values, result_type) },
+    }, |values| unsafe { crate::native::ffi::call_jni(function, &types, &values, result_type) },
     |result| result.map(|result| match result_type {
       // Of a small type only that many bits are defined.
       b'V' => types::Slot::NONE,
@@ -4264,34 +4152,9 @@ pub(crate) mod java_thread_status {
 }
 
 // IOStatus constants matching sun/nio/ch/IOStatus (same values as HotSpot)
-const IOS_EOF: i32 = -1;
 const IOS_UNAVAILABLE: i32 = -2;
 const IOS_INTERRUPTED: i32 = -3;
-const IOS_THROWN: i32 = -5;
-
-// Matches HotSpot's convertReturnVal in IOUtil.c exactly
-fn convert_return_val(n: i32, reading: bool) -> i32 {
-  if n > 0 { return n; }
-  if n == 0 {
-    return if reading { IOS_EOF } else { 0 };
-  }
-  let errno = crate::utils::errno();
-  if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK { IOS_UNAVAILABLE }
-  else if errno == libc::EINTR { IOS_INTERRUPTED }
-  else { IOS_THROWN }
-}
-
-// Matches HotSpot's convertLongReturnVal in IOUtil.c exactly
-fn convert_long_return_val(n: i64, reading: bool) -> i64 {
-  if n > 0 { return n; }
-  if n == 0 {
-    return if reading { IOS_EOF as i64 } else { 0 };
-  }
-  let errno = crate::utils::errno();
-  if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK { IOS_UNAVAILABLE as i64 }
-  else if errno == libc::EINTR { IOS_INTERRUPTED as i64 }
-  else { IOS_THROWN as i64 }
-}
+const IOS_UNSUPPORTED_CASE: i32 = -6;
 
 /// Fold `data` into a running adler-32 value (zlib adler32.c). The packed value
 /// holds s1 in the low 16 bits and s2 in the high 16 bits; both are reduced

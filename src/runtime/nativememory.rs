@@ -53,16 +53,6 @@ impl NativeMemory {
     self.lock().insert(addr, size);
   }
 
-  pub(crate) fn is_valid(&self, addr: u64) -> bool {
-    for (k, v) in self.lock().iter() {
-      if addr >= *k && addr < *k + *v {
-        return true;
-      }
-    }
-    log::warn!("nativememory: invalid address 0x{:x} ({}) — returning false", addr, addr);
-    false
-  }
-
   pub(crate) fn _get(&self, addr: u64) -> Result<u64> {
     self
       .lock()

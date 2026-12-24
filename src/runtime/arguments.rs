@@ -150,6 +150,12 @@ flags! {
   /// Overwrite memory that a collection freed, so that a stale reference crashes.
   ZapUnusedHeapArea: bool = false;
 
+  /// What the stack of a thread must have left for the VM and native code when compiled code calls
+  /// a method, in pages of 4 KB.
+  StackShadowPages: u32 = 20, 10..=50;
+  /// There are none.
+  UseBASE64Intrinsics: bool = false;
+
   UnlockDiagnosticVMOptions: bool = true;
   UnlockExperimentalVMOptions: bool = false;
   IgnoreUnrecognizedVMOptions: bool = false;

@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/giammirove/jvmcraft/actions/workflows/ci.yml/badge.svg)](https://github.com/giammirove/jvmcraft/actions/workflows/ci.yml)
 
-A JVM in Rust whose only aim is to run **Minecraft**. The server of 26.4.1 works: you can join, dig
-and build on it. Other programs may run too, but what Minecraft doesn't need may be missing.
+A JVM in Rust whose only aim is to run **Minecraft**. Server and client of 26.4.1 work: you can
+create a world, join, dig and build. Other programs may run too, but what Minecraft doesn't need may be missing.
 
 It has a threaded interpreter, ports of HotSpot's C1 and C2 compilers and a generational garbage
 collector, about 57,000 lines of Rust. The class library is that of OpenJDK 25.
@@ -33,6 +33,9 @@ The first `make run` also downloads OpenJDK 25, into `runtime/`.
 ```bash
 make minecraft        # the first time, also downloads the server and accepts its EULA
 ```
+
+That is the server. For the client, choose `target/release/jvmcraft` as the Java executable in MultiMC or
+Prism Launcher.
 
 ## Benchmarks
 
@@ -68,6 +71,7 @@ JDK 25, so about 3,850 pass on HotSpot, and 3,824 here.
 - Compilers for ARM: there it only interprets
 - UDP and IPv6 sockets
 - The native part of AWT and Swing
+- Calls of C functions (`java.lang.foreign`) anywhere but on Linux x64: the client needs them
 - Flight Recorder, and part of `java.lang.management`
 - Access checks between modules in bytecode (reflection has them)
 - `jsr`, `ret`, `goto_w` and `jsr_w`, which `javac` no longer produces

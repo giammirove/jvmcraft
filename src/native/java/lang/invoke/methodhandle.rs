@@ -518,47 +518,6 @@ impl JavaThread {
     self.link_to_dispatch(link_name, member_name_ref, &raw_params, param_cat2, ret_is_void, ret_is_cat2)
   }
 
-  #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-  pub(crate) fn exec_native_link_to_native(&mut self, descriptor: &str) -> Result<Option<types::Slot>> {
-    let parameters = parse_parameter_types(get_parameters_type_descriptor(descriptor));
-    if parameters.len() < 2 || parameters[0] != "J" {
-      return Err(eyre!("invalid linkToNative signature: {descriptor}"));
-    }
-    let mut values = Vec::with_capacity(parameters.len());
-    for parameter in parameters.iter().rev() {
-      let value = if *parameter == "J" || *parameter == "D" {
-        self.pop_stack_cat2()?
-      } else {
-        self.pop_stack()?
-      };
-      values.push(value.0);
-    }
-    values.reverse();
-    let entry_point_ref = *values.last().unwrap();
-    let entry_point = vm!(self, heap).get_obj_view(entry_point_ref)?;
-    let stub = entry_point.get_field("downcallStubAddress")?.as_long();
-    let captured_state_mask = crate::native::foreign::stub_mask(stub)?;
-    let (native_args_start, errno_address) = if captured_state_mask & 4 != 0 {
-      if parameters.len() < 3 || parameters[1] != "J" {
-        return Err(eyre!("invalid foreign captured state argument"));
-      }
-      (2, Some(values[1]))
-    } else { (1, None) };
-    let return_type = descriptor.split_once(')').unwrap().1;
-    let result = unsafe {
-      crate::native::foreign::call(values[0], &parameters[native_args_start..parameters.len() - 1],
-                                   &values[native_args_start..values.len() - 1], return_type,
-                                   errno_address)?
-    };
-    let slot = types::Slot(result);
-    match return_type {
-      "V" => {}
-      "J" | "D" => self.push_stack_cat2(slot)?,
-      _ => self.push_stack(slot)?,
-    }
-    Ok(None)
-  }
-
   #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
   pub(crate) fn exec_native_link_to_native(&mut self, _: &str) -> Result<Option<types::Slot>> {
     Err(eyre!("foreign downcalls are unavailable on this platform"))

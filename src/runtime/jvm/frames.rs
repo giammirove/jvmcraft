@@ -233,6 +233,22 @@ impl JavaThread {
         self.run_frame()
     }
 
+    /// Runs a method, with `args` in the raw layout, and takes its result.
+    pub(crate) fn call_method_ptr(
+        &mut self,
+        method_ptr: *const crate::class_loader::methods::MethodInfo,
+        args: &[types::Slot],
+        is_void: bool,
+        is_cat2: bool,
+    ) -> Result<types::Slot> {
+        let has_caller = !self.frames.is_empty();
+        self.push_frame_method_ptr(method_ptr, args)?;
+        let result = self.run_frame_dispatch()?;
+        if is_void || self.has_pending() { return Ok(types::Slot::NONE); }
+        if !has_caller { return Ok(result); }
+        if is_cat2 { self.pop_stack_cat2() } else { self.pop_stack() }
+    }
+
     /// Push a frame for `method_ptr` with `args` (raw layout) as its first
     /// locals, without running it: the interpreter loop executes it next.
     pub(crate) fn push_frame_method_ptr(

@@ -762,7 +762,9 @@ impl<'a> Parser<'a> {
             0xb3 => self.put_static(u16_at(0) as usize)?,
             0xb4 => self.get_field(u16_at(0) as usize)?,
             0xb5 => self.put_field(u16_at(0) as usize)?,
-            INVOKEVIRTUAL..=INVOKEDYNAMIC => self.invoke(op, u16_at(0) as usize)?,
+            // By the number of the call site, not by its constant.
+            INVOKEDYNAMIC => self.invoke(op, u16_at(2) as usize)?,
+            INVOKEVIRTUAL..INVOKEDYNAMIC => self.invoke(op, u16_at(0) as usize)?,
             0xbb => self.new_instance(u16_at(0) as usize)?,
             0xbc => self.new_array(self.array_class_of(operands[0])?)?,
             0xbd => self.new_array(self.scope.pool.array_of(self.scope.pool.klass(u16_at(0) as usize)?)?)?,

@@ -40,9 +40,9 @@ impl CompiledState {
         CompiledState { polling_page, frame_anchor: std::ptr::null(), stack_limit: 0, osr_limit: 0, stack_owner: 0, exception_oop: 0, unpacked_frames: vec![], unpacked_objects: vec![], vm_calls: 0,
             unwinding: None }
     }
-    /// Room for VM code that compiled code calls (HotSpot's guard zones, mostly
-    /// StackShadowPages).
-    const SHADOW_ZONE: usize = 256 << 10;
+    /// Room for VM code that compiled code calls: HotSpot's guard zones. The frames of this VM need
+    /// more than StackShadowPages.
+    fn shadow_zone() -> usize { (176 << 10) + ((crate::runtime::arguments::flags().StackShadowPages as usize) << 12) }
 
     /// Know the stack of the thread that runs now.
     #[inline(always)]
@@ -72,8 +72,8 @@ impl CompiledState {
             libc::pthread_attr_destroy(&mut attributes);
             base as usize
         };
-        self.stack_limit = bottom + Self::SHADOW_ZONE;
-        self.osr_limit = bottom + (size / 2).max(Self::SHADOW_ZONE);
+        self.stack_limit = bottom + Self::shadow_zone();
+        self.osr_limit = bottom + (size / 2).max(Self::shadow_zone());
         self.stack_owner = owner;
     }
 }

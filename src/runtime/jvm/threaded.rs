@@ -1185,7 +1185,7 @@ unsafe fn op_lookupswitch<const COUNT: bool>(pc: *const u8, sp: *mut Slot, l: *m
 #[rustc_align(64)] // cache-line aligned, like HotSpot's CodeEntryAlignment
 unsafe fn op_invokedynamic<const COUNT: bool>(pc: *const u8, sp: *mut Slot, _l: *mut Slot, c: *mut Ctx, t: *const Handler, _tos: u64, _ft: Ft, _dt: Dt) -> Exit {
     unsafe {
-        if let Some(site) = (*c).cls.as_ref().and_then(|class| class.resolved_indy.get(u16_at(pc, 1))?.get()?.linked()) {
+        if let Some(site) = (*c).cls.as_ref().and_then(|class| class.resolved_indy.get(u16_at(pc, 3))?.get()?.linked()) {
             if (sp.offset_from((*c).arena_ptr) as usize) < (&*(*c).jvm).arena.capacity() {
                 *sp = Slot::obj_ref(site.appendix);
                 let sp = sp.add(1);

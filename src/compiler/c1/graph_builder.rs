@@ -730,7 +730,9 @@ impl<'a> GraphBuilder<'a> {
                 self.profile_type_check(obj);
                 if op == 0xc0 { self.push(Object, Node::CheckCast { obj, klass }) } else { self.push(Int, Node::InstanceOf { obj, klass }) }
             }
-            INVOKEVIRTUAL..=INVOKEDYNAMIC => self.invoke(op, u16_at(0) as usize)?,
+            // By the number of the call site, not by its constant.
+            INVOKEDYNAMIC => self.invoke(op, u16_at(2) as usize)?,
+            INVOKEVIRTUAL..INVOKEDYNAMIC => self.invoke(op, u16_at(0) as usize)?,
             0xc2 => { let x = self.pop()?; self.append_node(Void, Node::MonitorEnter(x)); }
             0xc3 => { let x = self.pop()?; self.append_node(Void, Node::MonitorExit(x)); }
             0xc5 => {

@@ -108,6 +108,42 @@ unsafe fn entry<R: Default>(f: impl FnOnce(&mut JavaThread) -> Result<R>) -> R {
     result
 }
 
+/// UpcallLinker::on_entry and on_exit: runs Java code for C code that has called an upcall stub, on
+/// a thread that may not be attached yet.
+///
+/// SAFETY: `vm` is from `java_vm`.
+pub(crate) unsafe fn upcall(vm: *const c_void, f: impl FnOnce(&mut JavaThread) -> Result<Slot>) -> Slot {
+    if CURRENT.get().is_null() {
+        let mut env = std::ptr::null();
+        if unsafe { attach(vm as *mut c_void, &mut env, std::ptr::null(), true) } != JNI_OK { fatal("could not attach a thread for an upcall"); }
+        // Which detaches it when it ends.
+        UPCALL_THREAD.with(|_| ());
+    }
+    let jt = unsafe { current() };
+    from_native(jt);
+    let handles = jt.jni_handles.enter_native();
+    jt.pending_exception = None;
+    let result = f(jt).unwrap_or_else(|e| {
+        jt.pending_exception = Some(jt.report_to_exception(&e).0);
+        Slot::NONE
+    });
+    // UpcallLinker::handle_uncaught_exception. The class library has a handler around the target.
+    if let Some(e) = jt.pending_exception {
+        let class = vm!(jt, heap).get_obj_view(e).map(|e| e.get_classname().to_string()).unwrap_or_default();
+        fatal(&format!("uncaught exception in an upcall: {class}"));
+    }
+    jt.jni_handles.leave_native(handles);
+    to_native(jt);
+    result
+}
+
+/// UpcallContext
+struct UpcallThread;
+impl Drop for UpcallThread {
+    fn drop(&mut self) { unsafe { detach_current_thread(std::ptr::null_mut()); } }
+}
+thread_local! { static UPCALL_THREAD: UpcallThread = const { UpcallThread }; }
+
 /// JNI_ENTRY_NO_PRESERVE, for a function that can't throw.
 unsafe fn entry_no_preserve<R>(f: impl FnOnce(&mut JavaThread) -> R) -> R {
     let jt = unsafe { current() };

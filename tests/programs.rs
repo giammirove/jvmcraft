@@ -46,12 +46,12 @@ macro_rules! programs {
 }
 
 programs! { print, prints_the_same, PROGRAMS:
-    AnnotationDefaultTest AnnotationTest AtomicTest CHMRemoveTest CHMResizeTest CHMRetryTest
+    AnnotationDefaultTest AnnotationTest AtomicTest CallSitesTest ChannelErrorsTest CHMRemoveTest CHMResizeTest CHMRetryTest
     CatchTest CatchTest2 ClinitFailTest ComparatorTest ComputeIfAbsentTest ComputeTest
     ConcatTest ConcurrentHashMapTest ConsumerArgTest Ctor6Test CtorDBBR CtorDBBR2 CtorDBBR3
     CtorDBBR4 CtorDBBR5 CtorDBBR6 CtorDeep CtorExact CtorLongTest CtorMemSeg CtorReflect
     CtorSpread DataInputFileTest DataInputTest ExcTest FieldOffsets FieldSetComplexTest
-    FieldSetManyTest FieldSetReflectTest FieldSetTest GetInterfacesTest GsonReadTest
+    FieldSetManyTest FieldSetReflectTest FieldSetTest ForeignTest GetInterfacesTest GsonReadTest
     HashCodeTest HiddenClassDefine HiddenClassTest IdentityKeyTest LambdaCaptureArgTest
     LambdaCaptureTest LambdaGenTest LambdaIntCaptureTest LambdaMapTest LambdaTest LineSepTest
     LocaleTest LockTest Log4jFactoryTest LogInitTest LogMgrTest LogTest LogTest2 LogTest4

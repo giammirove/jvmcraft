@@ -708,7 +708,9 @@ pub struct ClassFile {
   // Like HotSpot's _resolved_references: obj_ref per CP String entry (ldc String cache)
   pub resolved_references: crate::runtime::concurrent_map::ResolutionTable<crate::runtime::concurrent_map::AtomicOption<ju4>>,
 
-  // Linked invokedynamic call sites: indexed by cp_index.
+  /// The constant of each invokedynamic instruction (Methods::number_call_sites).
+  call_sites: Vec<ju2>,
+  /// Linked call sites, by the same numbers (HotSpot's ResolvedIndyEntry).
   pub resolved_indy: crate::runtime::concurrent_map::ResolutionTable<crate::runtime::concurrent_map::AtomicOption<CallSiteLink>>,
   // Resolved virtual/interface calls: indexed by cp_index (like HotSpot's ResolvedMethodEntry[])
   pub resolved_virtuals: crate::runtime::concurrent_map::ResolutionTable<crate::runtime::concurrent_map::AtomicOption<ResolvedVirtual>>,
@@ -1078,6 +1080,7 @@ impl ClassFile {
       raw_annotations: None,
       resolved_klasses: Default::default(),
       resolved_references: Default::default(),
+      call_sites: Vec::new(),
       resolved_indy: Default::default(),
       resolved_virtuals: Default::default(),
       resolved_fields: Default::default(),
@@ -1103,6 +1106,8 @@ impl ClassFile {
       modified_oops: std::sync::atomic::AtomicBool::new(true),
       java_mirror: std::sync::atomic::AtomicU64::new(0),
     };
+    class.call_sites = class.methods.number_call_sites();
+    class.resolved_indy.grow(class.call_sites.len());
     class.size_resolution_tables();
     Ok(class)
   }
@@ -1209,6 +1214,7 @@ impl ClassFile {
       raw_annotations: None,
       resolved_klasses: Default::default(),
       resolved_references: Default::default(),
+      call_sites: Vec::new(),
       resolved_indy: Default::default(),
       resolved_virtuals: Default::default(),
       resolved_fields: Default::default(),
@@ -1234,6 +1240,8 @@ impl ClassFile {
       modified_oops: std::sync::atomic::AtomicBool::new(true),
       java_mirror: std::sync::atomic::AtomicU64::new(0),
     };
+    class.call_sites = class.methods.number_call_sites();
+    class.resolved_indy.grow(class.call_sites.len());
     class.size_resolution_tables();
     Ok(class)
   }
@@ -1541,6 +1549,9 @@ impl ClassFile {
   }
 
   /// The index of its bootstrap method, its name and its descriptor.
+  /// The constant of a call site, which has the number in its instruction.
+  pub(crate) fn call_site_constant(&self, site: usize) -> ju2 { self.call_sites[site] }
+
   pub(crate) fn resolve_invokedynamic(&self, index: ju2) -> Result<(ju2, String, String)> {
     self.constant_pool.resolve_invokedynamic(index)
   }
@@ -1708,7 +1719,6 @@ impl ClassFile {
     self.resolved_virtuals.grow(pool.end_of(&[10, 11]));
     // The appendix of a call through a method handle is by its Methodref.
     self.resolved_references.grow(pool.end_of(&[8, 10, 15, 16, 17]));
-    self.resolved_indy.grow(pool.end_of(&[18]));
   }
 
 

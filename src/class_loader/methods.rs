@@ -224,7 +224,7 @@ impl MethodInfo {
 
   /// Mutable access to the inner Code attribute. Used by JFR class transformer.
   pub fn get_code_mut(&mut self) -> Option<&mut Code> {
-    if self.has_code {
+    if self.has_code && self.code_index < self.attributes.len() {
       let attr = &mut self.attributes.attributes[self.code_index];
       if let AttributeInfoInfoEnum::Code(c) = attr.get_info_mut() {
         return Some(c);
@@ -427,6 +427,25 @@ impl Methods {
     }
 
     None
+  }
+
+  /// Rewriter::rewrite_invokedynamic: each instruction is a call site of its own, also where
+  /// several have the same constant. Its number goes into the two bytes that are 0 in the class
+  /// file. Returns the constants.
+  pub(crate) fn number_call_sites(&mut self) -> Vec<ju2> {
+    let mut constants = Vec::new();
+    for method in &mut self.methods {
+      let Some(code) = method.get_code_mut() else { continue };
+      if !code.get_code_vec().contains(&0xba) { continue; }
+      let code = code.code_mut();
+      for bci in crate::runtime::oopmap::bytecodes::instruction_starts(code) {
+        if code[bci] != 0xba { continue; }
+        let site = ju2::try_from(constants.len()).expect("65536 call sites at most");
+        constants.push(ju2::from_be_bytes([code[bci + 1], code[bci + 2]]));
+        code[bci + 3..bci + 5].copy_from_slice(&site.to_be_bytes());
+      }
+    }
+    constants
   }
 
   /// Rewriter::rewrite_Object_init: the returns of Object's constructor register the

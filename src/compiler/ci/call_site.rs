@@ -208,14 +208,14 @@ impl<'a> ConstantPool<'a> {
     }
 
     /// That of an invokedynamic without its appendix, linked or not.
-    pub(crate) fn dynamic_signature(&self, index: usize) -> Option<Signature> {
-        Some(Signature::parse(&self.holder.resolve_invokedynamic(index as u16).ok()?.2, false))
+    pub(crate) fn dynamic_signature(&self, site: usize) -> Option<Signature> {
+        Some(Signature::parse(&self.holder.resolve_invokedynamic(self.holder.call_site_constant(site)).ok()?.2, false))
     }
 
     /// The same for invokedynamic.
-    fn dynamic_call_site(&self, index: usize) -> Result<CallSite, Unavailable> {
-        let linked = self.holder.resolved_indy.get(index).and_then(|a| a.get()?.linked()).ok_or(Unresolved)?;
-        let (_, _, descriptor) = self.holder.resolve_invokedynamic(index as u16).map_err(|_| Unresolved)?;
+    fn dynamic_call_site(&self, site: usize) -> Result<CallSite, Unavailable> {
+        let linked = self.holder.resolved_indy.get(site).and_then(|a| a.get()?.linked()).ok_or(Unresolved)?;
+        let (_, _, descriptor) = self.holder.resolve_invokedynamic(self.holder.call_site_constant(site)).map_err(|_| Unresolved)?;
         Ok(CallSite {
             target: CallTarget::Method(linked.code.method_ptr),
             has_receiver: false,

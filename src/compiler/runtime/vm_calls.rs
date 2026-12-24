@@ -261,7 +261,7 @@ impl VmCall {
                 thread.counter_overflow(unsafe { &*(x as *const MethodInfo) }, (y as usize).checked_sub(1));
                 0
             }
-            VmCall::LinkCallSite => match thread.call_site_link(klass(), y as u16) {
+            VmCall::LinkCallSite => match thread.call_site_link(klass(), y as usize) {
                 Ok(link) => std::ptr::from_ref(link) as u64,
                 Err(e) => { thread.set_pending_report(&e); 0 }
             },

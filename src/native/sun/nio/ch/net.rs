@@ -30,6 +30,8 @@ impl JavaThread {
       ("localPort", "(Ljava/io/FileDescriptor;)I") => Self::nat_net_local_port,
       ("getIntOption0", "(Ljava/io/FileDescriptor;ZII)I") => Self::nat_net_get_int_option0,
       ("setIntOption0", "(Ljava/io/FileDescriptor;ZIIIZ)V") => Self::nat_net_set_int_option0,
+      // Only on Windows.
+      ("shouldShutdownWriteBeforeClose0", "()Z") => |_, _, _, _, _| Ok(types::Slot::int(0)),
       ("shouldSetBothIPv4AndIPv6Options0", "()Z") => Self::nat_net_should_set_both_i_pv4_and_i_pv6_options0,
       ("canIPv6SocketJoinIPv4Group0", "()Z") |
       ("canJoin6WithIPv4Group0", "()Z") |
@@ -163,8 +165,7 @@ impl JavaThread {
   /// `("shouldSetBothIPv4AndIPv6Options0", "()Z")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_net_should_set_both_i_pv4_and_i_pv6_options0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // false on macOS, true on Linux
-    let ret = types::Slot::int(0);
+    let ret = types::Slot::int(cfg!(target_os = "linux") as i32);
     Ok(ret)
   }
 
@@ -349,7 +350,6 @@ impl JavaThread {
   //private static native int socket0(boolean preferIPv6, boolean stream, boolean reuse,
   //                              boolean fastLoopback);
   fn exec_native_sun_nio_ch_socket0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    eprintln!("[NET] socket0 called");
     let _fast_loopback = args.params[3].as_int() != 0;
     let reuse = args.params[2].as_int() != 0;
     let is_stream = args.params[1].as_int() != 0;
@@ -479,7 +479,6 @@ impl JavaThread {
 
   // bind0(FileDescriptor fd, boolean preferIPv6, boolean useExclBind, InetAddress addr, int port)
   fn exec_native_sun_nio_ch_bind0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    eprintln!("[NET] bind0 called");
     let port = args.params[4].as_int();
     let inetaddr_ref = args.params[3].as_ref();
     let _use_excl_bind = args.params[2].as_int() != 0;
@@ -524,7 +523,6 @@ impl JavaThread {
 
   // listen(FileDescriptor fd, int backlog)
   fn exec_native_sun_nio_ch_listen(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    eprintln!("[NET] listen called");
     let backlog = args.params[1].as_int();
     let fd_ref = args.params[0].as_ref();
 

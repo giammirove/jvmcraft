@@ -369,6 +369,9 @@ impl Heap {
         self.field_arena.used_bytes()
     }
 
+    /// Initial size, used, committed and maximum of eden, a survivor space and the old generation.
+    pub(crate) fn pool_usage(&mut self) -> [[usize; 4]; 3] { self.with_alloc_lock(|heap, _| heap.field_arena.pool_usage()) }
+
     pub(crate) fn memory_usage(&mut self) -> (usize, usize) {
         self.with_alloc_lock(|heap, _| {
             let committed = heap.field_arena.capacity_bytes();
@@ -574,6 +577,7 @@ impl Heap {
         self.gc.threshold = heap.eden_capacity();
         heap.sample_cost(start);
         self.gc.gc_count += 1;
+        self.gc.times[full as usize] += start.elapsed();
         if full {
             self.gc.full_count += 1;
             self.gc.used_at_last_gc = heap.used_bytes();
@@ -1719,7 +1723,13 @@ impl Heap {
     }
 
     /// JNIHandles::make_global for the VM's own use: the id of a new slot with `oop`.
-    fn new_vm_global(&self, oop: ju4) -> u32 { self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).allocate(oop) }
+    /// A global handle of the VM, by the id from `new_vm_global`.
+    pub(crate) fn vm_global(&self, id: u32) -> ju4 { self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).get(id) }
+    pub(crate) fn release_vm_global(&self, id: u32) {
+        let storage = self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal);
+        storage.release(storage.address(id));
+    }
+    pub(crate) fn new_vm_global(&self, oop: ju4) -> u32 { self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).allocate(oop) }
 
     /// InstanceKlass::get_initialization_error.
     pub(crate) fn initialization_error(&self, class_name: &str) -> Option<ju4> {

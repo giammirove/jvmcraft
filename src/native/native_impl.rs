@@ -1432,36 +1432,6 @@ impl JavaThread {
     Ok(types::Slot::long(tid))
   }
 
-  pub(crate) fn exec_native_pread0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let position = args.params[3].as_long() as libc::off_t;
-
-    let len = args.params[2].as_int() as usize;
-
-    let address = args.params[1].as_long() as u64;
-
-    let fd_obj = args.params[0].as_ref();
-
-    // Extract file descriptor from java/io/FileDescriptor.fd
-    let fd_inst = vm!(self, heap).get_obj_view(fd_obj)?;
-
-    let raw_fd = fd_inst.get_field("fd")?.as_int() as RawFd;
-
-    let ret = self.blocking_native(true, || unsafe { libc::pread(raw_fd, address as *mut libc::c_void, len, position) });
-
-    if ret < 0 {
-      return Ok(types::Slot::int(-1));
-    }
-
-    // JDK convertReturnVal(reading=JNI_TRUE): a read of 0 bytes means EOF,
-    // which is -1 in Java. Returning a raw 0 makes callers (e.g. Minecraft's
-    // RegionFile header read) treat an empty/at-EOF file as a truncated header.
-    if ret == 0 {
-      return Ok(types::Slot::int(-1));
-    }
-
-    Ok(types::Slot::int(ret as i32))
-  }
-
   pub(crate) fn exec_native_size0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let fd_obj = args.params[0].as_ref();
 
