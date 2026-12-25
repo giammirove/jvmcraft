@@ -3,7 +3,7 @@
 
 use crate::class_loader::class_file::{CachedMethodCode, CallSiteLink, ClassFile, ResolvedCallSite, PRIMARY_SUPER_LIMIT};
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::wasm::{self, Access, Atomic, Callee, Function, Functions, Local, Op, Shared, ValType};
+use crate::compiler::asm::wasm::{self, Access, Atomic, Callee, Function, Functions, Local, Op, Shared, Simd, Truncate, ValType};
 use crate::compiler::ci::call_site::{CallTarget, Linker};
 use crate::compiler::ci::signature::{BasicType, Signature};
 use crate::compiler::code::cache::{reserve_code, MAX_CALLS};
@@ -376,6 +376,31 @@ impl<'a> Code<'a> {
     pub(crate) fn return_bits(&mut self) {
         from_bits(&mut self.f, self.signature.result);
         self.f.op(Op::Return);
+    }
+
+    /// SharedRuntime::d2i and its like, of the value on the stack. For ints as on x86-64: with a
+    /// fast instruction, if its result isn't the one for what doesn't fit. Browsers round first for the others.
+    pub(crate) fn float_to_int(&mut self, truncate: Truncate) {
+        let (ty, splat, convert) = match truncate {
+            Truncate::I32F32 => (ValType::F32, Simd::F32x4Splat, Simd::I32x4RelaxedTruncF32x4S),
+            Truncate::I32F64 => (ValType::F64, Simd::F64x2Splat, Simd::I32x4RelaxedTruncF64x2SZero),
+            _ => return self.f.truncate(truncate),
+        };
+        if !wasm::has_relaxed_simd() { return self.f.truncate(truncate); }
+        let (value, result) = (self.f.new_local(ty), self.temps[0]);
+        self.f.tee(value);
+        self.f.simd(splat);
+        self.f.simd(convert);
+        self.f.first_lane(ValType::I32);
+        self.f.tee(result);
+        self.f.i32(i32::MIN);
+        self.f.op(Op::I32Eq);
+        self.f.if_rarely();
+        self.f.get(value);
+        self.f.truncate(truncate);
+        self.f.set(result);
+        self.f.op(Op::End);
+        self.f.get(result);
     }
 
     // Memory. The address is on the stack.

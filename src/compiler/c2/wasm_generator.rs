@@ -543,7 +543,7 @@ impl<'a> C2Generator<'a> {
             }
             Inst::FloatToInt { w, double } => {
                 self.get(using(0));
-                self.c.f.truncate(match (w, double) { (false, false) => Truncate::I32F32, (false, true) => Truncate::I32F64, (true, false) => Truncate::I64F32, (true, true) => Truncate::I64F64 });
+                self.c.float_to_int(match (w, double) { (false, false) => Truncate::I32F32, (false, true) => Truncate::I32F64, (true, false) => Truncate::I64F32, (true, true) => Truncate::I64F64 });
             }
             Inst::FloatToFloat { double } => { self.get(using(0)); self.c.f.op(if double { Op::F32DemoteF64 } else { Op::F64PromoteF32 }); }
             Inst::Order(c) => {

@@ -51,7 +51,7 @@ pub(crate) enum Access {
 
 /// Instructions for vectors without immediate operands, behind the prefix 0xfd.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[repr(u16)]
 pub(crate) enum Simd {
     I32x4Splat = 0x11, I64x2Splat, F32x4Splat, F64x2Splat, I8x16Splat = 0x0f, I16x8Splat,
     I8x16Eq = 0x23, I8x16GtS = 0x27, I16x8Eq = 0x2d, I16x8GtS = 0x31, I32x4Eq = 0x37, I32x4GtS = 0x3b, I64x2Eq = 0xd6, I64x2GtS = 0xd9,
@@ -62,6 +62,8 @@ pub(crate) enum Simd {
     I32x4ExtendLowI16x8S = 0xa7, I32x4ExtendLowI16x8U = 0xa9, I32x4Shl = 0xab, I32x4ShrS, I32x4ShrU, I32x4Add = 0xae, I32x4Sub = 0xb1, I32x4Mul = 0xb5,
     I32x4MinS = 0xb6, I32x4MaxS = 0xb8,
     I64x2ExtendLowI32x4S = 0xc7, I64x2ExtendLowI32x4U = 0xc9, I64x2Shl = 0xcb, I64x2ShrU = 0xcd, I64x2Add = 0xce, I64x2Sub = 0xd1, I64x2Mul = 0xd5,
+    /// Relaxed: what doesn't fit becomes the nearest int or the least one, and NaN 0 or the least one.
+    I32x4RelaxedTruncF32x4S = 0x101, I32x4RelaxedTruncF64x2SZero = 0x103,
     F32x4Sqrt = 0xe3, F32x4Add, F32x4Sub, F32x4Mul, F32x4Div, F64x2Sqrt = 0xef, F64x2Add, F64x2Sub, F64x2Mul, F64x2Div,
 }
 
@@ -430,6 +432,22 @@ pub(crate) fn module(exports: &[(&str, &Function)], shared: &[&(Shared, Function
 
 unsafe extern "C" {
     fn jvmcraft_link(code: *const u8, size: usize) -> u32;
+    fn jvmcraft_validates(code: *const u8, size: usize) -> bool;
+}
+/// Whether the browser has the relaxed instructions for vectors.
+#[cfg(target_family = "wasm")]
+pub(crate) fn has_relaxed_simd() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let mut f = Function::new(&[ValType::F64], Some(ValType::I32));
+        f.get(0);
+        f.simd(Simd::F64x2Splat);
+        f.simd(Simd::I32x4RelaxedTruncF64x2SZero);
+        f.first_lane(ValType::I32);
+        let module = module(&[("", &f)], &[]);
+        // SAFETY: it only reads the module.
+        unsafe { jvmcraft_validates(module.as_ptr(), module.len()) }
+    })
 }
 /// Links a module for this thread. The index of its first exported function in the thread's table;
 /// the others follow.
