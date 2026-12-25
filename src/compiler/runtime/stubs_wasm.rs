@@ -91,8 +91,8 @@ const VM_FRAMES: usize = 2 << 10;
 const WANTED: u32 = 1;
 /// What a module costs for each one that the thread has already, in calls of the interpreter.
 const COST_PER_MODULE: usize = 8;
-/// A loop has run in the interpreter since it was asked for the last time.
-const OSR_COST: usize = 64;
+/// Of a loop, since the interpreter told the policy about it for the last time.
+const LOOP_COST: usize = 64;
 /// Compiled code isn't entered with less.
 const MIN_ROOM: usize = 24 << 10;
 
@@ -163,11 +163,14 @@ impl MachineState {
     /// Whether the interpreter can call it: there is room, and it is linked.
     #[inline(always)]
     pub(super) fn can_enter(&mut self, nmethod: &Nmethod, anchor: *const JavaFrameAnchor) -> bool {
-        self.has_room(anchor) && (matches!(self.linked.get(nmethod.number()), Some(&function) if function > WANTED) || self.want(nmethod, 1))
+        self.has_room(anchor) && (self.is_linked(nmethod) || self.want(nmethod, 1))
     }
     pub(super) fn can_enter_osr(&mut self, nmethod: &Nmethod, anchor: *const JavaFrameAnchor) -> bool {
-        self.has_room_for_osr(anchor) && (matches!(self.linked.get(nmethod.number()), Some(&function) if function > WANTED) || self.want(nmethod, OSR_COST))
+        self.has_room_for_osr(anchor) && (self.is_linked(nmethod) || self.want(nmethod, LOOP_COST))
     }
+    pub(super) fn missed_in_loop(&mut self, nmethod: &Nmethod) { if !self.is_linked(nmethod) { self.want(nmethod, LOOP_COST); } }
+    #[inline(always)]
+    fn is_linked(&self, nmethod: &Nmethod) -> bool { matches!(self.linked.get(nmethod.number()), Some(&function) if function > WANTED) }
 
     /// Link it now, or later with others: as soon as the calls in the meantime have cost as much as the
     /// modules before, so that there are never many. `cost`: in calls of the interpreter.

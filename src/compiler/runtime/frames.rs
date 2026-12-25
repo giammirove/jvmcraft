@@ -39,6 +39,8 @@ impl CompiledState {
     #[inline(always)]
     pub(crate) fn can_enter(&mut self, nmethod: &Nmethod) -> bool { self.machine.can_enter(nmethod, self.frame_anchor) }
     pub(crate) fn can_enter_osr(&mut self, nmethod: &Nmethod) -> bool { self.machine.can_enter_osr(nmethod, self.frame_anchor) }
+    /// The interpreter runs a loop of the method that has this code.
+    pub(crate) fn missed_in_loop(&mut self, nmethod: &Nmethod) { self.machine.missed_in_loop(nmethod); }
 }
 
 /// Where the youngest frame of a group is: its stack pointer before the call to Rust

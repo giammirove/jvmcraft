@@ -290,6 +290,9 @@ impl MachineState {
         &raw const here as usize > self.osr_limit
     }
 
+    /// The next call enters it in any case.
+    pub(super) fn missed_in_loop(&mut self, _nmethod: &Nmethod) {}
+
     /// JavaThread::record_stack_base_and_size
     #[cold]
     fn initialize_stack_limit(&mut self, owner: libc::pthread_t) {

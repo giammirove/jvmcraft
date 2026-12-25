@@ -1465,6 +1465,8 @@ unsafe fn notify_policy<const STATE: usize>(pc: *const u8, sp: *mut Slot, l: *mu
         let (jvm, frame) = (&mut *(*c).jvm, &*(*c).frame);
         if let (Some(broker), Some(method)) = (&vm!(jvm, compile_broker), frame.method_ptr().as_ref()) {
             let nmethod = crate::compiler::policy::back_branch_event(broker, method, pc.offset_from(frame.code_ptr) as usize);
+            // The next call could enter it.
+            if let Some(nmethod) = method.compilation.code().as_ref() { jvm.compiled.missed_in_loop(nmethod); }
             if let Some(nmethod) = nmethod.filter(|nmethod| STATE == V && jvm.has_room_for_compiled() && jvm.compiled.can_enter_osr(nmethod)) {
                 become replace_on_stack(pc, sp, l, c, t, nmethod as *const _ as u64, ft, dt)
             }
