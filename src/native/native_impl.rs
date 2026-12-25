@@ -963,16 +963,8 @@ impl JavaThread {
       }
     }
 
-    let array_ref = vm!(self, heap).alloc_array(
-      "Ljava/lang/reflect/Method;",
-      method_objs.clone(),
-      method_objs.len(),
-    )?;
-
-    // Clear reflectionData cache to ensure fresh Method objects are used
-    if let Ok(class_obj) = vm!(self, heap).get_obj_view(class_ref) {
-      let _ = class_obj.put_field("reflectionData", types::Slot::NULL);
-    }
+    let count = method_objs.len();
+    let array_ref = vm!(self, heap).alloc_array("java/lang/reflect/Method", method_objs, count)?;
 
     Ok(types::Slot::obj_ref(array_ref))
   }
@@ -997,106 +989,6 @@ impl JavaThread {
     // Optionally store a raw constant pool or reference ID
     // e.g., cp_instance.new_field("index", Type::Integer(123))?;
     Ok(types::Slot::obj_ref(cp_obj))
-  }
-
-  pub(crate) fn exec_native_invoke0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let args_array = args.params[2].as_ref();
-
-    let target_obj = args.params[1];
-
-    let method_obj = args.params[0].as_ref();
-
-    let method_inst = vm!(self, heap).get_obj_view(method_obj)?;
-
-    let method_name = vm!(self, heap)
-      .get_string(method_inst.get_field("name")?.as_ref())?;
-
-    let class_ref = method_inst.get_field("clazz")?.as_ref();
-    let method_slot = method_inst.get_field("slot")?.as_int() as usize;
-
-    let declaring_class = vm!(self, heap).mirror_name(class_ref).map(str::to_string)
-      .or_else(|_| {
-        let class_inst = vm!(self, heap).get_obj_view(class_ref)?;
-        let name_ref = class_inst.get_field("name")?.as_ref();
-        vm!(self, heap).get_string(name_ref)
-      })?;
-
-    let method_type = vm!(self, class_loader).get_method_descriptor_by_slot(&declaring_class, method_slot)?;
-
-    // HotSpot: Reflection::invoke — virtual dispatch uses the target object's
-    // actual class, not the declaring class (handles interface methods correctly).
-    let resolve_class = if !target_obj.is_null() {
-      let target_ref = target_obj.as_ref();
-      vm!(self, heap).get_obj_view(target_ref)?.get_classname().to_owned()
-    } else {
-      declaring_class.clone()
-    };
-
-    // Resolve to the Method* and read its declaring class through holder().
-    let method_mptr = vm!(self, class_loader)
-        .resolve_method_ptr(&resolve_class, &method_name, &method_type, true)
-        .or_else(|| vm!(self, class_loader).resolve_method_ptr(&declaring_class, &method_name, &method_type, true))
-        .ok_or_else(|| eyre!("MethodNotFound: {}.{}{}", resolve_class, method_name, method_type))?;
-    let method_class: String = {
-        let h = unsafe { &*method_mptr }.holder();
-        if h.is_null() { resolve_class.to_string() } else { unsafe { &*h }.get_name().to_string() }
-    };
-
-    let array_args = vm!(self, heap).get_array_view(args_array)?;
-    let elements: Vec<types::Slot> = array_args.iter().collect();
-
-    let mut args = vec![];
-
-    if !target_obj.is_null() {
-      args.push(types::Slot::obj_ref(target_obj.as_ref()));
-    }
-
-    // Unbox Object[] args to match method parameter types
-    let param_types = crate::utils::parse_parameter_types(
-      crate::utils::get_parameters_type_descriptor(&method_type),
-    ).iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    for (i, elem) in elements.iter().enumerate() {
-      if i >= param_types.len() { break; }
-      let pt = &param_types[i];
-      let arg = match pt.as_str() {
-        "I" | "B" | "S" | "C" | "Z" | "J" | "F" | "D" => {
-          let unboxed = self.unbox_if_needed(*elem)?;
-          // Convert Slot back to Type for call_and_resolve_method args
-          match pt.as_str() {
-            "J" => types::Slot::long(unboxed.as_long()),
-            "F" => types::Slot::float(unboxed.as_float()),
-            "D" => types::Slot::double(unboxed.as_double()),
-            _ => types::Slot::int(unboxed.as_int()),
-          }
-        }
-        _ => {
-          let r = elem.as_ref();
-          if r == 0 { types::Slot::NULL } else { types::Slot::obj_ref(r) }
-        }
-      };
-      args.push(arg);
-    }
-
-    // Step 3: Push method frame and invoke
-    let ret = self.call_and_resolve_method(&method_class, &method_name, &method_type, &args)?;
-
-    // void methods return None internally, but reflection wraps as null Object
-    // Primitive results must be boxed (Method.invoke returns Object)
-    let ret_type = crate::utils::get_return_type_classname(&method_type);
-    let result = if ret_type == "void" {
-      types::Slot::NULL
-    } else if matches!(ret_type.as_str(), "int" | "byte" | "short" | "char" | "boolean") {
-      self.box_int(ret.as_int())?
-    } else if ret_type == "long" {
-      self.box_long(ret.as_long())?
-    } else if ret_type == "float" {
-      self.box_float(ret.as_float())?
-    } else if ret_type == "double" {
-      self.box_double(ret.as_double())?
-    } else {
-      ret // ObjectRef/ArrayRef — already a slot
-    };
-    Ok(result)
   }
 
   pub(crate) fn exec_native_init_ids(&mut self) -> Result<types::Slot> {
@@ -1269,77 +1161,6 @@ impl JavaThread {
     };
 
     Ok(types::Slot::int(modifiers))
-  }
-
-  pub(crate) fn exec_native_new_instance0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    // args can be null (meaning no arguments) — handle before pop_array_ref which throws on Null
-    let args_val = args.params[1];
-    let args_array_ref = args_val.as_ref(); // 0 if null (no args), otherwise array ref
-
-    let ctor_obj_ref = args.params[0].as_ref();
-
-    let ctor_obj = vm!(self, heap).get_obj_view(ctor_obj_ref)?;
-
-    let clazz_ref = ctor_obj.get_field("clazz")?.as_ref();
-
-    let ctor_slot = ctor_obj.get_field("slot")?.as_int() as usize;
-
-    let clazz_name = vm!(self, heap).mirror_name(clazz_ref).map(str::to_string)
-      .or_else(|_| {
-        let clazz_obj = vm!(self, heap).get_obj_view(clazz_ref)?;
-        let name_ref = clazz_obj.get_field("name")?.as_ref();
-        vm!(self, heap).get_string(name_ref)
-      })?;
-
-    let descriptor = vm!(self, class_loader).get_method_descriptor_by_slot(&clazz_name, ctor_slot)?;
-
-    // Ensure class is initialized before construction (like HotSpot's ensure_initialized)
-    let slash_name = crate::utils::dotclass_to_class(&clazz_name);
-    let [args_array_ref] = self.init_class_with(&slash_name, [args_array_ref])?;
-
-    // Pin `new_obj` across the constructor call: call_and_resolve_method runs the
-    // <init> bytecode, which hits safepoint polls → a GC can MOVE new_obj mid-call.
-    // A bare `let new_obj: ju4` would then dangle (pushed stale at the end → wild
-    // ref). Hold it as a GcRoot (evacuated + updated in place) and read the current
-    // address back via get(). 1:1 with HotSpot Reflection::new_instance holding the
-    // new oop in a Handle across the constructor.
-    let new_obj0 = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), &clazz_name)?;
-    let new_obj_root = self.gc_root(new_obj0);
-    let new_obj = new_obj_root.get();
-
-    // Prepare arguments
-    let mut args = vec![types::Slot::obj_ref(new_obj)];
-
-    if args_array_ref != 0 {
-    let array = vm!(self, heap).get_array_view(args_array_ref)?;
-
-    for arg in array.refs() {
-      let r = arg.as_ref();
-      if r == 0 {
-        args.push(types::Slot::NULL);
-      } else {
-          let obj = vm!(self, heap).get_obj_view(r)?;
-
-          if obj.is_primitive() {
-            let value = obj.get_field("value")?;
-            args.push(value);
-          } else {
-            args.push(types::Slot::obj_ref(obj.get_ref()));
-          }
-      }
-    }
-    } // end if args_array_ref != 0
-
-    let ctor_result = self.call_and_resolve_method(&clazz_name, "<init>", &descriptor, &args);
-    if let Err(e) = ctor_result {
-      // Like HotSpot: wrap constructor exceptions in InvocationTargetException
-      self.pending_exception = Some(self.alloc_exception_msg("java/lang/reflect/InvocationTargetException", &format!("{}", e)).0); return Ok(types::Slot::NONE);
-    }
-
-    // Result of <init> is always void, but we return the new instance. Re-read
-    // through the root: a GC during the constructor may have moved new_obj, so the
-    // pre-call `new_obj` binding is stale — get() yields the current address.
-    Ok(types::Slot::obj_ref(new_obj_root.get()))
   }
 
   pub(crate) fn exec_native_is_assignable_from(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {

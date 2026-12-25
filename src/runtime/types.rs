@@ -415,8 +415,6 @@ impl ObjectView {
   #[inline(always)]
   pub fn get_ref(&self) -> ju4 { self.obj_ref }
 
-  pub fn is_primitive(&self) -> bool { is_primitive(self.get_classname()) }
-
   /// The value of a field of this object (HotSpot obj->xxx_field(offset)).
   #[inline(always)]
   pub fn load_field(&self, field: FieldRef) -> types::Slot {
@@ -496,8 +494,11 @@ impl ElemType {
   }
 
   /// The type of a value with this descriptor (Signature::basic_type).
-  pub fn of_descriptor(desc: &str) -> Option<Self> {
-    Some(match *desc.as_bytes().first()? {
+  pub fn of_descriptor(desc: &str) -> Option<Self> { Self::of_type_char(*desc.as_bytes().first()?) }
+
+  /// The type of a value whose descriptor begins with this character (char2type).
+  pub(crate) fn of_type_char(first: u8) -> Option<Self> {
+    Some(match first {
       b'Z' => Self::Boolean,
       b'B' => Self::Byte,
       b'C' => Self::Char,

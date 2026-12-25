@@ -1,3 +1,4 @@
+use crate::class_loader::loader::BASIC_TYPE_MIRROR_MODIFIERS;
 use crate::class_loader::{class_file::ClassFile, methods::MethodInfo};
 use crate::runtime::{errors, jvm::*, types};
 use color_eyre::eyre::{eyre, Result};
@@ -71,18 +72,15 @@ impl JavaThread {
   }
 
   fn exec_native_get_class_access_flags(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_obj_ref = args.params[0].as_ref();
-
-    let class_name = vm!(self, heap).classname_of(class_obj_ref).to_owned();
-
-    let access_flags = {
-      let class_info = vm!(self, class_loader).get(&class_name)?;
-
-      class_info.get_access_flags() as i32
+    // JVM_GetClassAccessFlags
+    let mirror = args.params[0].as_ref();
+    let flags = if self.class_obj_is_primitive(mirror)? {
+      BASIC_TYPE_MIRROR_MODIFIERS
+    } else {
+      // An array class has none.
+      self.instance_class_of(mirror)?.map_or(0, |class| class.get_access_flags() as i32)
     };
-
-    let ret_value = types::Slot::int(access_flags);
-    Ok(ret_value)
+    Ok(types::Slot::int(flags))
   }
 
   fn exec_native_are_nest_mates(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {

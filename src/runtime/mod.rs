@@ -23,6 +23,7 @@ pub(crate) mod notification_thread;
 pub(crate) mod os_container;
 pub mod nativelibs;
 pub(crate) mod native_stack;
+pub(crate) mod reflection;
 pub(crate) mod signals;
 pub(crate) mod jni;
 pub(crate) mod jni_handles;

@@ -1231,21 +1231,13 @@ impl JavaThread {
     /// `("jdk/internal/misc/Unsafe", "allocateInstance", "(Ljava/lang/Class;)Ljava/lang/Object;")`
     #[allow(unused_variables, unreachable_code)]
     pub(crate) fn nat_unsafe_allocate_instance(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, descriptor: &str) -> Result<Slot> {
-        const ACC_ABSTRACT: u16 = 0x400;
         let class_ref = args.params[0].as_ref();
         let class = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), class_ref)? as *const crate::class_loader::class_file::ClassFile;
         // SAFETY: ClassFiles are Box-pinned for the VM's lifetime.
         let class = unsafe { &*class };
-        // InstanceKlass::check_valid_for_instantiation. A primitive type has no Klass to name.
-        let is_primitive = vm!(self, heap).mirror_klass(class_ref)?.is_null();
-        if is_primitive || class.is_array_klass || class.get_access_flags() & ACC_ABSTRACT != 0 {
-            let name = (!is_primitive).then(|| class.get_name().replace('/', "."));
-            self.pending_exception = Some(match name {
-                Some(name) => self.alloc_exception_msg("java/lang/InstantiationException", &name),
-                None => self.alloc_exception("java/lang/InstantiationException"),
-            }.0);
-            return Ok(Slot::NULL);
-        }
+        // A primitive type has no Klass to name.
+        if vm!(self, heap).mirror_klass(class_ref)?.is_null() { return Err(self.alloc_exception("java/lang/InstantiationException").into()); }
+        self.check_valid_for_instantiation(class, false)?;
         if class.initialized().is_none() { self.init_class(class.get_name())?; }
         if let Some(obj) = class.initialized().and_then(|class| self.new_instance_fast(class)) { return Ok(Slot::obj_ref(obj)); }
         if let Some(slots) = class.size_if_known() {

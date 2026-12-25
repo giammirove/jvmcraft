@@ -650,11 +650,7 @@ unsafe extern "C" fn call_static_a<T: JniType>(_: Env, _: JClass, method: Method
 /// InstanceKlass::allocate_instance
 unsafe fn allocate(jt: &mut JavaThread, class: JClass) -> Result<JObject> {
     let class = unsafe { reference_class(jt, class)? };
-    // InstanceKlass::check_valid_for_instantiation
-    if class.is_array_klass || class.is_interface() || class.is_abstract_class() {
-        return Err(exception(jt, "java/lang/InstantiationException", &external_name(class)));
-    }
-    if class.get_name() == "java/lang/Class" { return Err(exception(jt, "java/lang/IllegalAccessException", "java.lang.Class")); }
+    jt.check_valid_for_instantiation(class, false)?;
     let object = jt.new_instance(class.get_name())?;
     Ok(jt.jni_handles.make(object))
 }

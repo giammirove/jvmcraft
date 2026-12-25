@@ -62,7 +62,6 @@ impl JavaThread {
       // Native entries (call_native expects the callee to have completed):
       // enter in place exactly as a linked call site does, then run it.
       ("invokeBasic", _) => Self::nat_methodhandle_invoke_basic,
-      ("invokeExact" | "invoke", _) => Self::nat_methodhandle_invoke_exact,
       (
         "linkToSpecial" | "linkToVirtual" | "linkToStatic" | "linkToInterface",
         _,
@@ -81,15 +80,9 @@ impl JavaThread {
     Ok(None)
   }
 
-  /// `("invokeExact" | "invoke", _)`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_methodhandle_invoke_exact(&mut self, _class_name: &str, name: &str, type_str: &str) -> Result<Option<types::Slot>> {
-    let caller: &str = self.frames.last()
-      .ok_or_else(|| eyre!("MethodHandle.{name}: no caller frame"))?
-      .get_classname();
-    let caller = unsafe { &*(caller as *const str) };
-    let (adapter, appendix) = self.invokehandle_linkage(caller, "java/lang/invoke/MethodHandle", name, type_str)?;
-    self.varhandle_invoke_linked(adapter, appendix, type_str)
+  /// MH_invoke_UOE and MH_invokeExact_UOE: what runs if they are called other than from a linked call site.
+  pub(crate) fn nat_methodhandle_invoke(&mut self, _: &crate::native::native_args::NativeArgs, _: &str, name: &str, _: &str) -> Result<types::Slot> {
+    Err(self.alloc_exception_msg("java/lang/UnsupportedOperationException", &format!("MethodHandle.{name} cannot be invoked reflectively")).into())
   }
 
   /// `( "linkToSpecial" | "linkToVirtual" | "linkToStatic" | "linkToInterface", _, )`

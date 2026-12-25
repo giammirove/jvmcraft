@@ -385,11 +385,15 @@ impl JavaThread {
         Ok(())
     }
 
-    /// InstanceKlass::check_valid_for_instantiation
-    fn check_instantiable(&mut self, name: &str) -> Result<()> {
-        let class = self.class_named(name)?;
-        if !class.is_interface() && !class.is_abstract_class() && !class.is_array_klass && name != "java/lang/Class" { return Ok(()); }
-        Err(self.alloc_exception_msg("java/lang/InstantiationError", &class.external_name()).into())
+    /// InstanceKlass::check_valid_for_instantiation, and the same for arrays. `error`: throws Errors
+    /// as `new` does, and not Exceptions.
+    pub(crate) fn check_valid_for_instantiation(&mut self, class: &class_file::ClassFile, error: bool) -> Result<()> {
+        let refusal = if class.is_interface() || class.is_abstract_class() || class.is_array_klass {
+            if error { "java/lang/InstantiationError" } else { "java/lang/InstantiationException" }
+        } else if class.get_name() == "java/lang/Class" {
+            if error { "java/lang/IllegalAccessError" } else { "java/lang/IllegalAccessException" }
+        } else { return Ok(()) };
+        Err(self.alloc_exception_msg(refusal, &class.external_name()).into())
     }
 
     pub(crate) fn exec_new(&mut self) -> Option<types::Slot> {
@@ -434,7 +438,7 @@ impl JavaThread {
         };
 
         // JVMS §6.5.new: if the class is not initialized, initialize it before allocating.
-        if let Err(e) = self.check_instantiable(&class_name).and_then(|()| self.init_class(&class_name)) {
+        if let Err(e) = self.class_named(&class_name).and_then(|class| self.check_valid_for_instantiation(class, true)).and_then(|()| self.init_class(&class_name)) {
             let exc = self.report_to_exception(&e);
             self.pending_exception = Some(exc.0);
             return None;

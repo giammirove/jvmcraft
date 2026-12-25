@@ -179,28 +179,11 @@ impl JavaThread {
         Ok(types::Slot::obj_ref(r))
     }
 
-    /// Box an int slot as java/lang/Integer (used by MethodHandle adaptation)
-    pub(crate) fn box_int(&mut self, v: i32) -> Result<types::Slot> {
-        let r = self.new_instance("java/lang/Integer")?;
-        vm!(self, heap)
-            .get_obj_view(r)?
-            .put_field("value", types::Slot::int(v))?;
-        Ok(types::Slot::obj_ref(r))
-    }
-
     pub(crate) fn box_long(&mut self, v: i64) -> Result<types::Slot> {
         let r = self.new_instance("java/lang/Long")?;
         vm!(self, heap)
             .get_obj_view(r)?
             .put_field("value", types::Slot::long(v))?;
-        Ok(types::Slot::obj_ref(r))
-    }
-
-    pub(crate) fn box_float(&mut self, v: f32) -> Result<types::Slot> {
-        let r = self.new_instance("java/lang/Float")?;
-        vm!(self, heap)
-            .get_obj_view(r)?
-            .put_field("value", types::Slot::float(v))?;
         Ok(types::Slot::obj_ref(r))
     }
 

@@ -1,4 +1,4 @@
-use crate::runtime::{errors, jvm::*, types};
+use crate::runtime::{jvm::*, types};
 use color_eyre::eyre::{eyre, Result};
 
 /// `VarHandle.AccessMode` method names: the signature-polymorphic access-mode
@@ -20,44 +20,9 @@ pub(crate) fn is_access_mode_method(name: &str) -> bool {
 }
 
 impl JavaThread {
-  /// `invokevirtual VarHandle.<accessMode>(...)` — HotSpot treats these as
-  /// signature-polymorphic call sites (`invokehandle`): on first execution the
-  /// site is linked through `MethodHandleNatives.linkMethod(callerClass,
-  /// REF_invokeVirtual, VarHandle.class, name, type, appendixResult)`
-  /// (LinkResolver::lookup_polymorphic_method → SystemDictionary::
-  /// find_method_handle_invoker), which returns the adapter MemberName (a
-  /// `VarHandleGuards.guard_*` method, or a spun LambdaForm invoker) plus an
-  /// appendix (the `VarHandle.AccessDescriptor`). Every execution then calls
-  /// the adapter with the original arguments followed by the appendix.
-  pub(crate) fn native_dispatcher_java_lang_invoke_varhandle(
-    &mut self,
-    name: &str,
-    type_str: &str,
-  ) -> Result<Option<types::Slot>> {
-    if !is_access_mode_method(name) {
-      return Err(eyre!(errors::InternalError::NativeNotImplemented(
-        "java/lang/invoke/VarHandle".to_string(),
-        name.to_owned(),
-        type_str.to_owned()
-      )));
-    }
-    let caller: &str = self
-      .frames
-      .last()
-      .ok_or_else(|| eyre!("VarHandle.{name}: no caller frame"))?
-      .get_classname();
-    let caller = unsafe { &*(caller as *const str) };
-    let (adapter, appendix) = self.invokehandle_linkage(caller, "java/lang/invoke/VarHandle", name, type_str)?;
-    self.varhandle_invoke_linked(adapter, appendix, type_str)
-  }
-
-  /// Link-time native lookup for `native_dispatcher_java_lang_invoke_varhandle`: one shared entry.
-  pub(crate) fn lookup_java_lang_invoke_varhandle(_class_name: &str, _name: &str, _type_str: &str) -> crate::native::native_args::IntrinsicFn {
-    Self::nat_java_lang_invoke_varhandle
-  }
-
-  fn nat_java_lang_invoke_varhandle(&mut self, _class_name: &str, name: &str, type_str: &str) -> Result<Option<types::Slot>> {
-    self.native_dispatcher_java_lang_invoke_varhandle(name, type_str)
+  /// VH_UOE: what runs if an access mode method is called other than from a linked call site.
+  pub(crate) fn nat_varhandle_access_mode(&mut self, _: &crate::native::native_args::NativeArgs, _: &str, _: &str, _: &str) -> Result<types::Slot> {
+    Err(self.alloc_exception_msg("java/lang/UnsupportedOperationException", "VarHandle access mode methods cannot be invoked reflectively").into())
   }
 
   /// The (adapter, appendix) linkage of an invokehandle call site in `caller`
@@ -98,15 +63,6 @@ impl JavaThread {
     self.arena.buf_mut()[top] = types::Slot::obj_ref(appendix);
     self.push_basic_target_ptr_overlap(adapter, arg_slots + 1)?;
     Ok(())
-  }
-
-  /// Native-entry form of a linked invokehandle call (reached through
-  /// call_native, which expects the callee to have completed): enter the
-  /// adapter and run it to completion; its result lands on the caller's stack.
-  pub(crate) fn varhandle_invoke_linked(&mut self, adapter: usize, appendix: crate::utils::ju4, type_str: &str) -> Result<Option<types::Slot>> {
-    self.invokehandle_enter(adapter, appendix, type_str)?;
-    self.run_frame()?;
-    Ok(None)
   }
 
   /// Link one invokehandle call site via the Java linker (HotSpot

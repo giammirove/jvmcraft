@@ -981,16 +981,6 @@ impl ClassLoader {
         Ok(())
     }
 
-    pub fn get_method_descriptor_by_slot(&mut self, classname: &str, slot: usize) -> Result<String> {
-        let class = self.get(classname)?;
-        let methods = class.get_methods();
-        if slot < methods.len() {
-            Ok(methods[slot].get_descriptor().to_string())
-        } else {
-            Err(eyre!("Method slot {} out of range for {}", slot, classname))
-        }
-    }
-
     pub fn get_method_is_native(
         &mut self,
         classname: &str,

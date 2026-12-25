@@ -20,8 +20,13 @@ impl JavaThread {
     let holder = &raw const *vm!(self, class_loader).get(classname)?;
     // SAFETY: classes stay as long as the VM.
     let holder = unsafe { &*holder };
+    self.resolve_once(holder, index, |jt| jt.resolve_constant(classname, index))
+  }
+
+  /// Resolves a constant, unless that failed before with a LinkageError: then it is thrown again.
+  fn resolve_once<T>(&mut self, holder: &ClassFile, index: ju2, resolve: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
     if let Some(error) = self.saved_resolution_error(holder, index)? { return Err(error); }
-    let resolved = self.resolve_constant(classname, index);
+    let resolved = resolve(self);
     if let Err(e) = &resolved {
       if e.downcast_ref::<errors::PendingException>().is_some() {
         let thrown = self.report_to_exception(e).0;
@@ -131,7 +136,7 @@ impl JavaThread {
       // A condy static argument is passed as its resolved value, boxed for a
       // primitive type (ConstantPool::copy_bootstrap_arguments_at, box=true).
       CpInfoInfoEnum::Dynamic(_) => {
-        Ok(types::Slot::obj_ref(self.resolve_dynamic_constant_oop(classname, index)?))
+        Ok(types::Slot::obj_ref(self.link_dynamic_constant(classname, index)?))
       }
       _ => Err(eyre!(errors::InternalError::General(format!(
         "Bootstrap argument not supported: {}",
@@ -234,7 +239,16 @@ impl JavaThread {
       .resolved_references.get(cp_index as usize).and_then(|c| c.get()) {
       return Ok(cached);
     }
+    let holder = self.class_named(classname)?;
+    self.resolve_once(holder, cp_index, |jt| jt.link_dynamic_constant(classname, cp_index))
+  }
 
+  /// SystemDictionary::invoke_bootstrap_method for a constant, which is recorded.
+  fn link_dynamic_constant(&mut self, classname: &str, cp_index: ju2) -> Result<ju4> {
+    if let Some(&cached) = vm!(self, class_loader).get(classname)?
+      .resolved_references.get(cp_index as usize).and_then(|c| c.get()) {
+      return Ok(cached);
+    }
     let (bootstrap_method, name, descriptor) =
       vm!(self, class_loader).get(classname)?.resolve_dynamic(cp_index)?;
     let value = self.bootstrap_arguments(classname, cp_index, bootstrap_method, &name, &descriptor).and_then(|arguments| {

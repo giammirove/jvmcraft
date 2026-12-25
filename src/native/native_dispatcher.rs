@@ -198,10 +198,12 @@ impl JavaThread {
     use crate::native::native_args::NativeEntry;
     if name != "registerNatives" {
       match class_name {
+        "java/lang/invoke/MethodHandle" if matches!(name, "invoke" | "invokeExact") =>
+          return NativeEntry::Native(Self::nat_methodhandle_invoke),
+        "java/lang/invoke/VarHandle" if crate::native::java::lang::invoke::varhandle::is_access_mode_method(name) =>
+          return NativeEntry::Native(Self::nat_varhandle_access_mode),
         "java/lang/invoke/MethodHandle" =>
           return NativeEntry::Intrinsic(Self::lookup_java_lang_invoke_methodhandle(class_name, name, type_str)),
-        "java/lang/invoke/VarHandle" =>
-          return NativeEntry::Intrinsic(Self::lookup_java_lang_invoke_varhandle(class_name, name, type_str)),
         _ => {}
       }
     }
@@ -693,8 +695,6 @@ impl JavaThread {
         "(Ljava/lang/String;)Ljava/lang/String;",
       ) => Self::nat_native_libraries_find_builtin_lib,
       // HotSpot: jvm.cpp JVM_GetClassContext — returns Class[] of caller stack
-      ("java/lang/SecurityManager", "getClassContext", "()[Ljava/lang/Class;") |
-      ("org/apache/logging/log4j/util/PrivateSecurityManagerStackTraceUtil$PrivateSecurityManager", "getClassContext", "()[Ljava/lang/Class;") => Self::nat_security_manager_get_class_context,
       // JNA native version/checksum — called during Native.<clinit> for debug logging
       // JNA natives — fallback implementations when libjnidispatch isn't loaded.
       // These match the values the real native library would return.
@@ -1530,24 +1530,6 @@ impl JavaThread {
     self.exec_native_find_builtin_lib(args)
   }
 
-  /// `("java/lang/SecurityManager", "getClassContext", "()[Ljava/lang/Class;") | ("org/apache/logging/log4j/util/PrivateSecurityManagerStackTraceUtil$PrivateSecurityManager", "getClassContext", "()[Ljava/lang/Class;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_security_manager_get_class_context(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv();
-    let mut classes: Vec<types::Slot> = vec![];
-    let frame_classes: Vec<String> = self.java_vframes().skip(1).take(10)
-      .map(|f| f.class_name().to_string())
-      .collect();
-    for cn in frame_classes {
-      if let Ok(cls) = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &cn) {
-        classes.push(types::Slot::obj_ref(cls));
-      }
-    }
-    let len = classes.len();
-    let arr = vm!(self, heap).alloc_array("java/lang/Class", classes, len)?;
-    Ok(types::Slot::obj_ref(arr))
-  }
-
   /// `("com/sun/jna/Native", "getNativeVersion", "()Ljava/lang/String;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_native_get_native_version(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -2183,7 +2165,7 @@ impl JavaThread {
   /// `( "jdk/internal/reflect/DirectMethodHandleAccessor$NativeAccessor", "invoke0", "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", )`
   #[allow(unused_variables, unreachable_code)]
   fn nat_direct_method_handle_accessor_native_accessor_invoke0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_invoke0(args)
+    self.reflection_invoke_method(args.params[0].as_ref(), args.params[1].as_ref(), args.params[2].as_ref())
   }
 
   /// `("sun/nio/ch/FileKey", "initIDs", "()V") | // Linux FileDispatcherImpl.c init0: caches a fieldID + probes statx — // both irrelevant here (fields by name; no statx use). ("sun/nio/ch/FileDispatcherImpl", "init0", "()V") | // Linux LinuxNativeDispatcher.c init: caches UnixMountEntry fieldIDs. ("sun/nio/fs/LinuxNativeDispatcher", "init", "()V") | ("java/util/zip/Inflater", "initIDs", "()V") | ("java/util/zip/Deflater", "initIDs", "()V")`
@@ -2493,7 +2475,7 @@ impl JavaThread {
   /// `( "jdk/internal/reflect/DirectConstructorHandleAccessor$NativeAccessor", "newInstance0", "(Ljava/lang/reflect/Constructor;[Ljava/lang/Object;)Ljava/lang/Object;", )`
   #[allow(unused_variables, unreachable_code)]
   fn nat_direct_constructor_handle_accessor_native_accessor_new_instance0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_new_instance0(args)
+    self.reflection_invoke_constructor(args.params[0].as_ref(), args.params[1].as_ref())
   }
 
   /// `( "java/lang/Module", "defineModule0", "(Ljava/lang/Module;ZLjava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)V", )`
