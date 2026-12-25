@@ -284,7 +284,7 @@ impl<'a> Parser<'a> {
         let size = code.get_code_vec().len();
         let is_forced = callee.is_force_inline();
         if !is_forced && !self.should_inline(callee, holder, size) { return Err("too big"); }
-        if !is_forced && self.should_not_inline(callee, holder, size) { return Err("low call site frequency, never executed, or already compiled into a big method"); }
+        if let Some(reason) = self.should_not_inline(callee, holder, size).filter(|_| !is_forced) { return Err(reason); }
         if callee.is_accessor() { return Ok(()); }
         if size > MAX_TRIVIAL_SIZE && !is_forced {
             if self.g.nodes.len() > NODE_COUNT_INLINING_CUTOFF { return Err("NodeCountInliningCutoff"); }
@@ -315,16 +315,21 @@ impl<'a> Parser<'a> {
         if self.call_frequency() >= INLINE_FREQUENCY_RATIO || self.is_needed_by_escape_analysis(callee, holder) { return size <= FREQ_INLINE_SIZE; }
         size <= MAX_INLINE_SIZE && compiled_size(callee).is_none_or(|size| size <= INLINE_SMALL_CODE / 4)
     }
-    fn should_not_inline(&self, callee: &MethodInfo, holder: &ClassFile, size: usize) -> bool {
-        if compiled_size(callee).is_some_and(|size| size > INLINE_SMALL_CODE) { return true; }
+    /// Why not, if it shouldn't be.
+    fn should_not_inline(&self, callee: &MethodInfo, holder: &ClassFile, size: usize) -> Option<&'static str> {
+        // For WebAssembly a small one can have become big by all the receivers that are inlined in it. Its caller
+        // may know which one it is.
+        let can_grow = cfg!(target_family = "wasm") && size <= MAX_INLINE_SIZE;
+        if !can_grow && compiled_size(callee).is_some_and(|size| size > INLINE_SMALL_CODE) { return Some("already compiled into a big method"); }
         // What throws is rarely worth it.
         let outermost = self.callers.first().map(|c| &c.scope);
-        if outermost.is_some_and(|root| self.is_throwable(holder) && !self.is_throwable(root.pool.holder)) { return true; }
-        if size <= MAX_TRIVIAL_SIZE { return false; }
+        if outermost.is_some_and(|root| self.is_throwable(holder) && !self.is_throwable(root.pool.holder)) { return Some("exception method"); }
+        if size <= MAX_TRIVIAL_SIZE { return None; }
         // Without profiles there is nothing to go by (!UseInterpreter).
-        if !Options::get().tiered { return false; }
-        if !was_executed(callee) { return true; }
-        !self.is_needed_by_escape_analysis(callee, holder) && self.call_frequency() < MIN_INLINE_FREQUENCY_RATIO
+        if !Options::get().tiered { return None; }
+        if !was_executed(callee) { return Some("never executed"); }
+        let is_rare = !self.is_needed_by_escape_analysis(callee, holder) && self.call_frequency() < MIN_INLINE_FREQUENCY_RATIO;
+        is_rare.then_some("low call site frequency")
     }
     fn is_not_reached(&self, callee: &MethodInfo) -> bool {
         if !Options::get().tiered { return false; }
