@@ -9,7 +9,7 @@ create a world, join, dig and build. Other programs may run too, but what Minecr
 It has a threaded interpreter, ports of HotSpot's C1 and C2 compilers and a generational garbage
 collector, about 57,000 lines of Rust. The class library is that of OpenJDK 25.
 
-**1.2x the speed of HotSpot, with 29 % less peak memory** (geometric means of 98 tests, Linux x64,
+**1.2x the speed of HotSpot, with 30 % less peak memory** (geometric means of 98 tests, Linux x64,
 both with their compilers; [all results](https://giammirove.github.io/jvmcraft/), also
 [as Markdown](benchmarks/report/README.md)):
 
