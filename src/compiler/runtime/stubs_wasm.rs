@@ -360,9 +360,27 @@ pub(crate) unsafe extern "C" fn invocation_event(thread: *mut JavaThread, method
     policy::compiled_code_event(broker, broker.find_nmethod(code).expect("compiled code"), method, None);
 }
 
-/// SharedRuntime::drem and frem
-pub(crate) extern "C" fn drem(x: f64, y: f64) -> f64 { x % y }
-pub(crate) extern "C" fn frem(x: f32, y: f32) -> f32 { x % y }
+/// SharedRuntime::drem. The library's function divides bit by bit. One division is enough if the quotient is exact, as in
+/// StubGenerator::generate_libmFmod, but without fused operations: with Dekker's product.
+pub(crate) extern "C" fn drem(x: f64, y: f64) -> f64 {
+    const MOST: f64 = (1u64 << 52) as f64;
+    // Nothing overflows between them, and no digits are lost.
+    const RANGE: std::ops::RangeInclusive<f64> = 1e-200..=1e200;
+    let (a, b) = (x.abs(), y.abs());
+    if a < b { return x; }
+    let quotient = (a / b).trunc();
+    if !RANGE.contains(&a) || !RANGE.contains(&b) || quotient >= MOST { return x % y; }
+    // Of two halves with 26 bits.
+    let split = |v: f64| { let t = v * 134_217_729.0; let high = t - (t - v); (high, v - high) };
+    let product = quotient * b;
+    let ((q1, q2), (b1, b2)) = (split(quotient), split(b));
+    let error = ((q1 * b1 - product) + q1 * b2 + q2 * b1) + q2 * b2;
+    let rest = (a - product) - error;
+    // The division can have rounded up.
+    (if rest < 0.0 { rest + b } else { rest }).copysign(x)
+}
+/// What is left of floats is one, too.
+pub(crate) extern "C" fn frem(x: f32, y: f32) -> f32 { drem(x as f64, y as f64) as f32 }
 
 /// The upper half of the product.
 pub(crate) extern "C" fn multiply_high(x: i64, y: i64) -> i64 { ((x as i128 * y as i128) >> 64) as i64 }
