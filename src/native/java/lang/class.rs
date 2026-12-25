@@ -523,7 +523,8 @@ impl JavaThread {
 
   fn exec_native_get_declaring_class0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let Some(class) = self.instance_class_of(args.recv().as_ref())? else { return Ok(types::Slot::NULL) };
-    Ok(self.declaring_class(class)?.map_or(types::Slot::NULL, |outer| types::Slot::obj_ref(outer.java_mirror())))
+    let Some(outer) = self.declaring_class(class)? else { return Ok(types::Slot::NULL) };
+    self.mirror_of(outer).map(types::Slot::obj_ref)
   }
 
   /// JVM_GetDeclaredClasses
@@ -532,7 +533,7 @@ impl JavaThread {
       Some(class) => self.declared_classes(class)?,
       None => vec![],
     };
-    let mirrors: Vec<_> = members.iter().map(|member| types::Slot::obj_ref(member.java_mirror())).collect();
+    let mirrors = members.iter().map(|member| self.mirror_of(member).map(types::Slot::obj_ref)).collect::<Result<Vec<_>>>()?;
     let len = mirrors.len();
     vm!(self, heap).alloc_array("Ljava/lang/Class;", mirrors, len).map(types::Slot::obj_ref)
   }
@@ -561,13 +562,14 @@ impl JavaThread {
 
   /// JVM_GetNestHost
   fn exec_native_get_nest_host0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    Ok(types::Slot::obj_ref(self.nest_host_of(args.recv().as_ref())?.java_mirror()))
+    let host = self.nest_host_of(args.recv().as_ref())?;
+    self.mirror_of(host).map(types::Slot::obj_ref)
   }
 
   /// JVM_GetNestMembers
   fn exec_native_get_nest_members0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let members = self.nest_members(args.recv().as_ref())?;
-    let mirrors: Vec<_> = members.iter().map(|member| types::Slot::obj_ref(member.java_mirror())).collect();
+    let mirrors = members.iter().map(|member| self.mirror_of(member).map(types::Slot::obj_ref)).collect::<Result<Vec<_>>>()?;
     let len = mirrors.len();
     vm!(self, heap).alloc_array("Ljava/lang/Class;", mirrors, len).map(types::Slot::obj_ref)
   }

@@ -143,6 +143,7 @@ java_tests! { returns_1:
 }
 
 java_tests! { same_as_hotspot:
+    TestDeclaredClasses { testUnusedInnerClasses }
     TestStringSpecific {
         testSpecificIndices testOnlyTwoStrings
     }
