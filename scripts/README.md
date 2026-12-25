@@ -6,6 +6,7 @@ You rarely need to start these yourself: the targets of the [Makefile](../Makefi
 | Script | What it does |
 |---|---|
 | `setup-jdk.sh` | downloads JDK 25 and extracts its classes |
+| `setup-web.sh` | Emscripten and what else the build for a browser needs, about 2 GB (`make web`) |
 | `setup-tests.sh` | makes everything the tests need, but for Minecraft |
 | `setup-jdk-tests.sh` | the tests of OpenJDK, and Mauve |
 | `setup-jni-tests.sh` | the native libraries of the JNI tests |

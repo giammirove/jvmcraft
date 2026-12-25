@@ -1,10 +1,10 @@
 name: Pages
 
-# The benchmark report as a website, and the last coverage report of main in coverage/. Needs Settings > Pages > Source: GitHub Actions.
+# The website: the benchmark report, Minecraft in the browser in play/, and the last coverage report of main in coverage/. Needs Settings > Pages > Source: GitHub Actions.
 on:
   push:
     branches: [main]
-    paths: ["benchmarks/report/**", ".github/workflows/pages.yml"]
+    paths: ["benchmarks/report/**", "src/**", "web/**", "scripts/setup-web.sh", "Cargo.lock", ".github/workflows/pages.yml"]
   workflow_run:
     workflows: [Coverage]
     types: [completed]
@@ -31,6 +31,23 @@ jobs:
         with:
           ref: main
       - run: cp -r benchmarks/report site
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            runtime/openjdk-25
+            runtime/java_modules-25
+          key: jdk-${{ runner.os }}-${{ hashFiles('scripts/setup-jdk.sh') }}
+      - id: web
+        uses: actions/cache@v4
+        with:
+          path: runtime/web
+          key: web-${{ runner.os }}-${{ hashFiles('scripts/setup-web.sh') }}
+      - run: scripts/setup-jdk.sh 25
+      - if: steps.web.outputs.cache-hit != 'true'
+        run: sudo apt-get install -y ninja-build && scripts/setup-web.sh
+      - run: rustup component add rust-src
+      - run: web/build.sh site/play
       - name: Coverage
         run: |
           run=$(gh run list --workflow coverage.yml --branch main --status success --limit 1 --json databaseId --jq '.[].databaseId')

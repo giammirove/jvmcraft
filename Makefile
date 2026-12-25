@@ -9,7 +9,7 @@ JOBS  = 6
 export VM_OPTIONS
 
 .DEFAULT_GOAL := build
-.PHONY: help build run minecraft bench test mauve check lint fmt coverage show-coverage
+.PHONY: help build run minecraft web bench test mauve check lint fmt coverage show-coverage
 
 help: ## this list
 	@sed -n 's/^\([a-z-]*\):.*## /\1\t/p' $(MAKEFILE_LIST) | expand -t 16
@@ -22,6 +22,13 @@ run: build | $(JMODS) ## a Java program, with ARGS="..." as for java
 
 minecraft: ## the Minecraft server, in local/minecraft/server; ARGS="-Xmx4g" for more memory
 	./run_minecraft.sh $(ARGS)
+
+web: | $(JMODS) runtime/web/done ## the page that runs Minecraft in a browser, in target/web, at http://localhost:8000
+	web/build.sh target/web
+	python3 -m http.server -b 127.0.0.1 -d target/web 8000
+
+runtime/web/done:
+	scripts/setup-web.sh
 
 bench: build | $(JMODS) ## the benchmarks, against HotSpot, with a report in benchmarks/report: ARGS=--help
 	benchmarks/bench.py $(ARGS)

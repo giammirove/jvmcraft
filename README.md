@@ -62,6 +62,16 @@ In [Prism Launcher](https://prismlauncher.org/) (others have the same setting):
 Keep this folder where it is: the program reads the class library from `runtime/`. To go back to your Java,
 untick the box. Save a copy of worlds that matter to you.
 
+### In the browser
+
+The JVM also runs as WebAssembly: **[play here](https://giammirove.github.io/jvmcraft/play/)**, with Chrome on a computer.
+Install Minecraft 26.4.1 with your launcher and start it once, then show the page the launcher's folder. The files and your
+worlds stay in the browser, also for the next visit. Multiplayer doesn't work there.
+
+```bash
+make web              # the same page on your computer; it needs cmake and ninja, and downloads 2 GB of tools
+```
+
 ## Benchmarks
 
 ```bash

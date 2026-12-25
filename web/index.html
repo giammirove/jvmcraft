@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>JVMCraft</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 14px system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; image-rendering: pixelated; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.5em; }
+  h1 { font-weight: 600; margin: 0; }
+  button, #choose label { font: inherit; font-size: 1.3em; padding: .6em 2em; border: 0; border-radius: 6px; background: #4a8f3c; color: #fff; cursor: pointer; }
+  #choose { text-align: center; max-width: 36em; padding: 0 1em; } #choose label { display: inline-block; } #choose label:has(:disabled) { background: #444; }
+  #choose input { position: absolute; opacity: 0; width: 1px; } #choose label:focus-within { outline: 2px solid #fff; }
+  code { color: #fff; } a { color: #8bc; } footer { position: fixed; bottom: 1em; font-size: 12px; color: #999; text-align: center; }
+  button:disabled { background: #444; cursor: default; }
+  #log { position: fixed; left: 0; right: 0; bottom: 0; max-height: 40vh; overflow: auto; margin: 0; padding: .6em; background: #000a; font: 12px ui-monospace, monospace; white-space: pre-wrap; pointer-events: none; }
+  [hidden] { display: none !important; }
+</style>
+<canvas id="canvas" tabindex="0"></canvas>
+<div id="start">
+  <h1>JVMCraft</h1>
+  <div id="choose" hidden>
+    <p>Minecraft 26.4.1 in Chrome, on a Java VM made of Rust. It takes the game from your launcher: install that version
+      and start it once, then choose the launcher's folder. The files stay on this computer, as do your worlds.</p>
+    <label>Choose the folder<input type="file" id="folder" webkitdirectory></label>
+    <p>Prism Launcher: <b>Folders &rarr; Launcher Root</b> shows where it is.<br>
+      Minecraft Launcher: <code>%APPDATA%\.minecraft</code>, <code>~/.minecraft</code> or <code>~/Library/Application Support/minecraft</code></p>
+  </div>
+  <button id="play" hidden>Play</button>
+  <div id="status"></div>
+  <footer>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.<br>
+    <a href="https://github.com/giammirove/jvmcraft">Source</a> &middot; <a href="licenses.txt">Licenses</a> &middot;
+    with the class library of <a href="https://github.com/openjdk/jdk25u">OpenJDK 25</a> (GPL 2 with Classpath Exception)</footer>
+</div>
+<pre id="log" hidden></pre>
+<script src="game.js"></script>
+<script src="page.js"></script>
+</html>
