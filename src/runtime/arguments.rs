@@ -32,7 +32,33 @@ impl Refusal {
 
 /// What a flag is set to, by its type in HotSpot.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum FlagValue { Bool(bool), Intx(u32), Size(usize), Text(Option<String>), List(Vec<String>) }
+pub(crate) enum FlagValue { Bool(bool), Intx(u32), Size(usize), Double(f64), Text(Option<String>), List(Vec<String>) }
+
+impl FlagValue {
+  fn kind(&self) -> &'static str {
+    match self {
+      FlagValue::Bool(_) => "bool",
+      FlagValue::Intx(_) => "intx",
+      FlagValue::Size(_) => "size_t",
+      FlagValue::Double(_) => "double",
+      FlagValue::Text(_) => "ccstr",
+      FlagValue::List(_) => "ccstrlist",
+    }
+  }
+}
+
+impl std::fmt::Display for FlagValue {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      FlagValue::Bool(value) => write!(f, "{value}"),
+      FlagValue::Intx(value) => write!(f, "{value}"),
+      FlagValue::Size(value) => write!(f, "{value}"),
+      FlagValue::Double(value) => write!(f, "{value:.6}"),
+      FlagValue::Text(value) => f.write_str(value.as_deref().unwrap_or_default()),
+      FlagValue::List(value) => f.write_str(&value.join("\n")),
+    }
+  }
+}
 
 /// A flag's type.
 trait Value {
@@ -55,6 +81,14 @@ impl Value for u32 {
   fn get(&self) -> FlagValue { FlagValue::Intx(*self) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     *self = parse_memory_size(text).and_then(|n| u32::try_from(n).ok()).ok_or_else(String::new)?;
+    Ok(())
+  }
+}
+
+impl Value for f64 {
+  fn get(&self) -> FlagValue { FlagValue::Double(*self) }
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = text.parse().ok().filter(|n: &f64| n.is_finite()).ok_or_else(String::new)?;
     Ok(())
   }
 }
@@ -113,8 +147,10 @@ macro_rules! flags {
         match name {
           $(stringify!($name) => {
             self.$name.set(name, text)?;
-            $(if !($low..=$high).contains(&self.$name) {
-              return Err(format!("intx {name}={} is outside the allowed range [ {} ... {} ]\n", self.$name, $low, $high));
+            $(let (low, high): ($type, $type) = ($low, $high);
+            if !(low..=high).contains(&self.$name) {
+              let value = self.$name.get();
+              return Err(format!("{} {name}={value} is outside the allowed range [ {} ... {} ]\n", value.kind(), low.get(), high.get()));
             })?
             Ok(())
           })*
@@ -160,6 +196,12 @@ flags! {
   MaxHeapSize: Option<usize> = None;
   /// -Xms
   InitialHeapSize: Option<usize> = None;
+  /// The memory that the sizes of the heap are chosen by, and how much of it they get.
+  MaxRAM: Option<usize> = None;
+  MaxRAMPercentage: f64 = 25.0, 0.0..=100.0;
+  /// The maximum where there is little memory.
+  MinRAMPercentage: f64 = 50.0, 0.0..=100.0;
+  InitialRAMPercentage: f64 = 1.5625, 0.0..=100.0;
   /// A young collection at every safepoint poll.
   ScavengeALot: bool = false;
   /// A full one.
@@ -265,10 +307,13 @@ pub(crate) fn arguments() -> &'static Arguments {
 
 pub(crate) fn flags() -> &'static Flags { &arguments().flags }
 
+/// !FLAG_IS_DEFAULT
+pub(crate) fn is_given(flag: &str) -> bool { arguments().given.iter().any(|name| name == flag) }
+
 /// The flags as they are used: with what the VM chose itself.
 pub(crate) fn final_flags() -> Flags {
   let max = super::gc::gc_threshold();
-  Flags { MaxHeapSize: Some(max), InitialHeapSize: Some(super::gc::initial_heap_size(max)), ..flags().clone() }
+  Flags { MaxHeapSize: Some(max), InitialHeapSize: Some(super::gc::initial_heap_size(max)), MaxRAM: Some(super::gc::ergo_phys_mem()), ..flags().clone() }
 }
 
 /// JVMFlag::printFlags for -XX:+PrintFlagsFinal
@@ -278,7 +323,7 @@ pub(crate) fn print_final_flags() -> std::io::Result<()> {
   if !flags.PrintFlagsFinal { return Ok(()); }
   let mut names = Flags::NAMES.to_vec();
   names.sort_unstable();
-  let lines: String = names.into_iter().map(|name| describe_flag(name, &flags.get(name).expect("it is a flag"), arguments().given.iter().any(|g| g == name))).collect();
+  let lines: String = names.into_iter().map(|name| describe_flag(name, &flags.get(name).expect("it is a flag"), is_given(name))).collect();
   let text = format!("[Global flags]\n{lines}");
   if flags.DisplayVMOutput { print!("{text}"); }
   if !flags.LogVMOutput { return Ok(()); }
@@ -290,13 +335,7 @@ pub(crate) fn print_final_flags() -> std::io::Result<()> {
 
 /// JVMFlag::print_on
 fn describe_flag(name: &str, value: &FlagValue, is_given: bool) -> String {
-  let (kind, value) = match value {
-    FlagValue::Bool(value) => ("bool", value.to_string()),
-    FlagValue::Intx(value) => ("intx", value.to_string()),
-    FlagValue::Size(value) => ("size_t", value.to_string()),
-    FlagValue::Text(value) => ("ccstr", value.clone().unwrap_or_default()),
-    FlagValue::List(value) => ("ccstrlist", value.join(&format!("\n          {name:<39} += "))),
-  };
+  let (kind, value) = (value.kind(), value.to_string().replace('\n', &format!("\n          {name:<39} += ")));
   let origin = if is_given { "command line" } else { "default" };
   format!("{kind:>9} {name:<39}  = {value:<30} {:>20} {{{origin}}}\n", "{product}")
 }
@@ -685,6 +724,8 @@ mod tests {
     assert_eq!(refusal("-XX:Inline=3 A"), "Missing +/- setting for VM option 'Inline=3'");
     assert_eq!(refusal("-XX:-Inline=3 A"), "Improperly specified VM option 'Inline=3'");
     assert_eq!(refusal("-XX:+MaxHeapSize A"), "Unexpected +/- setting in VM option 'MaxHeapSize'");
+    assert_eq!(refusal("-XX:MaxRAMPercentage=101 A"), "double MaxRAMPercentage=101.000000 is outside the allowed range [ 0.000000 ... 100.000000 ]");
+    assert_eq!(refusal("-XX:MaxRAMPercentage=12x A"), "Improperly specified VM option 'MaxRAMPercentage=12x'");
     assert_eq!(refusal("-XX:TieredStopAtLevel=9 A"), "intx TieredStopAtLevel=9 is outside the allowed range [ 0 ... 4 ]");
     assert_eq!(refusal("-Xmxfoo A"), "Invalid maximum heap size: -Xmxfoo");
     assert_eq!(refusal("-Xms4g -Xmx1g A"), "Error occurred during initialization of VM");

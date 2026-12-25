@@ -1,7 +1,7 @@
 //! Heap sizing ergonomics and the shared state of the garbage collector. The
 //! collector itself is in `copygc`, driven by `Heap::collect`.
 
-use super::arguments::flags;
+use super::arguments::{flags, is_given};
 
 const M: usize = 1024 * 1024;
 const G: usize = 1024 * M;
@@ -18,11 +18,15 @@ fn physical_memory() -> usize {
     pages as usize * page as usize
 }
 
-/// The memory heap ergonomics size against: MIN2(os::physical_memory(), MaxRAM)
-/// with MaxRAM's x86_64 default of 128 GB (Arguments::set_heap_size).
-fn ergo_phys_mem() -> usize {
-    physical_memory().min(128usize.saturating_mul(G))
+/// The memory heap ergonomics size against (Arguments::set_heap_size): MaxRAM, or all there is,
+/// but at most MaxRAM's x86_64 default of 128 GB unless a percentage is given.
+pub(crate) fn ergo_phys_mem() -> usize {
+    if let Some(size) = flags().MaxRAM { return size; }
+    let has_percentage = ["MaxRAMPercentage", "MinRAMPercentage", "InitialRAMPercentage"].into_iter().any(is_given);
+    physical_memory().min(if has_percentage { usize::MAX } else { 128usize.saturating_mul(G) })
 }
+
+fn percentage_of(size: usize, percentage: f64) -> usize { (size as f64 * percentage / 100.0) as usize }
 
 /// HotSpot's default MaxHeapSize flag value, ScaleForWordSize(96*M) on LP64.
 const DEFAULT_MAX_HEAP_SIZE: usize = 96 * M * 13 / 10;
@@ -54,11 +58,11 @@ pub fn gc_threshold() -> usize {
         // share the address range of compressed references.
         if cfg!(test) { return 512 * M; }
         let phys = ergo_phys_mem();
-        let reasonable_min = phys / 2;
+        let reasonable_min = percentage_of(phys, flags().MinRAMPercentage);
         let reasonable_max = if reasonable_min < DEFAULT_MAX_HEAP_SIZE {
             reasonable_min
         } else {
-            (phys / 4).max(DEFAULT_MAX_HEAP_SIZE)
+            percentage_of(phys, flags().MaxRAMPercentage).max(DEFAULT_MAX_HEAP_SIZE)
         };
         reasonable_max.max(flags().InitialHeapSize.unwrap_or(0)).min(MAX_COMPRESSED_HEAP)
     })
@@ -70,7 +74,7 @@ pub fn gc_threshold() -> usize {
 pub(crate) fn initial_heap_size(max: usize) -> usize {
     let want = flags().InitialHeapSize.unwrap_or_else(|| {
             let reasonable_minimum = 5 * M * 13 / 10;
-            ((ergo_phys_mem() as f64 * 1.5625 / 100.0) as usize).max(reasonable_minimum)
+            percentage_of(ergo_phys_mem(), flags().InitialRAMPercentage).max(reasonable_minimum)
         });
     want.min(max)
 }
