@@ -170,6 +170,8 @@ flags! {
   TieredStopAtLevel: u32 = 4, 0..=4;
   /// How often a method branches back in the interpreter before a loop is replaced by compiled code.
   Tier3BackEdgeThreshold: u32 = 60000;
+  /// How many calls and jumps back make a method hot, relative to the usual; 0: as -Xint.
+  CompileThresholdScaling: f64 = 1.0, 0.0..=1.7976931348623157e308;
   Inline: bool = true;
   UseC1Optimizations: bool = true;
   /// Of the commands there are `exclude` and `compileonly`.
@@ -218,6 +220,13 @@ flags! {
   /// What the stack of a thread must have left for the VM and native code when compiled code calls
   /// a method, in pages of 4 KB.
   StackShadowPages: u32 = 20, 10..=50;
+  /// -Xss, in KB; 0: what the system has for the first thread.
+  ThreadStackSize: u32 = 1024, 0..=1048576;
+  /// -Xrs: signals do what they do in any program, instead of running shutdown hooks.
+  ReduceSignalUsage: bool = false;
+  /// When the class library gets the arguments of a bootstrap method itself. 0: never, 1: if the
+  /// method takes a BootstrapCallInfo or arguments depend on each other, 2: if not all are resolved, 3: always.
+  UseBootstrapCallInfo: u32 = 1, 0..=3;
   /// Strings of Latin-1 characters have one byte for each.
   CompactStrings: bool = true;
   /// There are none.
@@ -262,6 +271,9 @@ pub(crate) struct Arguments {
   /// --patch-module: modules, and where their classes are looked for first.
   patches: Vec<(String, String)>,
   pub(crate) assertions: super::java_assertions::JavaAssertions,
+  pub(crate) enable_preview: bool,
+  /// --finalization
+  pub(crate) finalization: bool,
   /// -Xlog:gc
   pub(crate) log_gc: bool,
   /// -Xlog:all=LEVEL
@@ -273,6 +285,7 @@ impl Default for Arguments {
     Arguments {
       flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
       given: vec![], options: vec![], boot_class_path_append: String::new(), patches: vec![], assertions: Default::default(),
+      enable_preview: false, finalization: true,
       log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
     }
   }
@@ -342,6 +355,8 @@ impl Arguments {
     arguments.add_from("JAVA_TOOL_OPTIONS")?;
     for option in &options { arguments.add(option)?; }
     arguments.add_from("_JAVA_OPTIONS")?;
+    // CompilerConfig::is_interpreter_only
+    if arguments.flags.CompileThresholdScaling == 0.0 { arguments.set_mode(Mode::Interpreted); }
     if let (Some(initial), Some(max)) = (arguments.flags.InitialHeapSize, arguments.flags.MaxHeapSize) {
       if initial > max { return Err(Refusal::initialization("Initial heap size set to a larger value than the maximum heap size")); }
     }
@@ -356,10 +371,18 @@ impl Arguments {
       .iter().try_for_each(|option| self.add(option))
   }
 
-  /// Arguments::parse_each_vm_init_arg
   /// Arguments::jvm_args_array
   pub(crate) fn options(&self) -> &[String] { &self.options }
 
+  /// Arguments::parse_xss, in KB
+  fn thread_stack_size(option: &str, size: &str) -> Result<u32, Refusal> {
+    let refuse = |why: &str| Refusal::invalid(format!("Invalid thread stack size: {option}{why}"));
+    let size = parse_memory_size(size).ok_or_else(|| refuse(""))?;
+    if size > 1 << 30 { return Err(refuse("\nThe specified size exceeds the maximum representable size.")); }
+    Ok(size.div_ceil(1024) as u32)
+  }
+
+  /// Arguments::parse_each_vm_init_arg
   fn add(&mut self, option: &str) -> Result<(), Refusal> {
     if !option.starts_with("-Djava.class.path") && !option.starts_with("-Dsun.java.command") { self.options.push(option.to_owned()); }
     if let Some(flag) = option.strip_prefix("-XX:") { return self.set_flag(flag); }
@@ -370,7 +393,7 @@ impl Arguments {
       if let Some(rest) = name.strip_prefix("jdk.module.") {
         let is_internal = |property: &str| rest.strip_prefix(property).is_some_and(|after| after.is_empty() || after.starts_with('.'));
         if ["addexports", "addreads", "addopens", "patch", "addmods", "limitmods", "path", "upgrade.path", "enable.native.access"].into_iter().any(is_internal) {
-          eprintln!("OpenJDK 64-Bit Server VM warning: Ignoring system property options whose names match the '-Djdk.module.*'. names that are reserved for internal use.");
+          warning("Ignoring system property options whose names match the '-Djdk.module.*'. names that are reserved for internal use.");
           return Ok(());
         }
       }
@@ -383,7 +406,7 @@ impl Arguments {
       if let Some(value) = option.strip_prefix(prefix) { self.add_module_property(name, value); return Ok(()); }
     }
     // The last one counts.
-    for (prefix, name) in [("--limit-modules=", "limitmods"), ("--module-path=", "path"), ("--upgrade-module-path=", "upgrade.path")] {
+    for (prefix, name) in [("--limit-modules=", "limitmods"), ("--module-path=", "path"), ("--upgrade-module-path=", "upgrade.path"), ("--illegal-native-access=", "illegal.native.access")] {
       if let Some(value) = option.strip_prefix(prefix) {
         self.properties.push((format!("jdk.module.{name}"), value.to_owned()));
         return Ok(());
@@ -396,6 +419,11 @@ impl Arguments {
       "-Xint" => self.set_mode(Mode::Interpreted),
       "-Xmixed" => self.set_mode(Mode::Mixed),
       "-Xcomp" => self.set_mode(Mode::Compiled),
+      "-Xrs" => self.flags.ReduceSignalUsage = true,
+      "-Xdebug" => warning("Option -Xdebug was deprecated in JDK 22 and will likely be removed in a future release."),
+      "--enable-preview" => self.enable_preview = true,
+      "--finalization=enabled" => self.finalization = true,
+      "--finalization=disabled" => self.finalization = false,
       "-Xbatch" => self.flags.BackgroundCompilation = false,
       "-verbose:gc" => self.log_gc = true,
       "-ea" | "-enableassertions" => self.assertions.user_default = true,
@@ -406,6 +434,18 @@ impl Arguments {
         self.set_max_heap(heap_size(size, "maximum")?)?;
       } else if let Some(size) = option.strip_prefix("-Xms") {
         self.flags.InitialHeapSize = Some(heap_size(size, "initial")?);
+      } else if let Some(size) = option.strip_prefix("-Xss") {
+        self.flags.ThreadStackSize = Self::thread_stack_size(option, size)?;
+        self.given.push("ThreadStackSize".to_owned());
+      } else if let Some(value) = option.strip_prefix("--finalization=") {
+        return Err(Refusal::invalid(format!("Invalid finalization value '{value}', must be 'disabled' or 'enabled'.")));
+      } else if let Some(value) = option.strip_prefix("--sun-misc-unsafe-memory-access=") {
+        if !matches!(value, "allow" | "warn" | "debug" | "deny") {
+          return Err(Refusal::invalid(format!("Value specified to --sun-misc-unsafe-memory-access not recognized: '{value}'")));
+        }
+        self.properties.push(("sun.misc.unsafe.memory.access".to_owned(), value.to_owned()));
+      } else if option.starts_with("--illegal-access=") {
+        warning(&format!("Ignoring option {option}; support was removed in 17.0"));
       } else if let Some(path) = option.strip_prefix("-Xbootclasspath/a:") {
         // Arguments::append_sysclasspath
         if !self.boot_class_path_append.is_empty() { self.boot_class_path_append.push(':'); }
@@ -533,6 +573,8 @@ impl Arguments {
   }
 }
 
+pub(crate) fn warning(message: &str) { eprintln!("OpenJDK 64-Bit Server VM warning: {message}"); }
+
 /// parse_integer: decimal or hexadecimal, with a unit.
 fn parse_memory_size(text: &str) -> Option<usize> {
   let (digits, shift) = match text.as_bytes().last()? {
@@ -608,6 +650,12 @@ pub(crate) fn java_home() -> &'static str {
 pub(crate) fn modules() -> &'static str {
   static HOME: OnceLock<String> = OnceLock::new();
   HOME.get_or_init(|| find("JMODS", MODULES).to_string_lossy().into_owned())
+}
+
+/// JVM_CLASSFILE_MAJOR_VERSION of the class library.
+pub(crate) fn classfile_major_version() -> u16 {
+  static VERSION: OnceLock<u16> = OnceLock::new();
+  *VERSION.get_or_init(|| crate::native::native_impl::classfile_major_version_of(java_home()))
 }
 
 /// Whether the class library is there.

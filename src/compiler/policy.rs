@@ -286,6 +286,7 @@ enum Predicate { Call, Loop }
 impl Predicate {
     /// Whether so many calls and jumps back are enough to leave the level.
     fn apply_scaled(self, level: CompLevel, i: u32, b: u32, scale: f64) -> bool {
+        let scale = scale * Options::get().threshold_scaling;
         let (i, b) = (i as f64, b as f64);
         let calls = |calls: f64, least: f64, sum: f64| i >= calls * scale || (i >= least * scale && i + b >= sum * scale);
         match (self, level) {
@@ -403,11 +404,19 @@ pub(super) fn is_mature(method: &MethodInfo) -> bool {
     [Predicate::Call, Predicate::Loop].iter().any(|p| p.apply_scaled(CompLevel::FullProfile, i, b, PROFILE_MATURITY))
 }
 
+/// CompilerConfig::scaled_freq_log
+fn scaled_freq_log(freq_log: u32) -> u32 {
+    let scaled = f64::from(1u32 << freq_log) * Options::get().threshold_scaling;
+    // As many bits as the counters have.
+    if scaled < 1.0 { 0 } else { (scaled as u64).ilog2().min(31) }
+}
+
 /// CompilationPolicy::initialize
 pub(crate) fn initialize() {
     if Options::get().comp { INVOKE_MASK.store(0, Ordering::Relaxed); }
     // Ask often enough to notice a lower threshold.
-    let freq_log = Options::get().backedge_threshold.max(1).ilog2().min(TIER0_BACKEDGE_NOTIFY_FREQ_LOG);
+    let freq_log = scaled_freq_log(Options::get().backedge_threshold.max(1).ilog2().min(TIER0_BACKEDGE_NOTIFY_FREQ_LOG));
+    if !Options::get().comp { INVOKE_MASK.store(notify_mask(scaled_freq_log(TIER0_INVOKE_NOTIFY_FREQ_LOG)), Ordering::Relaxed); }
     BACKEDGE_MASK.store(notify_mask(freq_log), Ordering::Relaxed);
 }
 

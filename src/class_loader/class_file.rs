@@ -656,12 +656,8 @@ pub struct ClassFile {
   /// 0 = no thread is initializing. Used to detect recursive entry from the
   /// same thread (allowed by JLS §5.5; HotSpot handles via thread-state check).
   init_owner_tid: std::sync::atomic::AtomicU64,
-  /// Dynamic nest host (JVMS §5.4.4 / HotSpot InstanceKlass::_nest_host set from
-  /// ClassLoadInfo::dynamic_nest_host). Set only for classes defined at runtime
-  /// via Lookup.defineHiddenClass/defineClass with the NESTMATE option — such a
-  /// class has NO NestHost attribute but is a nestmate of its lookup class's
-  /// nest. When present, `nest_host_name()` returns this instead of self.
-  pub(crate) dynamic_nest_host: Option<String>,
+  /// InstanceKlass::_nest_host, once it is known. Hidden classes get it from their lookup class.
+  pub(crate) nest_host: std::sync::atomic::AtomicPtr<ClassFile>,
   /// Defined by Lookup.defineHiddenClass (HotSpot InstanceKlass::is_hidden).
   pub(crate) is_hidden_class: bool,
   // use to get field info given a index in the constan pool
@@ -955,31 +951,16 @@ impl ClassFile {
 
     let data: Vec<u8> = fs::read(file_path)?;
 
-    ClassFile::parse_from_bytes(&data)
+    ClassFile::parse_from_bytes(&data, None)
   }
 
-  pub fn parse_from_bytes(data: &[u8]) -> Result<Self> {
-    // A truncated stream can't even hold the fixed header (magic + minor/major
-    // + constant_pool_count = 10 bytes). HotSpot's ClassFileStream guards every
-    // read and throws ClassFormatError("Truncated class file") on underrun.
-    // Guard here so get_slice below can't panic on OOB (e.g.
-    // ClassLoader.defineClass(name, new byte[2], 0, 2)).
-    if data.len() < 10 {
-      return Err(eyre!("ClassFormatError: Truncated class file ({} bytes)", data.len()));
-    }
+  /// ClassFileParser::parse_stream. `name`: of the class that is asked for, if there is one.
+  pub(crate) fn parse_from_bytes(data: &[u8], name: Option<&str>) -> Result<Self> {
+    let name = name.unwrap_or("<Unknown>");
+    if data.len() < 10 { return Err(format_error("Truncated class file")); }
     let mut index = 0;
     let magic = ju4_from_bytes(get_slice(data, index, 4))?;
-
-    // JVMS §4.1: a valid class file begins with magic 0xCAFEBABE. HotSpot's
-    // ClassFileParser throws ClassFormatError("Incompatible magic value ...")
-    // before parsing anything else. Without this check, garbage bytes (e.g.
-    // ClassLoader.defineClass(name, new byte[37], 0, 37) — all zeros) parse into
-    // a bogus class instead of being rejected (Mauve ClassLoader.redefine's
-    // "defineClass with invalid parameter" check). The eyre error surfaces as a
-    // catchable Java error via report_to_exception.
-    if magic != 0xCAFEBABE {
-      return Err(eyre!("ClassFormatError: Incompatible magic value {} in class file", magic));
-    }
+    if magic != 0xCAFEBABE { return Err(format_error(format!("Incompatible magic value {magic} in class file {name}"))); }
 
     index += 4;
 
@@ -990,6 +971,8 @@ impl ClassFile {
     let major_version = ju2_from_bytes(get_slice(data, index, 2))?;
 
     index += 2;
+
+    check_version(name, major_version, minor_version)?;
 
     let (constant_pool, bytes_read) = constant_pool::ConstantPool::parse(&data[index..])?;
 
@@ -1062,7 +1045,7 @@ impl ClassFile {
       is_init: std::sync::atomic::AtomicBool::new(false),
       is_fully_init: std::sync::atomic::AtomicBool::new(false),
       init_owner_tid: std::sync::atomic::AtomicU64::new(0),
-      dynamic_nest_host: None,
+      nest_host: Default::default(),
       is_hidden_class: false,
       static_field_names,
       static_field_values,
@@ -1196,7 +1179,7 @@ impl ClassFile {
       is_init: std::sync::atomic::AtomicBool::new(false),
       is_fully_init: std::sync::atomic::AtomicBool::new(false),
       init_owner_tid: std::sync::atomic::AtomicU64::new(0),
-      dynamic_nest_host: None,
+      nest_host: Default::default(),
       is_hidden_class: false,
       static_field_names,
       static_field_values,
@@ -1478,6 +1461,7 @@ impl ClassFile {
   /// ClassFileParser::parse_methods and set_precomputed_flags: what `has_finalizer` becomes.
   pub(crate) fn needs_finalizer(&self, superclass: Option<&ClassFile>) -> bool {
     let own = self.methods.get_methods().iter().find(|m| m.get_name() == "finalize" && m.get_descriptor() == "()V");
+    if !crate::runtime::arguments::arguments().finalization { return false; }
     match own {
       Some(m) => m.get_code().is_none_or(|c| c.get_code_vec()[..] != [0xb1]),
       None => superclass.is_some_and(ClassFile::has_finalizer),
@@ -1907,30 +1891,32 @@ impl ClassFile {
   pub fn get_nest_members(&self) -> Option<&attributes::NestMembers> {
     self.attributes.get_nest_members()
   }
-
-  /// Nest-host class NAME (JVMS §5.4.4 / HotSpot InstanceKlass::nest_host).
-  /// If this class has a NestHost attribute, resolve its Class_info to a name;
-  /// otherwise the class is its OWN nest host (a class with no nest attributes
-  /// forms a singleton nest). Returns the binary/internal name.
-  ///
-  /// Callers must compare nest hosts by NAME, not by raw CP index: the
-  /// host_class_index is an index into THIS class's constant pool, so two
-  /// different classes' indices are not comparable, and a missing NestHost must
-  /// map to the class itself — not to a shared sentinel (else every
-  /// attribute-less class would appear to share one nest → private access
-  /// wrongly granted between unrelated classes).
-  pub fn nest_host_name(&self) -> String {
-    // A runtime-defined NESTMATE class (hidden/lambda proxy) carries its nest
-    // host dynamically — it has no NestHost attribute but belongs to its lookup
-    // class's nest (HotSpot ClassLoadInfo::dynamic_nest_host). Prefer it.
-    if let Some(h) = &self.dynamic_nest_host {
-      return h.clone();
-    }
-    match self.attributes.get_nest_host() {
-      Some(nh) => self
-        .resolve_class_name(nh.get_host_class_index())
-        .unwrap_or_else(|_| self.get_name().to_string()),
-      None => self.get_name().to_string(),
-    }
-  }
 }
+
+pub(crate) fn format_error(message: impl Into<String>) -> color_eyre::Report {
+  crate::runtime::errors::JavaError { class: "java/lang/ClassFormatError", message: message.into() }.into()
+}
+
+/// ClassFileParser::verify_class_version
+fn check_version(name: &str, major: ju2, minor: ju2) -> Result<()> {
+  const MIN_SUPPORTED: ju2 = 45;
+  const JAVA_12: ju2 = 56;
+  const PREVIEW: ju2 = 65535;
+  let latest = crate::runtime::arguments::classfile_major_version();
+  let version = format!("(class file version {major}.{minor})");
+  let refuse = |message: String| Err(crate::runtime::errors::JavaError { class: "java/lang/UnsupportedClassVersionError", message }.into());
+  if major < MIN_SUPPORTED { return refuse(format!("{name} {version} was compiled with an invalid major version")); }
+  if major > latest {
+    return refuse(format!("{name} has been compiled by a more recent version of the Java Runtime {version}, this version of the Java Runtime only recognizes class file versions up to {latest}.0"));
+  }
+  if major < JAVA_12 || minor == 0 { return Ok(()); }
+  if minor != PREVIEW { return refuse(format!("{name} {version} was compiled with an invalid non-zero minor version")); }
+  if major != latest {
+    return refuse(format!("{name} {version} was compiled with preview features that are unsupported. This version of the Java Runtime only recognizes preview features for class file version {latest}.{PREVIEW}"));
+  }
+  if !crate::runtime::arguments::arguments().enable_preview {
+    return refuse(format!("Preview features are not enabled for {name} {version}. Try running with '--enable-preview'"));
+  }
+  Ok(())
+}
+

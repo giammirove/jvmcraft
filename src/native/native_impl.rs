@@ -15,10 +15,6 @@ use std::{
   path::Path,
 };
 
-/// Of all threads but the main one. HotSpot has 1 MB (-Xss); the deepest chains of calls in Minecraft need 1.5 MB.
-/// Much larger ones slow down starting many threads on macOS, whose kernel maps them under one lock.
-pub(crate) const STACK_SIZE: usize = 2 * 1024 * 1024;
-
 impl JavaThread {
   pub(crate) fn exec_native_platform_properties(&mut self) -> Result<types::Slot> {
     // SystemProps$Raw.platformProperties() returns a String[FIXED_LENGTH]
@@ -503,38 +499,6 @@ impl JavaThread {
     Ok(types::Slot::obj_ref(cloned_ref))
   }
 
-  pub(crate) fn exec_native_find_signal0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let signal_str = self.java_string_value(args.params[0].as_ref())?;
-
-    let signal_num = match signal_str.as_str() {
-      "HUP" => 1,
-      "INT" => 2,
-      "QUIT" => 3,
-      "ILL" => 4,
-      "ABRT" => 6,
-      "FPE" => 8,
-      "KILL" => 9,
-      "SEGV" => 11,
-      "PIPE" => 13,
-      "ALRM" => 14,
-      "TERM" => 15,
-      _ => -1,
-    };
-
-    Ok(types::Slot::int(signal_num))
-  }
-
-  pub(crate) fn exec_native_handle0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    warn!("Handle0 not implemented yet");
-
-    let _handler_addr = args.params[1].as_long();
-
-    let _sig = args.params[0].as_int();
-
-    // return old signal handler's address -> 0 for now
-    Ok(types::Slot::long(0))
-  }
-
   pub(crate) fn exec_native_current_thread(&mut self) -> Result<types::Slot> {
     let thread_obj = self.get_current_thread_obj();
 
@@ -629,7 +593,9 @@ impl JavaThread {
     }
     // Blocked, for a collection, until its closure runs: that of a deferred thread only does
     // after bootstrap.
-    let mut new_thread = crate::runtime::jvm::RegisteredThread::register(&self.vm, thread_ref);
+    let holder = vm!(self, heap).get_obj_view(thread_ref)?.get_field("holder")?.as_ref();
+    let stack_size = vm!(self, heap).get_obj_view(holder)?.get_field("stackSize")?.as_long().max(0) as usize;
+    let mut new_thread = crate::runtime::jvm::RegisteredThread::register(&self.vm, thread_ref, stack_size);
     // Thread.isAlive()
     new_thread.set_eetop(1)?;
 
@@ -719,9 +685,17 @@ impl JavaThread {
         if name_ref == 0 { return None; }
         vm!(self, heap).get_string(name_ref).ok()
       })();
-      let mut builder = std::thread::Builder::new().stack_size(STACK_SIZE);
+      let mut builder = std::thread::Builder::new().stack_size(crate::runtime::native_stack::native_size(stack_size));
       if let Some(n) = java_thread_name { builder = builder.name(n); }
-      let handle = builder.spawn(spawn_fn).expect("thread spawn failed");
+      let Ok(handle) = builder.spawn(spawn_fn) else {
+        // JVM_StartThread
+        let thread = vm!(self, heap).get_obj_view(thread_ref)?;
+        thread.put_field("eetop", types::Slot::long(0))?;
+        let holder = vm!(self, heap).get_obj_view(thread.get_field("holder")?.as_ref())?;
+        holder.put_field("threadStatus", types::Slot::int(crate::native::native_dispatcher::java_thread_status::NEW))?;
+        let message = "unable to create native thread: possibly out of memory or process/resource limits reached";
+        return Err(self.alloc_exception_msg("java/lang/OutOfMemoryError", message).into());
+      };
       // HotSpot os::create_thread: "Wait until child thread is either
       // initialized or aborted" — block until the child signals INITIALIZED.
       // (The child aborts without signalling only if the VM is shutting down;
@@ -751,8 +725,8 @@ impl JavaThread {
   }
 
   pub(crate) fn exec_native_is_finalization_enabled(&mut self) -> Result<types::Slot> {
-    // InstanceKlass::is_finalization_enabled, without --finalization=disabled.
-    Ok(types::Slot::int(true as i32))
+    // InstanceKlass::is_finalization_enabled
+    Ok(types::Slot::int(crate::runtime::arguments::arguments().finalization as i32))
   }
 
 
@@ -1369,6 +1343,8 @@ impl JavaThread {
           method.get_generic_signature().map(|s| s.to_string()),
           idx as i32,
           method.get_thrown_exceptions(),
+          method.get_raw_annotations().map(<[u8]>::to_vec),
+          method.get_raw_parameter_annotations().map(<[u8]>::to_vec),
         ));
       }
     }
@@ -1417,6 +1393,8 @@ impl JavaThread {
       ctor_inst.put_field("parameterTypes", types::Slot::obj_ref(param_array))?;
       ctor_inst.put_field("exceptionTypes", types::Slot::obj_ref(exc_array))?;
       ctor_inst.put_field("modifiers", types::Slot::int(method.1 as i32))?;
+      vm!(self, heap).put_bytes(ctor_ref, "annotations", method.5.as_deref())?;
+      vm!(self, heap).put_bytes(ctor_ref, "parameterAnnotations", method.6.as_deref())?;
 
       constructors.push(types::Slot::obj_ref(ctor_ref));
     }
@@ -1850,8 +1828,9 @@ pub(crate) fn jdk_feature_version(version: &str) -> u32 {
 
 /// HotSpot JVM_CLASSFILE_MAJOR_VERSION for the class library in use:
 /// DEFAULT_VERSION_CLASSFILE_MAJOR = feature + 44 (make/conf/version-numbers.conf).
-pub(crate) fn jvm_classfile_major_version() -> Result<u32> {
-  Ok(jdk_feature_version(&jdk_runtime_version(java_home())?) + 44)
+pub(crate) fn classfile_major_version_of(java_home: &str) -> u16 {
+  let version = jdk_runtime_version(java_home).expect("the JDK has a file with its version");
+  jdk_feature_version(&version) as u16 + 44
 }
 
 /// Klass::external_name: binary name with '.' separators ("[Ljava.lang.String;" for arrays).

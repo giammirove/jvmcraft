@@ -86,24 +86,6 @@ impl JavaThread {
   }
 
   fn exec_native_are_nest_mates(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_a_ref = args.params[1].as_ref(); // Class<?>
-    let class_b_ref = args.params[0].as_ref(); // Class<?>
-
-    let class_a_name = vm!(self, heap).mirror_name(class_a_ref)?;
-    let class_b_name = vm!(self, heap).mirror_name(class_b_ref)?;
-
-    // Two classes are nestmates iff they resolve to the SAME nest host (JVMS
-    // §5.4.4). A class with no NestHost attribute is its own nest host, so
-    // compare host NAMES — comparing raw host_class_index (a per-class-CP index)
-    // or mapping "no attribute" to a shared -1 sentinel made every attribute-
-    // less class a nestmate of every other, wrongly granting reflective access
-    // to private members across unrelated classes (Class/Constructor.newInstance
-    // on a private ctor didn't throw IllegalAccessException — Mauve
-    // Beans.instantiate_1).
-    let host_a = vm!(self, class_loader).get(class_a_name)?.nest_host_name();
-    let host_b = vm!(self, class_loader).get(class_b_name)?.nest_host_name();
-
-    let ret_value = types::Slot::int((host_a == host_b) as i32);
-    Ok(ret_value)
+    Ok(types::Slot::int(self.are_nest_mates([args.params[0].as_ref(), args.params[1].as_ref()])? as i32))
   }
 }

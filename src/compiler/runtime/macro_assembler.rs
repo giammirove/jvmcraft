@@ -43,7 +43,7 @@ const PREFETCH_DISTANCE: i32 = 256;
 const CACHE_LINE: i32 = 64;
 const PAGE_SIZE: i32 = 4096;
 const POLLING_PAGE: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, machine.polling_page)) as i32);
-const STACK_LIMIT: Mem = Mem::new(THREAD, (offset_of!(JavaThread, compiled) + offset_of!(CompiledState, machine.stack_limit)) as i32);
+const STACK_LIMIT: Mem = Mem::new(THREAD, offset_of!(JavaThread, native_stack.limit) as i32);
 
 impl Assembler {
     /// MacroAssembler::safepoint_poll: a read that faults if the VM wants a safepoint. Gives

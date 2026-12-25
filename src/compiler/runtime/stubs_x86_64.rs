@@ -228,7 +228,7 @@ impl JavaThread {
     /// The bits of the result. `stack`: the arguments that are there.
     fn call_with_compiled_arguments(&mut self, method: &MethodInfo, registers: &ArgumentRegisters, stack: *const usize) -> Result<u64> {
         // Compiled code compares its stack pointer; here a local variable does.
-        if (&raw const method as usize) < self.compiled.machine.stack_limit { return Ok(self.throw("java/lang/StackOverflowError", None)); }
+        if !self.native_stack.has_room() { return Ok(self.throw("java/lang/StackOverflowError", None)); }
         // MethodHandles::generate_method_handle_dispatch: the target has the same arguments.
         if method.is_invoke_basic() {
             let Some(target) = self.invoke_basic_target(registers.ints[0] as ju4)? else { return Ok(0) };
@@ -256,59 +256,22 @@ impl JavaThread {
 pub(crate) struct MachineState {
     /// What polls read (SafepointMechanism::polling_page).
     pub(crate) polling_page: usize,
-    /// Compiled code doesn't call anything with the stack pointer below this.
-    pub(crate) stack_limit: usize,
-    /// On-stack replacement doesn't start below this.
-    osr_limit: usize,
-    /// The pthread that the limits are for.
-    stack_owner: libc::pthread_t,
 }
 
 impl MachineState {
-    pub(super) fn new(world: &WorldLock) -> Self { MachineState { polling_page: world.poll().page().address(), stack_limit: 0, osr_limit: 0, stack_owner: 0 } }
-    /// Room for VM code that compiled code calls: HotSpot's guard zones. The frames of this VM need
-    /// more than StackShadowPages.
-    fn shadow_zone() -> usize { (176 << 10) + ((crate::runtime::arguments::flags().StackShadowPages as usize) << 12) }
-
-    /// Know the stack of the thread that runs now.
+    pub(super) fn new(world: &WorldLock) -> Self { MachineState { polling_page: world.poll().page().address() } }
     #[inline(always)]
-    pub(crate) fn enter_stack(&mut self) {
-        // SAFETY: no preconditions.
-        let owner = unsafe { libc::pthread_self() };
-        if self.stack_owner != owner { self.initialize_stack_limit(owner); }
-    }
+    pub(crate) fn enter_stack(&mut self) {}
 
     /// Compiled code itself checks its stack.
     #[inline(always)]
     pub(super) fn can_enter(&mut self, _nmethod: &Nmethod, _anchor: *const JavaFrameAnchor) -> bool { true }
 
-    /// Whether code for on-stack replacement can start. Unlike in HotSpot it runs above the
-    /// frame that it replaces, and that again above it once the code is deoptimized. A loop
-    /// that does so many times must leave the program enough of the stack.
-    pub(super) fn can_enter_osr(&mut self, _nmethod: &Nmethod, _anchor: *const JavaFrameAnchor) -> bool {
-        let here = 0u8;
-        &raw const here as usize > self.osr_limit
-    }
+    /// `NativeStack::has_room_for_osr` decides.
+    pub(super) fn can_enter_osr(&mut self, _nmethod: &Nmethod, _anchor: *const JavaFrameAnchor) -> bool { true }
 
     /// The next call enters it in any case.
     pub(super) fn missed_in_loop(&mut self, _nmethod: &Nmethod) {}
-
-    /// JavaThread::record_stack_base_and_size
-    #[cold]
-    fn initialize_stack_limit(&mut self, owner: libc::pthread_t) {
-        let (mut base, mut size) = (std::ptr::null_mut(), 0);
-        // SAFETY: the attributes of the thread itself.
-        let bottom = unsafe {
-            let mut attributes = std::mem::zeroed();
-            assert_eq!(libc::pthread_getattr_np(owner, &mut attributes), 0, "the stack of a thread is unknown");
-            libc::pthread_attr_getstack(&attributes, &mut base, &mut size);
-            libc::pthread_attr_destroy(&mut attributes);
-            base as usize
-        };
-        self.stack_limit = bottom + Self::shadow_zone();
-        self.osr_limit = bottom + (size / 2).max(Self::shadow_zone());
-        self.stack_owner = owner;
-    }
 }
 
 /// The stubs for VmCall.

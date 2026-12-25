@@ -15,6 +15,8 @@ pub(crate) mod math;
 pub(crate) mod time;
 pub mod modules;
 pub mod nativelibs;
+pub(crate) mod native_stack;
+pub(crate) mod signals;
 pub(crate) mod jni;
 pub(crate) mod jni_handles;
 pub(crate) mod thread;

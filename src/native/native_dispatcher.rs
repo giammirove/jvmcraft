@@ -568,6 +568,7 @@ impl JavaThread {
       ("java/lang/Object", "clone", "()Ljava/lang/Object;") => Self::nat_object_clone,
       ("jdk/internal/misc/Signal", "findSignal0", "(Ljava/lang/String;)I") => Self::nat_signal_find_signal0,
       ("jdk/internal/misc/Signal", "handle0", "(IJ)J") => Self::nat_signal_handle0,
+      ("jdk/internal/misc/Signal", "raise0", "(I)V") => Self::nat_signal_raise0,
       ("java/util/TimeZone", "getSystemTimeZoneID", "(Ljava/lang/String;)Ljava/lang/String;") => Self::nat_time_zone_get_system_time_zone_id,
       ("java/util/TimeZone", "getSystemGMTOffsetID", "()Ljava/lang/String;") => Self::nat_time_zone_get_system_gmt_offset_id,
       ("jdk/internal/misc/PreviewFeatures", "isPreviewEnabled", "()Z") => Self::nat_preview_features_is_preview_enabled,
@@ -1170,18 +1171,6 @@ impl JavaThread {
     self.exec_native_clone(args)
   }
 
-  /// `("jdk/internal/misc/Signal", "findSignal0", "(Ljava/lang/String;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_signal_find_signal0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_find_signal0(args)
-  }
-
-  /// `("jdk/internal/misc/Signal", "handle0", "(IJ)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_signal_handle0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_handle0(args)
-  }
-
   /// `("java/util/TimeZone", "getSystemTimeZoneID", "(Ljava/lang/String;)Ljava/lang/String;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_time_zone_get_system_time_zone_id(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -1215,7 +1204,7 @@ impl JavaThread {
   /// `("jdk/internal/misc/PreviewFeatures", "isPreviewEnabled", "()Z")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_preview_features_is_preview_enabled(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(false as i32))
+    Ok(types::Slot::int(crate::runtime::arguments::arguments().enable_preview as i32))
   }
 
   /// `("jdk/internal/misc/VM", "latestUserDefinedLoader0", "()Ljava/lang/ClassLoader;")`
@@ -3894,6 +3883,7 @@ impl JavaThread {
 
 /// JVMTI thread-status values (javaThreadStatus.hpp, 1:1 HotSpot).
 pub(crate) mod java_thread_status {
+  pub const NEW: i32 = 0;
   pub const RUNNABLE: i32 = 0x0001 + 0x0004;                     // ALIVE + RUNNABLE
   pub const TERMINATED: i32 = 0x0002;
   pub const SLEEPING: i32 = 0x0001 + 0x0080 + 0x0020 + 0x0040;   // ALIVE+WAITING+TIMED+SLEEPING

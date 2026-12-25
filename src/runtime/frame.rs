@@ -442,33 +442,27 @@ impl Frame {
 /// method delegates 1:1 to the inner Vec — zero behavior change.
 #[derive(Debug, Clone, Default)]
 pub struct FrameStack {
+    /// It never grows: the interpreter has pointers to its frames.
     inner: Vec<Frame>,
+    /// With more, a call throws a StackOverflowError.
+    limit: usize,
 }
 
-/// Maximum interpreter frame depth — the `frames` Vec is pre-reserved to this
-/// at construction and NEVER reallocates past it (a push beyond is a
-/// StackOverflowError, checked by callers against MAX_FRAME_DEPTH in
-/// frames.rs). Pre-reserving makes `*mut Frame` pointers into the Vec stable
-/// for the dispatch loop's lifetime — the prerequisite for the resident
-/// dispatch loop retargeting `cur: *mut Frame` across calls
-/// (DISPATCH_RESIDENT_PLAN Step 1). Mirrors HotSpot's fixed per-thread Java
-/// stack (ThreadStackSize), which likewise never grows once created.
-///
-/// Sized above the StackOverflowError bound (MAX_FRAME_DEPTH = 4096, checked
-/// as `len > 4096`, so the deepest legal push leaves len == 4097) plus
-/// headroom, so even a maximal stack never reallocates.
-pub const FRAME_STACK_CAPACITY: usize = 4160 + UNPACKED_FRAMES;
 /// For the frames that a deoptimized one becomes: they always have room.
 pub(crate) const UNPACKED_FRAMES: usize = 256;
 
 impl FrameStack {
-    #[inline(always)]
-    pub fn with_capacity(_n: usize) -> Self {
-        // Always reserve the full frame-stack capacity regardless of the hint:
-        // the Vec must never reallocate (see FRAME_STACK_CAPACITY) so raw
-        // *mut Frame pointers into it stay valid across pushes.
-        FrameStack { inner: Vec::with_capacity(FRAME_STACK_CAPACITY) }
+    /// For a stack of so many bytes: as many frames as HotSpot's interpreter has there for a method
+    /// without variables.
+    pub(crate) fn for_stack(bytes: usize) -> Self {
+        const FRAME: usize = 96;
+        let limit = bytes / FRAME;
+        FrameStack { inner: Vec::with_capacity(limit + 2 + UNPACKED_FRAMES), limit }
     }
+
+    /// Whether another call fits.
+    #[inline(always)]
+    pub(crate) fn has_room(&self) -> bool { self.inner.len() <= self.limit }
 
     /// True iff a push would force a reallocation (i.e. we've hit capacity).
     /// Used by debug asserts to prove the no-realloc invariant holds.
@@ -489,11 +483,7 @@ impl FrameStack {
 
     #[inline(always)]
     pub fn push(&mut self, frame: Frame) {
-        // The Vec must never reallocate (raw *mut Frame stability — see
-        // FRAME_STACK_CAPACITY). A push at capacity would realloc and move the
-        // buffer. In practice callers cap depth at MAX_FRAME_DEPTH
-        // (== FRAME_STACK_CAPACITY) and throw StackOverflowError first, so this
-        // should never fire; the assert proves it in debug builds.
+        // Callers have asked `has_room`.
         debug_assert!(!self.at_capacity(),
             "FrameStack realloc would invalidate frame pointers (len={} cap={})",
             self.inner.len(), self.inner.capacity());
@@ -504,8 +494,7 @@ impl FrameStack {
     pub fn pop(&mut self) -> Option<Frame> { self.inner.pop() }
 
     /// Push into the pre-reserved capacity with no grow path.
-    /// SAFETY: the caller has checked `len() <= MAX_FRAME_DEPTH`, which is
-    /// below FRAME_STACK_CAPACITY, so the slot is within capacity.
+    /// SAFETY: the caller has checked `has_room`.
     #[inline(always)]
     pub unsafe fn push_reserved(&mut self, frame: Frame) {
         debug_assert!(!self.at_capacity());

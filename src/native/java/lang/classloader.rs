@@ -11,7 +11,6 @@ use crate::{
 use crate::class_loader::class_space::ClassBox;
 use crate::class_loader::dictionary::namesake;
 use color_eyre::eyre::{eyre, Result};
-use log::warn;
 
 impl JavaThread {
   /// Link-time native lookup (HotSpot NativeLookup): selects the handler
@@ -132,13 +131,11 @@ impl JavaThread {
   //                                Object classData);
   //
   fn exec_native_define_class0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    warn!("java/lang/ClassLoader.defineClass0 not fully implemented");
 
     let class_data = args.params[9]; // may be null
     let flags = args.params[8].as_int();
     let initialize = args.params[7].as_int() != 0;
 
-    warn!("java/lang/ClassLoader.defineClass0 not fully implemented");
     let _protection_domain = args.params[6].as_ref(); // may be null
     let len = args.params[5].as_int() as usize;
     let off = args.params[4].as_int() as usize;
@@ -146,30 +143,21 @@ impl JavaThread {
     let name_ref = args.params[2].as_ref();
     let lookup_ref = args.params[1].as_ref(); // lookup (context) class, may be null
 
-    // NESTMATE_CLASS bit (MethodHandleNatives.NESTMATE_CLASS = 0x1): a hidden/
-    // lambda proxy class defined with this option becomes a nestmate of its
-    // lookup class's nest (HotSpot JVM_LookupDefineClass sets dynamic_nest_host
-    // = lookup_k->nest_host()). Capture the lookup class's nest-host NAME so the
-    // new class reports the right nest and reflective private access between it
-    // and its host works. Without it the proxy is its own nest → lambda invoke
-    // fails an access check.
+    let options = [args.params[0].as_ref(), lookup_ref, _byte_array_ref, name_ref, class_data.as_ref()].map(|r| self.gc_root(r));
+    // JVM_LookupDefineClass: a nestmate is in the nest of the lookup class.
     const NESTMATE_CLASS: i32 = 0x1;
-    let dynamic_nest_host: Option<String> = if (flags & NESTMATE_CLASS) != 0 && lookup_ref != 0 {
-      vm!(self, heap).mirror_name(lookup_ref).ok()
-        .and_then(|lookup_cn| vm!(self, class_loader).get(lookup_cn).ok().map(|c| c.nest_host_name()))
-    } else {
-      None
-    };
+    let dynamic_nest_host = if flags & NESTMATE_CLASS != 0 { Some(self.nest_host_of(lookup_ref)?) } else { None };
+    let [loader, lookup_ref, _byte_array_ref, name_ref, class_data] = options.map(|r| r.get());
 
     let name = dotclass_to_class(&vm!(self, heap).get_string(name_ref)?);
 
     let byte_array = vm!(self, heap).get_array_view(_byte_array_ref)?;
     let data = byte_array.bytes();
 
-    let mut new_class_file = ClassBox::new(ClassFile::parse_from_bytes(&data[off..(off + len)])?)?;
+    let mut new_class_file = ClassBox::new(ClassFile::parse_from_bytes(&data[off..(off + len)], Some(&name))?)?;
 
-    let (lookup, data) = (self.gc_root(lookup_ref), self.gc_root(class_data.as_ref()));
-    let class_loader_slot = self.link_to_loader(&mut new_class_file, args.params[0])?;
+    let (lookup, data) = (self.gc_root(lookup_ref), self.gc_root(class_data));
+    let class_loader_slot = self.link_to_loader(&mut new_class_file, types::Slot::obj_ref(loader))?;
     let (lookup_ref, class_data) = (lookup.get(), types::Slot::obj_ref(data.get()));
 
     // HIDDEN_CLASS (MethodHandleNatives / Lookup.ClassOption = 0x2): HotSpot
@@ -191,12 +179,8 @@ impl JavaThread {
 
     vm!(self, class_loader).add_class_file(&name, new_class_file)?;
 
-    // Record the dynamic nest host (NESTMATE hidden/lambda class) so nestmate
-    // access checks resolve it to the lookup class's nest.
     if let Some(host) = dynamic_nest_host {
-      if let Ok(cf) = vm!(self, class_loader).get_mut(&name) {
-        cf.dynamic_nest_host = Some(host);
-      }
+      vm!(self, class_loader).get(&name)?.nest_host.store(std::ptr::from_ref(host).cast_mut(), std::sync::atomic::Ordering::Release);
     }
 
     // Store classLoader as a Type on the class instance
@@ -237,13 +221,20 @@ impl JavaThread {
     Ok(ret_value)
   }
 
+  /// The name that a class to be defined should have, if the caller has given it.
+  fn expected_name(&self, name: ju4) -> Result<Option<String>> {
+    if name == 0 { return Ok(None); }
+    Ok(Some(vm!(self, heap).get_string(name)?.replace('.', "/")))
+  }
+
   /// `defineClass2`: only for direct buffers.
   fn exec_native_define_class2(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let buffer = self.non_null_ref(args.params[2].as_ref())?;
     let (off, len) = (args.params[3].as_int() as usize, args.params[4].as_int() as usize);
     let address = vm!(self, heap).get_obj_view(buffer)?.get_field("address")?.as_long() as usize;
+    let name = self.expected_name(args.params[1].as_ref())?;
     // SAFETY: the memory of the buffer, which the caller keeps.
-    let class_file = ClassFile::parse_from_bytes(unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) })?;
+    let class_file = ClassFile::parse_from_bytes(unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) }, name.as_deref())?;
     self.define_class(args.params[0], args.params[1].as_ref(), class_file)
   }
 
@@ -253,7 +244,8 @@ impl JavaThread {
   pub(crate) fn exec_native_define_class1(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let bytes = self.non_null_ref(args.params[2].as_ref())?;
     let (off, len) = (args.params[3].as_int() as usize, args.params[4].as_int() as usize);
-    let class_file = ClassFile::parse_from_bytes(&vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len])?;
+    let name = self.expected_name(args.params[1].as_ref())?;
+    let class_file = ClassFile::parse_from_bytes(&vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len], name.as_deref())?;
     self.define_class(args.params[0], args.params[1].as_ref(), class_file)
   }
 

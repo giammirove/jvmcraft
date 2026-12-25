@@ -43,6 +43,7 @@ impl JavaThread {
         "(Ljava/lang/invoke/MemberName;Ljava/lang/Class;IZ)Ljava/lang/invoke/MemberName;",
       ) => Self::nat_methodhandlenatives_resolve,
       ("getMemberVMInfo", "(Ljava/lang/invoke/MemberName;)Ljava/lang/Object;") => Self::nat_methodhandlenatives_get_member_vm_info,
+      ("copyOutBootstrapArguments", "(Ljava/lang/Class;[III[Ljava/lang/Object;IZLjava/lang/Object;)V") => Self::nat_copy_out_bootstrap_arguments,
       ("objectFieldOffset", "(Ljava/lang/invoke/MemberName;)J") => Self::nat_methodhandlenatives_object_field_offset,
       ("staticFieldBase", "(Ljava/lang/invoke/MemberName;)Ljava/lang/Object;") => Self::nat_methodhandlenatives_static_field_base,
       ("staticFieldOffset", "(Ljava/lang/invoke/MemberName;)J") => Self::nat_methodhandlenatives_static_field_offset,

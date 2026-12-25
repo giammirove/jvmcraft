@@ -267,24 +267,24 @@ impl JavaThread {
     let class_name = class_name.as_str();
     // SAFETY: classes stay as long as the VM.
     let class = unsafe { &*(vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref)? as *const crate::class_loader::class_file::ClassFile) };
-    let comp_info: Option<Vec<(String, String, Option<String>)>> = class.get_record().map(|r| {
+    let comp_info: Option<Vec<_>> = class.get_record().map(|r| {
       r.get_components().iter().map(|c| {
         let n = class.resolve_name(c.get_name_index()).unwrap_or_default();
         let d = class.resolve_name(c.get_descriptor_index()).unwrap_or_default();
         let sig = c.get_signature_index().and_then(|idx| class.resolve_name(idx).ok());
-        (n, d, sig)
+        (n, d, sig, c.attributes())
       }).collect()
     });
     let this_ref = if let Some(components) = &comp_info {
       let mirror = self.gc_root(this_ref);
-      for (_, descriptor, _) in components { self.resolve_types_for(class, descriptor)?; }
-      let is_accessor = |m: &crate::class_loader::methods::MethodInfo| components.iter().any(|(name, _, _)| m.get_name() == name && m.get_descriptor().starts_with("()"));
+      for (_, descriptor, ..) in components { self.resolve_types_for(class, descriptor)?; }
+      let is_accessor = |m: &crate::class_loader::methods::MethodInfo| components.iter().any(|(name, ..)| m.get_name() == name && m.get_descriptor().starts_with("()"));
       self.resolve_methods_for_reflection(mirror.get(), is_accessor)?
     } else { this_ref };
     if let Some(components) = comp_info {
       let count = components.len();
       let mut elems = Vec::with_capacity(count);
-      for (comp_name, comp_desc, comp_sig) in &components {
+      for (comp_name, comp_desc, comp_sig, attributes) in &components {
         let rc_ref = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), "java/lang/reflect/RecordComponent")?;
         // name: String
         let name_str = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), comp_name)?;
@@ -318,6 +318,8 @@ impl JavaThread {
           let sig_str = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), sig)?;
           vm!(self, heap).get_obj_view(rc_ref)?.put_field("signature", types::Slot::obj_ref(sig_str))?;
         }
+        vm!(self, heap).put_bytes(rc_ref, "annotations", attributes.raw_annotations())?;
+        vm!(self, heap).put_bytes(rc_ref, "typeAnnotations", attributes.raw_type_annotations())?;
         elems.push(types::Slot::obj_ref(rc_ref));
       }
       let arr_ref = vm!(self, heap).alloc_array("java/lang/reflect/RecordComponent", elems, count)?;
@@ -411,7 +413,7 @@ impl JavaThread {
   fn nat_class_get_class_file_version0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     let this = args.recv().as_ref();
     let version = if self.class_obj_is_primitive(this)? {
-      crate::native::native_impl::jvm_classfile_major_version()? as i32
+      crate::runtime::arguments::classfile_major_version() as i32
     } else {
       let cf = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this)?;
       ((cf.get_minor_version() as i32) << 16) | cf.get_major_version() as i32
@@ -661,106 +663,16 @@ impl JavaThread {
     Ok(ret_value)
   }
 
-  /// 1:1 HotSpot InstanceKlass::nest_host (instanceKlass.cpp). A class
-  /// defined with a dynamic nest host (hidden nestmate) uses it. Otherwise, with
-  /// a NestHost attribute, the named host is used only if it resolves, is an
-  /// instance class in the same runtime package, and lists this class in its
-  /// NestMembers (InstanceKlass::has_nest_member, a by-name check that loads
-  /// nothing). Any failure, or no attribute at all, makes the class its own nest
-  /// host. HotSpot records and clears non-VME resolution errors here
-  /// (SystemDictionary::add_nest_host_error), so a failed host lookup falls back
-  /// to self rather than propagating.
-  pub(crate) fn nest_host_of(&mut self, class_name: &str) -> Result<String> {
-    let (dynamic_host, attr_host) = {
-      let class = vm_mut!(self, class_loader).get(class_name)?;
-      let attr_host = match class.get_nest_host() {
-        Some(nh) => Some(class.resolve_class_name(nh.get_host_class_index())?),
-        None => None,
-      };
-      (class.dynamic_nest_host.clone(), attr_host)
-    };
-    if let Some(host) = dynamic_host {
-      return Ok(host);
-    }
-    let Some(host_name) = attr_host else {
-      return Ok(class_name.to_string());
-    };
-    // SAFETY: classes stay as long as the VM.
-    let holder = unsafe { &*(vm!(self, class_loader).get(class_name)? as *const crate::class_loader::class_file::ClassFile) };
-    let Ok(host_name) = self.resolve_class_for(holder, &host_name) else { return Ok(class_name.to_string()) };
-    fn package_of(name: &str) -> String {
-      let name = symbolic_name(name);
-      name.rfind('/').map(|i| name[..i].to_owned()).unwrap_or_default()
-    }
-    // klass_at resolves the host first; a CP class entry naming an array is
-    // never an instance klass ("host is not an instance class").
-    if host_name.starts_with('[') {
-      return Ok(class_name.to_string());
-    }
-    let host = match vm_mut!(self, class_loader).get(&host_name) {
-      Ok(h) => h,
-      Err(_) => return Ok(class_name.to_string()),
-    };
-    if package_of(&host_name) != package_of(class_name) {
-      return Ok(class_name.to_string());
-    }
-    let is_member = host.get_nest_members().is_some_and(|nm| {
-      nm.get_classes().iter().any(|&idx| {
-        host.resolve_class_name(idx).is_ok_and(|n| symbolic_name(&n) == symbolic_name(class_name))
-      })
-    });
-    Ok(if is_member { host_name } else { class_name.to_string() })
-  }
-
-  /// 1:1 HotSpot JVM_GetNestHost: the mirror of ck->nest_host(). Class.getNestHost
-  /// already handled primitives and arrays before calling this.
+  /// JVM_GetNestHost
   fn exec_native_get_nest_host0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_obj = args.recv().as_ref();
-    let class_name = vm!(self, heap).mirror_name(class_obj)?;
-    let host = self.nest_host_of(class_name)?;
-    let host_ref = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &host)?;
-    let ret_value = types::Slot::obj_ref(host_ref);
-    Ok(ret_value)
+    Ok(types::Slot::obj_ref(self.nest_host_of(args.recv().as_ref())?.java_mirror()))
   }
 
-  /// 1:1 HotSpot JVM_GetNestMembers (jvm.cpp): [host, members...]. The host
-  /// always comes first. Each NestMembers entry of the host is resolved; entries
-  /// that fail to resolve (non-VME, cleared), that are not instance classes, or
-  /// whose own nest host is not this host are skipped and the array compacted.
-  /// Class.getNestMembers already handled primitives and arrays.
+  /// JVM_GetNestMembers
   fn exec_native_get_nest_members0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_obj = args.recv().as_ref();
-    let class_name = vm!(self, heap).mirror_name(class_obj)?;
-    let host = self.nest_host_of(class_name)?;
-    let member_names: Vec<String> = {
-      let host_class = vm_mut!(self, class_loader).get(&host)?;
-      match host_class.get_nest_members() {
-        Some(nm) => nm.get_classes().iter()
-          .map(|&idx| host_class.resolve_class_name(idx))
-          .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
-      }
-    };
-    // SAFETY: classes stay as long as the VM.
-    let holder = unsafe { &*(vm!(self, class_loader).get(&host)? as *const crate::class_loader::class_file::ClassFile) };
-    let mut resolved = vec![];
-    // A failure is cleared, and the entry skipped.
-    for member in member_names.iter().filter(|m| !m.starts_with('[')) { resolved.extend(self.resolve_class_for(holder, member)); }
-    let host_ref = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &host)?;
-    let mut mirrors: Vec<types::Slot> = vec![types::Slot::obj_ref(host_ref)];
-    for member in &resolved {
-      if vm_mut!(self, class_loader).get(member).is_err() {
-        continue; // resolution failure: HotSpot clears it and skips the entry
-      }
-      if self.nest_host_of(member)? != host {
-        continue; // member claims a different nest host
-      }
-      let member_ref = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), member)?;
-      mirrors.push(types::Slot::obj_ref(member_ref));
-    }
+    let members = self.nest_members(args.recv().as_ref())?;
+    let mirrors: Vec<_> = members.iter().map(|member| types::Slot::obj_ref(member.java_mirror())).collect();
     let len = mirrors.len();
-    let arr = vm!(self, heap).alloc_array("Ljava/lang/Class;", mirrors, len)?;
-    let ret_value = types::Slot::obj_ref(arr);
-    Ok(ret_value)
+    vm!(self, heap).alloc_array("Ljava/lang/Class;", mirrors, len).map(types::Slot::obj_ref)
   }
 }

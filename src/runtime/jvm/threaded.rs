@@ -789,7 +789,7 @@ macro_rules! enter_bytecode {
         let local_cap = (cached.max_locals as usize).max(total);
         let stack_start = local_start + local_cap;
         let stack_end = stack_start + (cached.max_stack as usize).max(16);
-        if jvm.frames.len() <= super::frames::MAX_FRAME_DEPTH
+        if jvm.frames.has_room()
             && stack_end <= jvm.arena.capacity()
         {
             let top = (*$c).frame;
@@ -1466,7 +1466,7 @@ unsafe fn notify_policy<const STATE: usize>(pc: *const u8, sp: *mut Slot, l: *mu
             let nmethod = crate::compiler::policy::back_branch_event(broker, method, pc.offset_from(frame.code_ptr) as usize);
             // The next call could enter it.
             if let Some(nmethod) = method.compilation.code().as_ref() { jvm.compiled.missed_in_loop(nmethod); }
-            if let Some(nmethod) = nmethod.filter(|nmethod| STATE == V && jvm.has_room_for_compiled() && jvm.compiled.can_enter_osr(nmethod)) {
+            if let Some(nmethod) = nmethod.filter(|nmethod| STATE == V && jvm.has_room_for_compiled() && jvm.native_stack.has_room_for_osr() && jvm.compiled.can_enter_osr(nmethod)) {
                 become replace_on_stack(pc, sp, l, c, t, nmethod as *const _ as u64, ft, dt)
             }
         }

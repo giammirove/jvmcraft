@@ -6,6 +6,7 @@ mod frames;
 mod hot_dispatch;
 pub(crate) mod hot_ops;
 mod intrinsics;
+mod nestmates;
 mod invoke;
 mod stack_ops;
 mod synchronizer;
@@ -144,6 +145,7 @@ pub struct JavaThread {
     pub(crate) tlab: super::arena::Tlab,
     #[cfg(jit)]
     pub(crate) compiled: crate::compiler::runtime::frames::CompiledState,
+    pub(crate) native_stack: super::native_stack::NativeStack,
     pub(crate) frames: frame::FrameStack,
     pub(crate) arena: super::arena::FrameArena,
     pub(crate) pending_exception: Option<ju4>,
@@ -1676,7 +1678,7 @@ impl JVM {
     }
 
     fn make_jvm(vm_state: Arc<super::sync::VmState>) -> JVM {
-        let main_thread = JavaThread::new(&vm_state, super::arena::FrameArena::new());
+        let main_thread = JavaThread::new(&vm_state, 0);
         JVM { shared: vm_state, main_thread: Box::new(main_thread) }
     }
 
@@ -1885,7 +1887,7 @@ impl JavaThread {
         vm!(self, bootstrap_complete).store(true, std::sync::atomic::Ordering::Relaxed);
         let deferred: Vec<(bool, Box<dyn FnOnce() + Send>)> = std::mem::take(vm!(self, deferred_threads));
         for (is_daemon, spawn_fn) in deferred {
-          let builder = std::thread::Builder::new().stack_size(crate::native::native_impl::STACK_SIZE);
+          let builder = std::thread::Builder::new().stack_size(super::native_stack::native_size(0));
           let handle = builder.spawn(spawn_fn).expect("thread spawn failed");
           // Daemon threads don't keep the VM alive for DestroyJavaVM (join_all only
           // waits on non-daemon `handles`) — but we DO keep their handles in a
@@ -1987,6 +1989,9 @@ impl JavaThread {
         if let Some(pe) = err.downcast_ref::<errors::PendingException>() {
             return *pe;
         }
+        if let Some(error) = err.downcast_ref::<errors::JavaError>() {
+            return self.alloc_exception_msg(error.class, &error.message);
+        }
         // Legacy path: InternalError → alloc only
         if let Some(ie) = err.downcast_ref::<errors::InternalError>() {
             let err_str = format!("{}", ie);
@@ -2010,13 +2015,6 @@ impl JavaThread {
         // `eyre!("ClassNotFoundException: ...")` without going through InternalError).
         if let Some(rest) = err_str.strip_prefix("ClassNotFoundException: ") {
             return self.alloc_exception_msg("java/lang/ClassNotFoundException", rest);
-        }
-        // ClassFormatError from the class-file parser (bad magic, truncated
-        // stream, etc.) is a recoverable LinkageError that user code catches —
-        // e.g. ClassLoader.defineClass on invalid bytes. Map it to a real
-        // java.lang.ClassFormatError instead of a fatal InternalError.
-        if let Some(rest) = err_str.strip_prefix("ClassFormatError: ") {
-            return self.alloc_exception_msg("java/lang/ClassFormatError", rest);
         }
         // Frame-depth overflow (the push paths raise `eyre!("StackOverflowError:
         // frame depth N ...")`) is a recoverable Java error, not an InternalError
@@ -2151,6 +2149,7 @@ impl JavaThread {
         // if already held, e.g. a native re-entered dispatch). A collector's
         // stop_the_world() blocks until we drop this at a poll.
         self.acquire_heap_access();
+        self.native_stack.enter();
         #[cfg(jit)]
         self.compiled.machine.enter_stack();
         self.dispatch_loop_inner(min_frames)

@@ -52,14 +52,12 @@ fn main() -> Result<()> {
     default_hook(info);
   }));
 
-  // Run on a thread with 64MB stack — like HotSpot, the interpreter recurses
-  // on the native stack for each Java method call. Minecraft's deep <clinit>
-  // chains (500+ classes) need more than macOS's default 8MB.
-  let builder = std::thread::Builder::new()
-    .name("jvm-main".into())
-    .stack_size(64 * 1024 * 1024);
-  let handle = builder.spawn(|| {
-    match jvm_main() {
+  let words = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
+  let (launch, log_filter) = prepare(words)?;
+  // As the launcher of java does, for -Xss.
+  let builder = std::thread::Builder::new().name("jvm-main".into()).stack_size(runtime::native_stack::native_size(0));
+  let handle = builder.spawn(move || {
+    match jvm_main(launch, log_filter) {
       Ok(never) => match never {},
       Err(e) => { eprintln!("[JVM] Fatal: {}", e); std::process::exit(1); }
     }
@@ -68,8 +66,11 @@ fn main() -> Result<()> {
   Ok(())
 }
 
-fn jvm_main() -> Result<std::convert::Infallible> {
-  let words = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
+/// -Xlog, which jcmd could change.
+type LogFilter = Arc<Mutex<reload::Handle<tracing_subscriber::filter::LevelFilter, tracing_subscriber::Registry>>>;
+
+/// Read the command line.
+fn prepare(words: Vec<String>) -> Result<(launcher::Launch, LogFilter)> {
   let refuse = |refusal: Refusal| -> ! {
     if !refusal.to_stdout.is_empty() { println!("{}", refusal.to_stdout); }
     if !refusal.to_stderr.is_empty() { eprintln!("{}", refusal.to_stderr); }
@@ -95,12 +96,15 @@ fn jvm_main() -> Result<std::convert::Infallible> {
     .with(reload_filter)
     .with(fmt_layer)
     .init();
+  Ok((launch, Arc::new(Mutex::new(reload_handle))))
+}
 
-  let handle = Arc::new(Mutex::new(reload_handle));
-
+fn jvm_main(launch: launcher::Launch, log_filter: LogFilter) -> Result<std::convert::Infallible> {
   let mut jvm = runtime::jvm::JVM::build(vec![])?;
   #[cfg(jit)]
   if compiler::options::is_enabled() { jvm.start_compiler()?; }
-  jvm.set_logging_handle(handle);
+  jvm.set_logging_handle(log_filter);
+  #[cfg(not(target_family = "wasm"))]
+  runtime::signals::start_dispatcher(&jvm.shared)?;
   std::process::exit(launch.run(&mut jvm))
 }

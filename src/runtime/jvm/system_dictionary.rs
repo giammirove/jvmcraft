@@ -54,21 +54,30 @@ impl JavaThread {
     #[cold]
     pub(crate) fn klass_at(&mut self, holder: &ClassFile, index: u16) -> Result<()> {
         if let Some(class_index) = holder.constant_pool.class_index_of(index) {
-            let key = (holder as *const ClassFile as usize, class_index);
-            let saved = vm!(self, class_loader).resolution_errors.get(&key).map(|e| e.clone());
-            if let Some(saved) = saved { return Err(self.resolution_error(&saved)?); }
+            if let Some(error) = self.saved_resolution_error(holder, class_index)? { return Err(error); }
             let name = holder.resolve_class_name(class_index)?;
             if let Err(e) = self.resolve_class_for(holder, &name).and_then(|found| self.check_klass_accessibility(holder, &found)) {
                 let thrown = self.report_to_exception(&e).0;
-                // ConstantPool::save_and_throw_exception: others may not happen the next time.
-                if self.is_instance_of(thrown, "java/lang/LinkageError")? {
-                    let error = self.describe_error(thrown)?;
-                    vm!(self, class_loader).resolution_errors.insert(key, error);
-                }
+                self.save_resolution_error(holder, class_index, thrown)?;
                 return Err(errors::PendingException(thrown).into());
             }
         }
         holder.constant_pool.set_class_resolved(index);
+        Ok(())
+    }
+
+    /// ConstantPool::throw_resolution_error: what the constant at `index` failed with before.
+    pub(crate) fn saved_resolution_error(&mut self, holder: &ClassFile, index: u16) -> Result<Option<color_eyre::Report>> {
+        let saved = vm!(self, class_loader).resolution_errors.get(&(&raw const *holder as usize, index)).map(|e| e.clone());
+        saved.map(|saved| self.resolution_error(&saved)).transpose()
+    }
+
+    /// ConstantPool::save_and_throw_exception: exceptions that aren't LinkageErrors may not happen the next time.
+    pub(crate) fn save_resolution_error(&mut self, holder: &ClassFile, index: u16, thrown: ju4) -> Result<()> {
+        if !self.is_instance_of(thrown, "java/lang/LinkageError")? { return Ok(()); }
+        let error = self.describe_error(thrown)?;
+        // The first one stays.
+        vm!(self, class_loader).resolution_errors.entry((&raw const *holder as usize, index)).or_insert(error);
         Ok(())
     }
 

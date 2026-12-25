@@ -1613,41 +1613,16 @@ impl Heap {
             types::Slot::obj_ref(exception_types_ref),
         )?;
 
-        let raw_ann_data = method.get_raw_annotations().map(|b| b.to_vec());
-        let raw_param_ann_data = method.get_raw_parameter_annotations().map(|b| b.to_vec());
-        let ann_default_data = method.get_annotation_default().map(|b| b.to_vec());
-        if let Some(raw_ann) = raw_ann_data {
-            let ann_elements: Vec<types::Slot> = raw_ann
-                .iter()
-                .map(|&b| types::Slot::int(b as i8 as i32))
-                .collect();
-            let ann_len = ann_elements.len();
-            let ann_array_ref = self.alloc_array("byte", ann_elements, ann_len)?;
-            self.get_obj_view(method_obj_ref)?
-                .put_field("annotations", types::Slot::obj_ref(ann_array_ref))?;
-        }
-        if let Some(param_ann) = raw_param_ann_data {
-            let elements: Vec<types::Slot> = param_ann
-                .iter()
-                .map(|&b| types::Slot::int(b as i8 as i32))
-                .collect();
-            let len = elements.len();
-            let arr_ref = self.alloc_array("byte", elements, len)?;
-            self.get_obj_view(method_obj_ref)?
-                .put_field("parameterAnnotations", types::Slot::obj_ref(arr_ref))?;
-        }
-        if let Some(default_bytes) = ann_default_data {
-            let def_elements: Vec<types::Slot> = default_bytes
-                .iter()
-                .map(|&b| types::Slot::int(b as i8 as i32))
-                .collect();
-            let def_len = def_elements.len();
-            let def_array_ref = self.alloc_array("byte", def_elements, def_len)?;
-            self.get_obj_view(method_obj_ref)?
-                .put_field("annotationDefault", types::Slot::obj_ref(def_array_ref))?;
-        }
-
+        self.put_bytes(method_obj_ref, "annotations", method.get_raw_annotations())?;
+        self.put_bytes(method_obj_ref, "parameterAnnotations", method.get_raw_parameter_annotations())?;
+        self.put_bytes(method_obj_ref, "annotationDefault", method.get_annotation_default())?;
         Ok(method_obj_ref)
+    }
+
+    /// Annotations::make_java_array, into a field: null if there are none.
+    pub(crate) fn put_bytes(&mut self, object: ju4, field: &str, bytes: Option<&[u8]>) -> Result<()> {
+        let array = bytes.map_or(0, |bytes| self.alloc_byte_array(bytes));
+        self.get_obj_view(object)?.put_field(field, types::Slot::obj_ref(array))
     }
 
     /// BootLoader.setBootLoaderUnnamedModule0

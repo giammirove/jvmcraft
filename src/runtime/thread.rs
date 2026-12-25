@@ -20,11 +20,13 @@ use crate::utils::ju4;
 pub(crate) enum ExitType { Normal, JniDetach }
 
 impl JavaThread {
-    /// A thread of `vm` that runs nothing yet.
-    pub(crate) fn new(vm: &Arc<VmState>, arena: FrameArena) -> JavaThread {
+    /// A thread of `vm` that runs nothing yet. `stack_size`: what Thread's constructor got, or 0.
+    pub(crate) fn new(vm: &Arc<VmState>, stack_size: usize) -> JavaThread {
+        let stack_size = super::native_stack::java_size(stack_size);
         JavaThread {
-            frames: super::frame::FrameStack::with_capacity(64),
-            arena,
+            frames: super::frame::FrameStack::for_stack(stack_size),
+            arena: FrameArena::for_stack(stack_size),
+            native_stack: Default::default(),
             pending_exception: None,
             counter: 0,
             vm_id: super::sync::next_vm_thread_id(),
@@ -115,19 +117,19 @@ impl JavaThread {
         assert!(vm!(self, main_thread_group).set(slot).is_ok(), "the VM has one main thread group");
     }
 
+    fn main_thread_group(&self) -> Result<ju4> {
+        Ok(vm!(self, heap).vm_global(*vm!(self, main_thread_group).get().ok_or_eyre("the VM has no threads yet")?))
+    }
+
     /// JavaThread::allocate_threadObj
-    fn allocate_thread_obj(&mut self, name: Option<&str>, group: JObject, is_daemon: bool) -> Result<()> {
+    fn allocate_thread_obj(&mut self, name: Option<&str>, group: ju4, is_daemon: bool) -> Result<()> {
         let thread = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), "java/lang/Thread")?;
         // The constructor calls Thread.currentThread().
         self.thread_obj = Slot::obj_ref(thread);
         vm_direct!(self, thread_registry).set_thread_obj(self.vm_id, thread);
         self.set_eetop(1)?;
 
-        // SAFETY: a handle of the caller.
-        let group = match unsafe { resolve(group) } {
-            0 => vm!(self, heap).vm_global(*vm!(self, main_thread_group).get().ok_or_eyre("the VM has no threads yet")?),
-            group => group,
-        };
+        let group = if group == 0 { self.main_thread_group()? } else { group };
         // Without a name the class library numbers it.
         let (descriptor, last) = match name {
             Some(name) => ("(Ljava/lang/ThreadGroup;Ljava/lang/String;)V", Slot::obj_ref(vm!(self, heap).alloc_string(vm_mut!(self, class_loader), name)?)),
@@ -148,8 +150,8 @@ impl RegisteredThread {
     /// A thread for the java.lang.Thread `thread_obj`, on the list of threads. It has to change
     /// to Java before it does anything there: until then a collection doesn't wait for it, but
     /// sees what it has.
-    pub(crate) fn register(vm: &Arc<VmState>, thread_obj: ju4) -> RegisteredThread {
-        let mut thread = RegisteredThread::new(JavaThread::new(vm, FrameArena::new_thread()));
+    pub(crate) fn register(vm: &Arc<VmState>, thread_obj: ju4, stack_size: usize) -> RegisteredThread {
+        let mut thread = RegisteredThread::new(JavaThread::new(vm, stack_size));
         thread.thread_obj = Slot::obj_ref(thread_obj);
         thread.sync.set_state(super::sync::thread_state::BLOCKED);
         vm.thread_registry.register(thread.vm_id, thread_obj, thread.sync.clone());
@@ -160,10 +162,29 @@ impl RegisteredThread {
     /// attach_current_thread: makes the running thread, which Java didn't start, a Java thread
     /// that is in native code. None if there is an exception.
     pub(crate) fn attach_current(vm: &Arc<VmState>, name: Option<&str>, group: JObject, is_daemon: bool) -> Option<RegisteredThread> {
-        let mut thread = RegisteredThread::register(vm, 0);
+        // SAFETY: a handle of the caller.
+        Self::attach(vm, name, |_| Ok(unsafe { resolve(group) }), is_daemon)
+    }
+
+    /// JavaThread::create_system_thread_object: a daemon of the VM, in the group above the main one.
+    pub(crate) fn attach_system(vm: &Arc<VmState>, name: &str) -> Option<RegisteredThread> {
+        let system_group = |thread: &JavaThread| Ok(vm!(thread, heap).get_obj_view(thread.main_thread_group()?)?.get_field("parent")?.as_ref());
+        let mut thread = Self::attach(vm, Some(name), system_group, true)?;
+        const NEAR_MAX_PRIORITY: i32 = 9;
+        thread.transition_from_native();
+        let heap = vm!(thread, heap);
+        let is_set = heap.get_obj_view(thread.thread_obj.as_ref()).and_then(|t| t.get_field("holder"))
+            .and_then(|holder| heap.get_obj_view(holder.as_ref())).and_then(|holder| holder.put_field("priority", Slot::int(NEAR_MAX_PRIORITY)));
+        thread.transition_to_native(false);
+        is_set.is_ok().then_some(thread)
+    }
+
+    /// `group`: null for the main one.
+    fn attach(vm: &Arc<VmState>, name: Option<&str>, group: impl FnOnce(&JavaThread) -> Result<ju4>, is_daemon: bool) -> Option<RegisteredThread> {
+        let mut thread = RegisteredThread::register(vm, 0, 0);
         if !is_daemon { vm.thread_registry.add_attached(); }
         thread.transition_from_native();
-        let result = thread.allocate_thread_obj(name, group, is_daemon);
+        let result = group(&thread).and_then(|group| thread.allocate_thread_obj(name, group, is_daemon));
         if let Err(e) = &result {
             // JavaThread::cleanup_failed_attach_current_thread
             log::warn!("a thread can't be attached: {e}");

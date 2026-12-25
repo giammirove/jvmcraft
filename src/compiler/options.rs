@@ -10,6 +10,8 @@ pub(crate) struct Options {
     /// -XX:-BackgroundCompilation: wait for a method to be compiled.
     pub(crate) batch: bool,
     pub(crate) backedge_threshold: u32,
+    /// CompileThresholdScaling
+    pub(crate) threshold_scaling: f64,
     pub(crate) stop_at_level: CompLevel,
     pub(crate) tiered: bool,
     pub(crate) inline: bool,
@@ -54,6 +56,7 @@ impl Options {
                 comp: arguments::arguments().mode == Mode::Compiled,
                 batch: !flags.BackgroundCompilation,
                 backedge_threshold: flags.Tier3BackEdgeThreshold,
+                threshold_scaling: flags.CompileThresholdScaling,
                 stop_at_level: match flags.TieredStopAtLevel {
                     _ if !flags.TieredCompilation => CompLevel::FullOptimization,
                     0 => CompLevel::None,

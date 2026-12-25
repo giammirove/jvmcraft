@@ -1,12 +1,5 @@
 use super::*;
 
-/// Maximum Java call-stack depth before we throw StackOverflowError. HotSpot's
-/// default thread stack (1MB) accommodates ~30k frames; we use a smaller cap
-/// because the FrameArena (per-thread) is fixed-size. Mojang's recursive
-/// codec/density-function decoders genuinely reach 600-800 frames, so 4096
-/// gives reasonable headroom while still catching pathological recursion.
-pub(crate) const MAX_FRAME_DEPTH: usize = 4096;
-
 /// Validates the frame-arena invariant: `arena.cursor() == top_frame.stack_end`
 /// (or 0 when there is no frame). Built only when `--features migration-asserts`
 /// is set; compiled out otherwise. On a violation, panics with the offending
@@ -65,7 +58,7 @@ impl JavaThread {
         descriptor: &str,
         args: &[types::Slot],
     ) -> Result<types::Slot> {
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {} in {}.{}", self.frames.len(), class_name, method_name));
         }
 
@@ -279,18 +272,21 @@ impl JavaThread {
         self.arena.buf_mut()[bottom..bottom + unpacked.stack.len()].copy_from_slice(&unpacked.stack);
     }
 
+    /// The check of the stack in JavaCalls::call_helper.
+    fn has_room_for_call(&self) -> bool { self.frames.has_room() && self.native_stack.has_room() }
+
     /// Whether compiled code can be entered from the youngest interpreted frame. HotSpot's checks
     /// at its entry that the interpreted frames for it would fit too. Here they have a reserve,
     /// which must not be in use.
     #[cfg(jit)]
     #[inline(always)]
     pub(crate) fn has_room_for_compiled(&self) -> bool {
-        self.frames.len() <= MAX_FRAME_DEPTH && self.arena.has_room()
+        self.frames.has_room() && self.arena.has_room()
     }
 
     /// Without locking.
     fn push_activation(&mut self, method_ptr: *const crate::class_loader::methods::MethodInfo, args: &[types::Slot]) -> Result<()> {
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {}", self.frames.len()));
         }
         self.push_activation_with(method_ptr, args, |arena, slots| arena.alloc(slots))
@@ -388,7 +384,7 @@ impl JavaThread {
         method_ptr: *const crate::class_loader::methods::MethodInfo,
         total_slots: usize,
     ) -> Result<bool> {
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {}", self.frames.len()));
         }
         #[cfg(jit)]
@@ -982,7 +978,7 @@ impl JavaThread {
         method_type: &str,
         args: &[types::Slot],
     ) -> Result<()> {
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {} in {}.{}", self.frames.len(), class_name, method_name));
         }
         // Use the holder-returning resolver: it also hands back the resolved
@@ -1124,7 +1120,7 @@ impl JavaThread {
         args: &[types::Slot],
     ) -> Result<()> {
         assert_arena_invariant!(self, "push_frame_from_class entry");
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {} in {}.{}", self.frames.len(), class_name, method_name));
         }
         // The caller's `args` are heap refs living only in a Rust slice (e.g. a
@@ -1217,7 +1213,7 @@ impl JavaThread {
         has_receiver: bool,
     ) -> Result<()> {
         assert_arena_invariant!(self, "pop_args_and_push_frame entry");
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {} in {}.{}", self.frames.len(), class_name, method_name));
         }
         let (method_class, max_locals, max_stack, code_arc, is_sync, is_static, class_ptr, method_ptr) =
@@ -1313,7 +1309,7 @@ impl JavaThread {
         total_pops: usize,
         sp_index: usize,
     ) -> bool {
-        if self.frames.len() > MAX_FRAME_DEPTH || cached.method_ptr.is_null() {
+        if !self.frames.has_room() || cached.method_ptr.is_null() {
             return false;
         }
         let local_start = sp_index - total_pops;
@@ -1342,17 +1338,7 @@ impl JavaThread {
         has_receiver: bool,
     ) -> Result<()> {
         assert_arena_invariant!(self, "pop_args_and_push_frame_cached_inner entry");
-        // Depth guard — REQUIRED on the resident-loop hot path. Since
-        // DISPATCH_RESIDENT_PLAN Steps 3-4, recursive invoke/return stay in the
-        // dispatch loop and grow ONLY the frames Vec (no native-stack recursion
-        // that would self-limit). Without this check, deep/infinite recursion
-        // fills the fixed-capacity FrameStack (FRAME_STACK_CAPACITY) and the
-        // next push reallocates — invalidating the resident `*mut Frame`. Throw
-        // StackOverflowError first, exactly like the cold push paths. The cap
-        // (4096) sits below FRAME_STACK_CAPACITY (4160) so we never reach the
-        // Vec's capacity. Returned as an Err → hot_invoke* maps it to a Java
-        // StackOverflowError via report_to_exception (catchable by user code).
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {}", self.frames.len()));
         }
         let total_pops = arg_count + if has_receiver { 1 } else { 0 };
@@ -1427,7 +1413,7 @@ impl JavaThread {
         has_receiver: bool,
     ) -> Result<()> {
         assert_arena_invariant!(self, "push_frame_direct_arc entry");
-        if self.frames.len() > MAX_FRAME_DEPTH {
+        if !self.has_room_for_call() {
             return Err(eyre!("StackOverflowError: frame depth {} in {}.{}", self.frames.len(), class_name, method_name_arc));
         }
         // Resolve method code + holder ptr in one pass (the holder IS the

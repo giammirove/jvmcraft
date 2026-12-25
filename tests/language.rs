@@ -148,6 +148,9 @@ java_tests! { same_as_hotspot:
         // Every element type through bytecodes, arraycopy, clone, reflection, Unsafe, VarHandles and buffers
         test
     }
+    TestNestHost {
+        lambdaOfMember hostOfMember privateOfMember annotationsOfConstructor annotationsOfComponents
+    }
     TestReflectArrayGet {
         // java.lang.reflect.Array getters on every array type
         test

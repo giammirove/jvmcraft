@@ -31,3 +31,11 @@ pub enum InternalError {
   CodeNotFound(String, String, String),
 }
 
+/// An exception of Java that isn't made yet, from code that can't: the name of its class with `/`.
+#[derive(Debug)]
+pub struct JavaError { pub class: &'static str, pub message: String }
+
+impl std::fmt::Display for JavaError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}: {}", self.class, self.message) }
+}
+impl std::error::Error for JavaError {}

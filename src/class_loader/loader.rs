@@ -158,11 +158,11 @@ impl ClassLoader {
             let entry = format!("{}.class", name);
             let Some(entry) = z.runtime_entry(&entry) else { return Ok(None) };
             let bytes = z.read(entry)?;
-            Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes)?))
+            Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes, Some(name))?))
         } else {
             use std::io::ErrorKind;
             match std::fs::read(format!("{}/{}.class", location, name)) {
-                Ok(bytes) => Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes)?)),
+                Ok(bytes) => Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes, Some(name))?)),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
                 Err(e) => Err(e.into()),
             }

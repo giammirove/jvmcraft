@@ -1439,6 +1439,7 @@ pub struct RecordComponent {
 impl RecordComponent {
   pub fn get_name_index(&self) -> ju2 { self.name_index }
   pub fn get_descriptor_index(&self) -> ju2 { self.descriptor_index }
+  pub(crate) fn attributes(&self) -> &Attributes { &self.attributes }
 
   pub fn get_signature_index(&self) -> Option<ju2> {
     self.attributes.signature_index()

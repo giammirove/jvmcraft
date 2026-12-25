@@ -15,11 +15,7 @@ pub fn init_diagnostics() {
 /// -XX:+ScavengeALot to fault deterministically at the culprit method.
 pub static PUTFIELD_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// 4M slots = 32MB — enough for 512 frames × ~8K slots each.
-// MUST NOT grow after creation: the dispatch loop caches as_mut_ptr().
-const DEFAULT_CAPACITY: usize = 4 * 1024 * 1024;
-const THREAD_CAPACITY: usize = 64 * 1024; // 512KB for spawned threads (was 4MB; most threads need <1k slots)
-/// Behind these, for the frames that a deoptimized one becomes: they always have room.
+/// Behind those for calls, for the frames that a deoptimized one becomes: they always have room.
 pub(crate) const UNPACKED_SLOTS: usize = 32 * 1024;
 
 pub struct FrameArena {
@@ -28,12 +24,10 @@ pub struct FrameArena {
 }
 
 impl FrameArena {
-    pub fn new() -> Self {
-        Self { buf: Self::zeroed(DEFAULT_CAPACITY + UNPACKED_SLOTS), ptr: 0 }
-    }
-
-    pub fn new_thread() -> Self {
-        Self { buf: Self::zeroed(THREAD_CAPACITY + UNPACKED_SLOTS), ptr: 0 }
+    /// For a stack of so many bytes. It must not grow: the interpreter has its address. Frames are
+    /// larger than those of HotSpot, which don't have room for 16 operands at least.
+    pub(crate) fn for_stack(bytes: usize) -> Self {
+        Self { buf: Self::zeroed(bytes / 4 + UNPACKED_SLOTS), ptr: 0 }
     }
 
     /// `Slot::NONE`s. Like a thread's stack it takes memory only where it has been used.
@@ -247,7 +241,7 @@ mod tests {
 
     #[test]
     fn test_arena_alloc_returns_sequential() {
-        let mut arena = FrameArena::new();
+        let mut arena = FrameArena::for_stack(1 << 20);
         let a = arena.alloc(10).unwrap();
         let b = arena.alloc(5).unwrap();
         let c = arena.alloc(3).unwrap();
@@ -258,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_arena_dealloc_reuses_space() {
-        let mut arena = FrameArena::new();
+        let mut arena = FrameArena::for_stack(1 << 20);
         let a = arena.alloc(10).unwrap();
         let _ = arena.alloc(5).unwrap();
         arena.dealloc_to(a + 10);
@@ -268,7 +262,7 @@ mod tests {
 
     #[test]
     fn test_arena_buf_write_read() {
-        let mut arena = FrameArena::new();
+        let mut arena = FrameArena::for_stack(1 << 20);
         let start = arena.alloc(3).unwrap();
         arena.buf_mut()[start] = Slot::int(42);
         arena.buf_mut()[start + 1] = Slot::long(100);
@@ -280,7 +274,7 @@ mod tests {
 
     #[test]
     fn test_arena_full() {
-        let mut arena = FrameArena::new_thread();
+        let mut arena = FrameArena::for_stack(1 << 20);
         let all = arena.capacity();
         assert_eq!(arena.alloc(all - 1).unwrap(), 0);
         assert!(arena.alloc(2).unwrap_err().to_string().starts_with("StackOverflowError"));
@@ -289,7 +283,7 @@ mod tests {
 
     #[test]
     fn test_arena_dealloc_to_zero() {
-        let mut arena = FrameArena::new();
+        let mut arena = FrameArena::for_stack(1 << 20);
         arena.alloc(100).unwrap();
         arena.dealloc_to(0);
         let a = arena.alloc(5).unwrap();
