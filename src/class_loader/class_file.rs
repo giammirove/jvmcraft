@@ -1426,6 +1426,8 @@ impl ClassFile {
     self.methods._get_by_name_index(index)
   }
 
+  pub(crate) fn this_class_index(&self) -> ju2 { self.this_class }
+
   pub fn resolve_index(&self, index: ju2) -> Result<constant_pool::CpInfo> {
     self.constant_pool.resolve_index(index)
   }

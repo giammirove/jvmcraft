@@ -615,12 +615,25 @@ impl<'a> Parser<'a> {
         let selects = |t: CallTarget| matches!(t, CallTarget::LinkTo { linker, .. } if linker != Linker::Static);
         if has_receiver || selects(target) { args[0] = self.null_check(args[0])?; }
         if self.is_stopped() { return Ok(()); }
+        // SAFETY: classes stay as long as the VM.
+        if let Some(interface) = site.receiver_constraint { self.check_receiver(args[0], unsafe { &*interface }); }
+        if self.is_stopped() { return Ok(()); }
         if let Some(d) = dependency { self.depend_on(d); }
         let result = site.signature.result;
         let v = self.call_target(target, args, result)?;
         if self.is_stopped() { return Ok(()); }
         if let Some(kind) = Kind::of(result) { self.push_typed(v, kind); }
         Ok(())
+    }
+
+    /// The check of `receiver_constraint` in Parse::do_call.
+    fn check_receiver(&mut self, receiver: NodeId, interface: &ClassFile) {
+        let known = self.g.ty(receiver).as_reference().and_then(|r| is_subtype(r.class()?, r.is_exact, interface));
+        if known == Some(true) { return; }
+        let is = self.is_instance(receiver, interface);
+        let (fine, otherwise) = self.branch(is, 1.0 - NEVER, UNKNOWN_COUNT);
+        if self.is_reached(otherwise) { self.trap(otherwise, TrapReason::ReceiverConstraint); }
+        self.map.control = fine;
     }
 
     /// CallGenerator::for_method_handle_inline: what a call through a MethodHandle or a

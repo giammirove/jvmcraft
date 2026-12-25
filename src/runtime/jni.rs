@@ -280,7 +280,13 @@ fn is_a(jt: &mut JavaThread, object: ju4, class: &ClassFile) -> Result<bool> {
 
 /// Method::external_name: as in Java source, with full names.
 pub(crate) fn external_method_name(class: &str, name: &str, descriptor: &str) -> String {
-    let (parameters, result) = descriptor[1..].split_once(')').expect("a method descriptor");
+    let (_, result) = descriptor.split_once(')').expect("a method descriptor");
+    format!("{} {}.{name}({})", external_type_name(result), class.replace('/', "."), external_parameters(descriptor).join(", "))
+}
+
+/// Symbol::print_as_signature_external_parameters: the Java names of the types of the parameters.
+pub(crate) fn external_parameters(descriptor: &str) -> Vec<String> {
+    let (parameters, _) = descriptor[1..].split_once(')').expect("a method descriptor");
     let mut types = vec![];
     let mut rest = parameters;
     while !rest.is_empty() {
@@ -289,7 +295,7 @@ pub(crate) fn external_method_name(class: &str, name: &str, descriptor: &str) ->
         types.push(external_type_name(&rest[..len]));
         rest = &rest[len..];
     }
-    format!("{} {}.{name}({})", external_type_name(result), class.replace('/', "."), types.join(", "))
+    types
 }
 
 /// The Java name of the type of a descriptor.

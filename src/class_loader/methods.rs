@@ -518,6 +518,13 @@ impl MethodInfo {
   /// Is it such a method for MethodHandle.invokeBasic?
   pub(crate) fn is_invoke_basic(&self) -> bool { self.has_polymorphic_signature && self.is_native() && self.get_name() == "invokeBasic" }
 
+  /// Method::is_method_handle_intrinsic: invokeBasic and the linkTo* methods with a MemberName.
+  #[cfg(jit)]
+  pub(crate) fn is_method_handle_intrinsic(&self) -> bool {
+    self.has_polymorphic_signature && self.is_native()
+      && matches!(self.get_name(), "invokeBasic" | "linkToVirtual" | "linkToStatic" | "linkToSpecial" | "linkToInterface")
+  }
+
   /// And for MethodHandle.linkToNative?
   #[cfg(jit)]
   pub(crate) fn is_link_to_native(&self) -> bool { self.has_polymorphic_signature && self.is_native() && self.get_name() == "linkToNative" }

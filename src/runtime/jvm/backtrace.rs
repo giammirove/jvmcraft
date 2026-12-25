@@ -6,14 +6,15 @@
 //! numbers, are made when Java asks for them.
 //!
 //! A chunk is an Object[]: { short[] method idnums, int[] bcis, Object[]
-//! mirrors of the methods' classes, next chunk }. HotSpot also keeps the
+//! mirrors of the methods' classes, next chunk, an object if the top frame was
+//! left out as a hidden one }. HotSpot also keeps the
 //! method names and the class version, for classes redefined after the throw,
-//! which we don't support, and a hidden-top-frame mark for helpful
-//! NullPointerException messages.
+//! which we don't support.
 
 use super::*;
 use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::methods::MethodInfo;
+use crate::runtime::oopmap::bytecodes::instruction_starts;
 use crate::runtime::types::{ElemType, Slot};
 use crate::runtime::vframe::VFrame;
 
@@ -21,10 +22,17 @@ const TRACE_METHODS: usize = 0;
 const TRACE_BCIS: usize = 1;
 const TRACE_MIRRORS: usize = 2;
 const TRACE_NEXT: usize = 3;
-const TRACE_SIZE: usize = 4;
+const TRACE_HIDDEN: usize = 4;
+const TRACE_SIZE: usize = 5;
 const TRACE_CHUNK_SIZE: usize = 32;
-/// -XX:MaxJavaStackTraceDepth
-const MAX_STACK_TRACE_DEPTH: usize = 1024;
+
+/// -XX:MaxJavaStackTraceDepth, of which 0 is no limit.
+fn max_stack_trace_depth() -> usize {
+    match crate::runtime::arguments::flags().MaxJavaStackTraceDepth {
+        0 => usize::MAX,
+        depth => depth as usize,
+    }
+}
 
 /// The chunk being filled; written to the heap when full or at the end.
 struct Chunk {
@@ -86,12 +94,13 @@ impl JavaThread {
         // - 0 or more <init> methods for the exception class (skipped)
         // - rest of the stack
         let (mut past_fill, mut past_init) = (false, false);
+        let mut hides_top_frame = false;
         let shows_hidden = crate::runtime::arguments::flags().ShowHiddenFrames;
         // SAFETY: filling in the trace allocates but runs no Java code, so the
         // thread's activations stay as they are.
         let vframes = unsafe { &*(self as *const Self) }.vframes();
         for vframe in vframes {
-            if total == MAX_STACK_TRACE_DEPTH { break; }
+            if total == max_stack_trace_depth() { break; }
             if !past_fill && matches!(vframe, VFrame::Native { method: [_, "fillInStackTrace", _], .. }) { continue; }
             let (method, bci) = self.method_and_bci(&vframe);
             if method.is_null() { continue; }
@@ -105,7 +114,10 @@ impl JavaThread {
                 if m.get_name() == "<init>" && is_a(m.holder()) { continue; }
                 past_init = true;
             }
-            if (m.is_hidden() && !shows_hidden) || m.holder().is_null() { continue; }
+            if (m.is_hidden() && !shows_hidden) || m.holder().is_null() {
+                hides_top_frame |= total == 0;
+                continue;
+            }
 
             if chunk.len == TRACE_CHUNK_SIZE {
                 last = self.push_backtrace_chunk(&mut chunk, last)?;
@@ -119,6 +131,7 @@ impl JavaThread {
         }
         last = self.push_backtrace_chunk(&mut chunk, last)?;
         if head == 0 { head = last; }
+        if hides_top_frame { vm!(self, heap).get_array_view(head)?.set(TRACE_HIDDEN, Slot::obj_ref(head))?; }
 
         let t = vm!(self, heap).get_obj_view(throwable)?;
         types::THROWABLE_BACKTRACE.write(&t, Slot::obj_ref(head))?;
@@ -200,6 +213,27 @@ impl JavaThread {
             chunk = c.get(TRACE_NEXT)?.as_ref();
         }
         Ok(out)
+    }
+
+    /// java_lang_Throwable::get_top_method_and_bci: None if that frame isn't in the backtrace.
+    fn top_method_and_bci(&self, throwable: ju4) -> Result<Option<(&'static MethodInfo, usize)>> {
+        let heap = vm!(self, heap);
+        let backtrace = heap.get_obj_view(throwable)?.get(&types::THROWABLE_BACKTRACE)?.as_ref();
+        if backtrace == 0 || !heap.get_array_view(backtrace)?.get(TRACE_HIDDEN)?.is_null() { return Ok(None); }
+        let Some(&(method, pc)) = self.backtrace_frames(backtrace)?.first() else { return Ok(None) };
+        // SAFETY: methods stay as long as the VM.
+        let Some(method) = (unsafe { method.as_ref() }) else { return Ok(None) };
+        // The interpreter can have been past some operands of the instruction.
+        let code = method.get_code().map_or(&[][..], |code| code.get_code_vec());
+        Ok(instruction_starts(code).into_iter().take_while(|&start| start <= pc).last().map(|bci| (method, bci)))
+    }
+
+    /// JVM_GetExtendedNPEMessage
+    pub(crate) fn extended_null_pointer_message(&mut self, exception: ju4) -> Result<Slot> {
+        if !crate::runtime::arguments::flags().ShowCodeDetailsInExceptionMessages { return Ok(Slot::NULL); }
+        let message = self.top_method_and_bci(exception)?.and_then(|(method, bci)| crate::runtime::bytecode_utils::null_pointer_message(method, bci));
+        let Some(message) = message else { return Ok(Slot::NULL) };
+        Ok(Slot::obj_ref(vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &message)?))
     }
 
     /// java_lang_Throwable::get_stack_trace_elements
@@ -348,7 +382,7 @@ impl JavaThread {
         self.init_class("java/lang/StackTraceElement")?;
         match self.stacks_of(&[thread], false).pop().flatten() {
             Some(mut stack) if !stack.is_empty() => {
-                stack.truncate(MAX_STACK_TRACE_DEPTH);
+                stack.truncate(max_stack_trace_depth());
                 Ok(Slot::obj_ref(self.new_stack_trace(&stack)?))
             }
             _ => Ok(Slot::NULL),

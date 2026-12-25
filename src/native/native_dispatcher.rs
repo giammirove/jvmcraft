@@ -662,9 +662,6 @@ impl JavaThread {
       ("java/lang/Thread", "dumpThreads", "([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;") => Self::nat_thread_dump_threads,
       ("java/lang/Thread", "getStackTrace0", "()Ljava/lang/Object;") => Self::nat_thread_get_stack_trace0,
       ("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;") => Self::nat_thread_get_threads,
-      // getExtendedNPEMessage(): the helpful "because x.y is null" detail HotSpot
-      // synthesizes from bytecode analysis. Optional — returning null yields the
-      // plain NPE message, which is valid behavior.
       ("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;") => Self::nat_null_pointer_exception_get_extended_npe_message,
       ("java/lang/Thread", "clearInterruptEvent", "()V") => Self::nat_thread_clear_interrupt_event,
       ("java/lang/Thread", "interrupt0", "()V") => Self::nat_thread_interrupt0,
@@ -1347,8 +1344,7 @@ impl JavaThread {
   /// `("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_null_pointer_exception_get_extended_npe_message(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv();
-    Ok(types::Slot::NULL)
+    self.extended_null_pointer_message(args.recv().as_ref())
   }
 
   /// `("java/lang/Thread", "clearInterruptEvent", "()V")`

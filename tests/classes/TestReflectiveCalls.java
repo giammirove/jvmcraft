@@ -53,6 +53,7 @@ public class TestReflectiveCalls {
         show("exact", () -> all.invoke(null, true, (byte) 1, 'c', (short) 2, 3, 4L, 5f, 6d, "o"));
         show("widened", () -> all.invoke(null, false, (byte) 1, 'c', (byte) 2, 'd', 'e', 1L << 40, 7f, null));
         show("narrowed", () -> all.invoke(null, true, 1, 'c', (short) 2, 3, 4L, 5f, 6d, "o"));
+        show("null", () -> all.invoke(null, null, (byte) 1, 'c', (short) 2, 3, 4L, 5f, 6d, "o"));
         show("no box", () -> all.invoke(null, "true", (byte) 1, 'c', (short) 2, 3, 4L, 5f, 6d, "o"));
         show("few", () -> all.invoke(null, true));
         show("wrong class", () -> method(TestReflectiveCalls.class, "fails").invoke(null, 5));
@@ -65,6 +66,7 @@ public class TestReflectiveCalls {
         show("interface", () -> method(Shape.class, "sides").invoke(new Named()));
         show("private", () -> method(Base.class, "who").invoke(new Derived()));
         show("virtual", () -> method(Base.class, "open").invoke(new Derived()));
+        show("null receiver", () -> method(Base.class, "open").invoke(null));
         show("other receiver", () -> method(Base.class, "open").invoke("text"));
         show("array", () -> Object.class.getMethod("getClass").invoke((Object) new int[0]));
         return 1;

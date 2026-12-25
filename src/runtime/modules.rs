@@ -145,11 +145,6 @@ impl Modules {
 
   pub(crate) fn package(&self, name: &str) -> Option<&'static PackageEntry> { self.tables.read().packages.get(name).copied() }
 
-  /// The module of a class of this loader.
-  pub(crate) fn of_class(&self, class: &str) -> &'static ModuleEntry {
-    package_of(class).and_then(|p| self.package(p)).map_or(self.unnamed, |p| p.module)
-  }
-
   pub(crate) fn add_packages(&self, module: &'static ModuleEntry, packages: Vec<String>) {
     let mut tables = self.tables.write();
     for name in packages { tables.packages.entry(name).or_insert_with(|| PackageEntry::new(module)); }
@@ -200,9 +195,8 @@ mod tests {
   fn a_package_is_in_one_module_of_a_loader() {
     let modules = Modules::new();
     let a = modules.add("a", vec!["p".into(), "p/q".into()]).ok().unwrap();
-    assert!(std::ptr::eq(modules.of_class("p/q/C"), a));
-    assert!(std::ptr::eq(modules.of_class("q/C"), modules.unnamed));
-    assert!(std::ptr::eq(modules.of_class("C"), modules.unnamed));
+    assert!(modules.package("p/q").is_some_and(|package| std::ptr::eq(package.module, a)));
+    assert!(modules.package("q").is_none());
     assert!(matches!(modules.add("a", vec![]), Err(Duplicate::Module)));
     assert!(matches!(modules.add("b", vec!["r".into(), "p".into()]), Err(Duplicate::Package { name, .. }) if name == "p"));
     assert!(modules.package("r").is_none());

@@ -467,6 +467,7 @@ impl JavaThread {
                     &method_type,
                     arg_count,
                     is_native,
+                    None,
                 );
             } else {
                 self.virtual_ic_populate(
@@ -505,6 +506,17 @@ impl JavaThread {
     fn invokespecial_receiver_is_null(&self, arg_slots: usize) -> bool {
         let frame = self.frames.last().unwrap();
         frame.stack_top > arg_slots && self.arena.buf()[frame.stack_top - arg_slots - 1].is_null()
+    }
+
+    /// LinkResolver::runtime_resolve_special_method: the verifier leaves the receiver of a call from an
+    /// interface to this.
+    fn check_special_receiver(&mut self, sender: &class_file::ClassFile, arg_slots: usize) -> Result<()> {
+        let receiver = self.arena.buf()[self.frames.last().expect("a caller").stack_top - arg_slots - 1].as_ref();
+        // SAFETY: classes stay as long as the VM.
+        let class = unsafe { &*vm!(self, heap).obj_klass(receiver) };
+        if self.klass_is_subtype_of(class, sender)? { return Ok(()); }
+        let message = format!("Receiver class {} must be the current class or a subtype of interface {}", class.external_name(), sender.external_name());
+        Err(self.alloc_exception_msg("java/lang/IllegalAccessError", &message).into())
     }
 
     pub(crate) fn exec_invokespecial(&mut self) -> Option<types::Slot> {
@@ -610,7 +622,14 @@ impl JavaThread {
             self.pending_exception = Some(self.alloc_exception("java/lang/NullPointerException").0);
             return None;
         }
-        if !caller_ptr.is_null()
+        // SAFETY: as above.
+        let sender = unsafe { caller_ptr.as_ref() }.filter(|caller| caller.is_interface() && &*method_name != "<init>");
+        if let Some(Err(e)) = sender.map(|sender| self.check_special_receiver(sender, arg_count)) {
+            self.pending_exception = Some(self.report_to_exception(&e).0);
+            return None;
+        }
+        // As InterpreterRuntime::resolve_invoke, for that check: calls from an interface are resolved each time.
+        if !caller_ptr.is_null() && sender.is_none()
         {
             let cached_code = if is_native { None } else {
                 vm!(self, class_loader).linked_code(&class_name, &method_name, &method_type)
@@ -846,8 +865,11 @@ impl JavaThread {
 
         // Populate IC for next call.
         if !iface_class_ptr.is_null() && resolved.is_private() {
-            self.private_ic_populate(iface_class_ptr, index, &method_class, &method_name, &method_type, arg_count, method.is_native());
-        } else if !iface_class_ptr.is_null() {
+            self.private_ic_populate(iface_class_ptr, index, &method_class, &method_name, &method_type, arg_count, method.is_native(),
+                Some((receiver_class, unsafe { &*resolved.holder() })));
+        } else if !iface_class_ptr.is_null() && (unsafe { &*resolved.holder() }.is_interface() || resolved.is_final()) {
+            // As ConstantPoolCache::set_direct_or_vtable_call, calls of java.lang.Object's methods are
+            // resolved each time, but for final ones: the vtable doesn't tell who implements the interface.
             // Link-time interface method resolution (JVMS §5.4.3.4, HotSpot
             // LinkResolver::resolve_interface_call): an interface method is
             // selected through the receiver's itable by (interface, index);
@@ -1024,7 +1046,8 @@ impl JavaThread {
     pub(crate) const INVOKEHANDLE_SLOT: i32 = -4;
 
     /// IC-populate for a private (statically bound) invokevirtual target.
-    /// Mirrors HotSpot's ConstantPoolCache direct_call entry.
+    /// Mirrors HotSpot's ConstantPoolCache direct_call entry. `implementor`, for a method of an
+    /// interface: a class that implements it, and the interface.
     fn private_ic_populate(
         &mut self,
         caller_class_ptr: *const class_file::ClassFile,
@@ -1034,6 +1057,7 @@ impl JavaThread {
         method_type: &Arc<str>,
         arg_count: usize,
         is_native: bool,
+        implementor: Option<(*const class_file::ClassFile, &class_file::ClassFile)>,
     ) {
         let caller = unsafe { &mut *(caller_class_ptr as *mut class_file::ClassFile) };
         if (cp_index as usize) >= caller.resolved_virtuals.len() {
@@ -1052,12 +1076,12 @@ impl JavaThread {
                 arg_count,
                 is_native,
                 vtable_slot: Self::PRIVATE_DIRECT_SLOT,
-                receiver_klass: 0,
+                receiver_klass: implementor.map_or(0, |(class, _)| class as u64),
                 linked_method: 0,
                 cached_code,
                 intrinsic: false,
                 mono_fast: false,
-                itable: None,
+                itable: implementor.map(|(_, interface)| class_file::ItableRef { iface: interface, index: 0 }),
                 native_link: crate::native::native_args::NativeLink::new(),
             });
     }
@@ -1155,6 +1179,12 @@ impl JavaThread {
             let receiver_pos = frame.stack_start + stack_len - r.arg_count - 1;
             if self.arena.buf()[receiver_pos].as_ref() == 0 {
                 return Ok(None); // cold path throws the NPE
+            }
+            if let Some(checked) = r.itable {
+                // SAFETY: classes stay as long as the VM.
+                let interface = unsafe { &*checked.iface };
+                let receiver_class = vm!(self, heap).obj_klass(self.arena.buf()[receiver_pos].as_ref());
+                if !self.klass_is_subtype_of(receiver_class, interface)? { return Ok(None); } // the cold path throws
             }
             if r.is_native {
                 self.call_native_linked(&r.native_link, false, &r.declaring_class, &r.method_name, &r.method_desc)?;

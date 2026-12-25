@@ -773,6 +773,7 @@ impl<'a> GraphBuilder<'a> {
             args.push(v);
         }
         let (mut target, mut has_receiver, mut dependency) = (site.target, site.has_receiver, site.dependency);
+        if let Some(klass) = site.receiver_constraint { self.append_node(BasicType::Void, Node::CheckReceiver { obj: args[0], klass }); }
         // GraphBuilder::profile_call
         if let (CallTarget::Selected(_), Some(p)) = (target, self.profile()) {
             self.append_node(BasicType::Void, Node::NullCheck(args[0]));

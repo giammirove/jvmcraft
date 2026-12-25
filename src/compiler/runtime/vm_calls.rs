@@ -82,13 +82,17 @@ pub(crate) enum TrapReason {
     Predicate,
     /// The number that a loop counts could overflow.
     LoopLimit,
+    /// The receiver doesn't implement the interface that the call is for: the interpreter throws.
+    ReceiverConstraint,
 }
 
 impl TrapReason {
-    pub(crate) const ALL: [TrapReason; 12] = {
+    pub(crate) const ALL: [TrapReason; 13] = {
         use TrapReason::*;
-        [Unresolved, NullAssert, NullCheck, NullSeen, RangeCheck, DivisionByZero, ClassCheck, ArrayCheck, Bimorphic, UnstableIf, Predicate, LoopLimit]
+        [Unresolved, NullAssert, NullCheck, NullSeen, RangeCheck, DivisionByZero, ClassCheck, ArrayCheck, Bimorphic, UnstableIf, Predicate, LoopLimit, ReceiverConstraint]
     };
+    /// Whether the code stays right, however often it happens (Action_none).
+    pub(crate) fn is_harmless(self) -> bool { self == TrapReason::ReceiverConstraint }
     /// Whether the code is wrong from the first time on (Action_reinterpret), and not only if
     /// it happens often (Action_maybe_recompile).
     pub(crate) fn invalidates(self) -> bool { matches!(self, TrapReason::Unresolved | TrapReason::NullAssert | TrapReason::NullSeen | TrapReason::UnstableIf) }
@@ -147,7 +151,7 @@ impl VmCall {
             VmCall::CheckCast => { thread.check_cast(klass(), y); 0 }
             VmCall::CheckReceiver => {
                 let sub = vm!(thread, heap).obj_klass(y);
-                if !matches!(thread.klass_is_subtype_of(sub, klass()), Ok(true)) { thread.uncommon_trap(None); }
+                if !matches!(thread.klass_is_subtype_of(sub, klass()), Ok(true)) { thread.uncommon_trap(Some(TrapReason::ReceiverConstraint)); }
                 0
             }
             VmCall::InstanceOf => {

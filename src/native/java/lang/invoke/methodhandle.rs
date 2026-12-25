@@ -185,47 +185,53 @@ impl JavaThread {
     Ok(method_type_ref)
   }
 
-  /// The linkTo* methods, whose last argument is a MemberName (method_handle_entry_linkToVirtual and so on in
-  /// methodHandles_zero.cpp): the resolved method is its vmtarget. The class of the receiver selects, by the vmindex or by
-  /// its itable. Then the stack is cut to the parameters of the target, which is entered in place, or called if it is
-  /// native. `arg_slots`: of all arguments.
-  pub(crate) fn link_to_intrinsic(&mut self, kind: u8, arg_slots: usize) -> Result<()> {
-    let null_pointer = |this: &mut Self| Err(this.alloc_exception("java/lang/NullPointerException").into());
-    let top = self.frames.last().ok_or_else(|| eyre!("linkTo: no caller"))?.stack_top;
-    let member_name = self.arena.buf()[top - 1].as_ref();
-    if member_name == 0 { return null_pointer(self); }
+  /// The method that a MemberName has been resolved to: its vmtarget.
+  fn member_target(&mut self, member_name: ju4) -> Result<&'static MethodInfo> {
+    if member_name == 0 { return Err(self.alloc_exception("java/lang/NullPointerException").into()); }
     let target = self.wks_read(&MN_VMTARGET, member_name).map_or(0, |target| target.as_long()) as usize as *const MethodInfo;
     // SAFETY: a method and its class stay as long as the VM.
-    let target = unsafe { target.as_ref() }.ok_or_else(|| eyre!("linkTo: a MemberName that isn't resolved"))?;
+    unsafe { target.as_ref() }.ok_or_else(|| eyre!("linkTo: a MemberName that isn't resolved"))
+  }
+
+  /// What a linkTo* method calls (method_handle_entry_linkToVirtual and so on in methodHandles_zero.cpp), given
+  /// the `target` of the MemberName: that, or what the class of the receiver selects for it, by the vmindex or
+  /// by its itable. `receiver` is ignored for a static method. None: the exception is pending.
+  fn select_target(&mut self, kind: u8, member_name: ju4, target: &'static MethodInfo, receiver: ju4) -> Result<Option<&'static MethodInfo>> {
+    if target.is_static() { return Ok(Some(target)); }
+    if receiver == 0 { return Err(self.alloc_exception("java/lang/NullPointerException").into()); }
+    if !matches!(kind, MH_LINK_VIRTUAL | MH_LINK_INTERFACE) { return Ok(Some(target)); }
+    // SAFETY: classes stay as long as the VM.
+    let class = unsafe { &*vm!(self, heap).obj_klass(receiver) };
+    let slot = if kind == MH_LINK_VIRTUAL {
+      self.wks_read(&MN_VMINDEX, member_name).and_then(|index| usize::try_from(index.as_long()).ok())
+    } else {
+      class.itable_slot(ItableRef { iface: target.holder(), index: target.idnum as u32 })
+    };
+    match slot.and_then(|slot| class.vtable.get(slot)) {
+      // SAFETY: as above.
+      Some(entry) if !entry.is_abstract() => Ok(Some(unsafe { &*entry.0 })),
+      Some(entry) => Err(self.abstract_method_error(target, Some(entry), Some(class))),
+      None if kind == MH_LINK_INTERFACE => {
+        // SAFETY: as above.
+        let interface = unsafe { &*target.holder() };
+        if self.klass_is_subtype_of(class, interface)? { return Err(self.abstract_method_error(target, None, Some(class))); }
+        self.throw_not_implemented(class.get_name(), interface.get_name());
+        Ok(None)
+      }
+      None => Err(eyre!("linkToVirtual: {} has no method with this index", class.get_name())),
+    }
+  }
+
+  /// A linkTo* method, whose last argument is a MemberName. The stack is cut to the parameters of the target,
+  /// which is entered in place, or called if it is native. `arg_slots`: of all arguments.
+  pub(crate) fn link_to_intrinsic(&mut self, kind: u8, arg_slots: usize) -> Result<()> {
+    let top = self.frames.last().ok_or_else(|| eyre!("linkTo: no caller"))?.stack_top;
+    let member_name = self.arena.buf()[top - 1].as_ref();
+    let target = self.member_target(member_name)?;
     let num_args = target.size_of_parameters();
     if num_args >= arg_slots { return Err(eyre!("linkTo: {} has more parameters than there are arguments", target.get_name())); }
-    let receiver = if target.is_static() { None } else { Some(self.arena.buf()[top - 1 - num_args].as_ref()) };
-    if receiver == Some(0) { return null_pointer(self); }
-    let method = match receiver {
-      Some(receiver) if matches!(kind, MH_LINK_VIRTUAL | MH_LINK_INTERFACE) => {
-        // SAFETY: as above.
-        let class = unsafe { &*vm!(self, heap).obj_klass(receiver) };
-        let slot = if kind == MH_LINK_VIRTUAL {
-          self.wks_read(&MN_VMINDEX, member_name).and_then(|index| usize::try_from(index.as_long()).ok())
-        } else {
-          class.itable_slot(ItableRef { iface: target.holder(), index: target.idnum as u32 })
-        };
-        match slot.and_then(|slot| class.vtable.get(slot)) {
-          // SAFETY: as above.
-          Some(entry) if !entry.is_abstract() => unsafe { &*entry.0 },
-          Some(entry) => return Err(self.abstract_method_error(target, Some(entry), Some(class))),
-          None if kind == MH_LINK_INTERFACE => {
-            // SAFETY: as above.
-            let interface = unsafe { &*target.holder() };
-            if self.klass_is_subtype_of(class, interface)? { return Err(self.abstract_method_error(target, None, Some(class))); }
-            self.throw_not_implemented(class.get_name(), interface.get_name());
-            return Ok(());
-          }
-          None => return Err(eyre!("linkToVirtual: {} has no method with this index", class.get_name())),
-        }
-      }
-      _ => target,
-    };
+    let first = self.arena.buf()[top - 1 - num_args].as_ref();
+    let Some(method) = self.select_target(kind, member_name, target, first)? else { return Ok(()) };
     // SAFETY: as above.
     let holder = unsafe { &*method.holder() };
     if method.is_static() && !holder.is_fully_initialized() {
@@ -240,6 +246,32 @@ impl JavaThread {
     if method.is_invoke_basic() { self.invoke_basic_intrinsic(num_args - 1) }
     else if method.is_native() { self.call_native_method(method) }
     else { self.push_basic_target_ptr_overlap(method, num_args).map(|_| ()) }
+  }
+
+  /// The method that a call of `intrinsic`, which is invokeBasic or a linkTo* method, goes to. A MemberName
+  /// is taken off the arguments. None: the exception is pending.
+  #[cfg(jit)]
+  pub(crate) fn method_handle_target(&mut self, intrinsic: &MethodInfo, args: &mut smallvec::SmallVec<[(crate::compiler::ci::signature::BasicType, types::Slot); 16]>) -> Result<Option<&'static MethodInfo>> {
+    let first = args.first().map_or(0, |(_, value)| value.as_ref());
+    let target = if intrinsic.is_invoke_basic() {
+      // SAFETY: a method stays as long as the VM.
+      self.invoke_basic_target(first)?.map(|target| unsafe { &*target })
+    } else {
+      let member_name = args.pop().map_or(0, |(_, value)| value.as_ref());
+      let target = self.member_target(member_name)?;
+      self.select_target(mh_link_id("java/lang/invoke/MethodHandle", intrinsic.get_name()), member_name, target, first)?
+    };
+    let Some(target) = target else { return Ok(None) };
+    // SAFETY: as above.
+    let holder = unsafe { &*target.holder() };
+    if target.is_static() && !holder.is_fully_initialized() {
+      let _scope = self.scratch_scope();
+      let roots: Vec<_> = args.iter().map(|&(ty, value)| (ty == crate::compiler::ci::signature::BasicType::Object).then(|| self.gc_root(value.as_ref()))).collect();
+      self.init_class(holder.get_name())?;
+      for (arg, root) in args.iter_mut().zip(roots) { if let Some(root) = root { arg.1 = types::Slot::obj_ref(root.get()); } }
+      if self.has_pending() { return Ok(None); }
+    }
+    Ok(Some(target))
   }
 
   /// A well-known field of `obj` (HotSpot `obj->obj_field(offset)` with the

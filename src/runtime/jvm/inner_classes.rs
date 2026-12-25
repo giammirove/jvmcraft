@@ -17,16 +17,17 @@ impl JavaThread {
         self.class_named(name).map(Some)
     }
 
-    /// Whether `holder` means `class` with this name. ConstantPool::klass_name_at_matches comes first:
-    /// other classes aren't loaded.
-    fn is_named(&mut self, holder: &'static ClassFile, name: &str, class: &'static ClassFile) -> Result<bool> {
+    /// Whether `holder` means `class` with a constant, given with its name. ConstantPool::klass_name_at_matches
+    /// comes first: other classes aren't loaded. The name that a hidden class has for itself is in no loader.
+    fn is_named(&mut self, holder: &'static ClassFile, (index, name): (u16, &str), class: &'static ClassFile) -> Result<bool> {
+        if index != 0 && index == holder.this_class_index() { return Ok(std::ptr::eq(holder, class)); }
         Ok(name == symbolic_name(class.get_name()) && self.resolve_class_for(holder, name)? == class.get_name())
     }
 
     /// InstanceKlass::find_inner_classes_attr: what the class says of itself.
     pub(crate) fn inner_class_entry(&mut self, class: &'static ClassFile) -> Result<Option<&'static InnerClassesClass>> {
         for entry in entries(class) {
-            if self.is_named(class, entry.get_inner_class_name(), class)? { return Ok(Some(entry)); }
+            if self.is_named(class, entry.inner_class(), class)? { return Ok(Some(entry)); }
         }
         Ok(None)
     }
@@ -40,7 +41,7 @@ impl JavaThread {
             (outer, _) => (outer, true),
         };
         let outer = self.resolve_class_for(class, outer)?;
-        if outer.starts_with('[') { return Err(self.inner_classes_disagree(&outer, class.get_name())); }
+        if outer.starts_with('[') { return Err(self.inner_classes_disagree(&symbolic_name(&outer).replace('/', "."), class)); }
         let outer = self.class_named(&outer)?;
         self.check_for_inner_class(outer, class, is_member)?;
         Ok(is_member.then_some(outer))
@@ -50,7 +51,7 @@ impl JavaThread {
     pub(crate) fn declared_classes(&mut self, class: &'static ClassFile) -> Result<Vec<&'static ClassFile>> {
         let mut members = vec![];
         for entry in entries(class).iter().filter(|entry| !entry.get_inner_class_name().is_empty()) {
-            if !self.is_named(class, entry.get_outer_class_name(), class)? { continue; }
+            if !self.is_named(class, entry.outer_class(), class)? { continue; }
             let member = self.resolve_class_for(class, entry.get_inner_class_name())?;
             let member = self.class_named(&member)?;
             self.check_for_inner_class(class, member, true)?;
@@ -62,17 +63,17 @@ impl JavaThread {
     /// Reflection::check_for_inner_class: both have to know of each other.
     fn check_for_inner_class(&mut self, outer: &'static ClassFile, inner: &'static ClassFile, is_member: bool) -> Result<()> {
         for entry in entries(outer) {
-            let is_of_outer = match entry.get_outer_class_name() {
-                "" => !is_member,
-                name => is_member && self.is_named(outer, name, outer)?,
+            let is_of_outer = match entry.outer_class() {
+                (_, "") => !is_member,
+                constant => is_member && self.is_named(outer, constant, outer)?,
             };
-            if is_of_outer && self.is_named(outer, entry.get_inner_class_name(), inner)? { return Ok(()); }
+            if is_of_outer && self.is_named(outer, entry.inner_class(), inner)? { return Ok(()); }
         }
-        Err(self.inner_classes_disagree(outer.get_name(), inner.get_name()))
+        Err(self.inner_classes_disagree(&outer.external_name(), inner))
     }
 
-    fn inner_classes_disagree(&mut self, outer: &str, inner: &str) -> color_eyre::Report {
-        let [outer, inner] = [outer, inner].map(|name| symbolic_name(name).replace('/', "."));
+    fn inner_classes_disagree(&mut self, outer: &str, inner: &ClassFile) -> color_eyre::Report {
+        let inner = inner.external_name();
         self.alloc_exception_msg("java/lang/IncompatibleClassChangeError", &format!("{outer} and {inner} disagree on InnerClasses attribute")).into()
     }
 }

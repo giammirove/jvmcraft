@@ -96,6 +96,12 @@ impl JavaThread {
             let values: SmallVec<[u64; 16]> = args.map(|(_, value)| value.0).collect();
             return Ok(self.link_to_native(descriptor, &values)?.0);
         }
+        // The machine code of MethodHandles::generate_method_handle_intrinsic
+        if method.is_method_handle_intrinsic() {
+            let mut args = args.collect();
+            let Some(target) = self.method_handle_target(method, &mut args)? else { return Ok(0) };
+            return self.call_method(target, args.into_iter());
+        }
         if method.is_native() {
             let receiver = if method.is_static() { None } else { args.next().map(|a| a.1.as_ref()) };
             // Filled where it stays: a copy right after the writes would have to wait for them.

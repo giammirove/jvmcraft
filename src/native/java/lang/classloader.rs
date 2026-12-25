@@ -139,105 +139,88 @@ impl JavaThread {
     Ok(ret_value)
   }
 
-  //static native Class<?> defineClass0(ClassLoader loader,
-  //                                Class<?> lookup,
-  //                                String name,
-  //                                byte[] b, int off, int len,
-  //                                ProtectionDomain pd,
-  //                                boolean initialize,
-  //                                int flags,
-  //                                Object classData);
-  //
+  /// `defineClass0(loader, lookup, name, bytes, offset, length, protectionDomain, initialize, flags, classData)`:
+  /// jvm_lookup_define_class
   fn exec_native_define_class0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-
-    let class_data = args.params[9]; // may be null
-    let flags = args.params[8].as_int();
-    let initialize = args.params[7].as_int() != 0;
-
-    let protection_domain = self.gc_root(args.params[6].as_ref()); // may be null
-    let len = args.params[5].as_int() as usize;
-    let off = args.params[4].as_int() as usize;
-    let _byte_array_ref = self.non_null_ref(args.params[3].as_ref())?;
-    let name_ref = args.params[2].as_ref();
-    let lookup_ref = args.params[1].as_ref(); // lookup (context) class, may be null
-
-    let options = [args.params[0].as_ref(), lookup_ref, _byte_array_ref, name_ref, class_data.as_ref()].map(|r| self.gc_root(r));
-    // JVM_LookupDefineClass: a nestmate is in the nest of the lookup class.
-    const NESTMATE_CLASS: i32 = 0x1;
-    let dynamic_nest_host = if flags & NESTMATE_CLASS != 0 { Some(self.nest_host_of(lookup_ref)?) } else { None };
-    let [loader, lookup_ref, _byte_array_ref, name_ref, class_data] = options.map(|r| r.get());
-
-    let name = dotclass_to_class(&vm!(self, heap).get_string(name_ref)?);
-
-    let data = vm!(self, heap).get_array_view(_byte_array_ref)?.bytes()[off..off + len].to_vec();
-
+    const NESTMATE: i32 = 0x1;
     const HIDDEN_CLASS: i32 = 0x2;
-    let (lookup, class_data, loader) = (self.gc_root(lookup_ref), self.gc_root(class_data), self.gc_root(loader));
-    let mut new_class_file = ClassBox::new(self.parse_class(&data, Some(&name), loader.get(), flags & HIDDEN_CLASS != 0)?)?;
-    let data = class_data;
-    let class_loader_slot = self.link_to_loader(&mut new_class_file, types::Slot::obj_ref(loader.get()))?;
-    let (lookup_ref, class_data) = (lookup.get(), types::Slot::obj_ref(data.get()));
+    const STRONG_LOADER_LINK: i32 = 0x4;
+    const ACCESS_VM_ANNOTATIONS: i32 = 0x8;
+    const SOURCE: &str = "__JVM_LookupDefineClass__";
+    let refuse = |jt: &mut Self, message: &str| Err(jt.alloc_exception_msg("java/lang/IllegalArgumentException", message).into());
 
-    // HIDDEN_CLASS (MethodHandleNatives / Lookup.ClassOption = 0x2): HotSpot
-    // ALWAYS mangles a hidden class's name to a unique "<name>+<suffix>"
-    // (external form "<name>/<suffix>", JEP 371) and re-points its this_class
-    // CP entry to it. Mangling only on a name clash left the FIRST hidden class
-    // under the bare name, so later same-named hidden classes' self-references
-    // (this_class) resolved to that first class — JDK 25 StringConcatFactory
-    // then ran another concat shape's helpers with mismatched arguments.
-    let name = if (flags & HIDDEN_CLASS) != 0 {
-      let name = new_class_file.unique_name(&name);
-      new_class_file.set_hidden_name(name.clone())?;
-      name
+    let [offset, length, initialize, flags] = [4, 5, 7, 8].map(|i| args.params[i].as_int());
+    let has_flag = |flag: i32| flags & flag != 0;
+    let _scope = self.scratch_scope();
+    let bytes = self.non_null_ref(args.params[3].as_ref())?;
+    let bytes = vm!(self, heap).get_array_view(bytes)?.bytes()[offset as usize..][..length as usize].to_vec();
+    let [loader, lookup, name, protection_domain, class_data] = [0, 1, 2, 6, 9].map(|i| self.gc_root(args.params[i].as_ref()));
+    if lookup.get() == 0 { return refuse(self, "Lookup class is null"); }
+    // SAFETY: classes stay as long as the VM.
+    let lookup_class = unsafe { &*vm!(self, heap).mirror_klass(lookup.get())? };
+    let nest_host = if has_flag(NESTMATE) { Some(self.nest_host_of(lookup.get())?) } else { None };
+
+    if !has_flag(HIDDEN_CLASS) {
+      let wrong = if class_data.get() != 0 { Some("classData is only applicable for hidden classes".to_owned()) }
+        else if has_flag(NESTMATE) { Some("dynamic nestmate is only applicable for hidden classes".to_owned()) }
+        else if !has_flag(STRONG_LOADER_LINK) { Some("an ordinary class must be strongly referenced by its defining loader".to_owned()) }
+        else if has_flag(ACCESS_VM_ANNOTATIONS) { Some("vm annotations only allowed for hidden classes".to_owned()) }
+        else if flags != STRONG_LOADER_LINK { Some(format!("invalid flag {flags:#x}")) }
+        else { None };
+      if let Some(wrong) = wrong { return refuse(self, &wrong); }
+    }
+
+    let name = self.expected_name(name.get())?;
+    let mirror = if has_flag(HIDDEN_CLASS) {
+      let source = nest_host.map_or_else(|| SOURCE.to_owned(), |host| class_to_dotclass(host.get_name()));
+      self.define_hidden_class(&loader, name.as_deref(), &bytes, nest_host, &source)?
     } else {
-      new_class_file.set_name(name.clone());
-      name
+      let source = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), SOURCE)?;
+      self.define_class(types::Slot::obj_ref(loader.get()), name.as_deref(), &bytes, protection_domain.get(), source)?.as_ref()
     };
+    let mirror = self.gc_root(mirror);
+    // SAFETY: as above.
+    let class = unsafe { &*vm!(self, heap).mirror_klass(mirror.get())? };
+    if has_flag(HIDDEN_CLASS) {
+      let view = vm!(self, heap).get_obj_view(mirror.get())?;
+      view.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
+      if class_data.get() != 0 { view.put_field("classData", types::Slot::obj_ref(class_data.get()))?; }
+    }
+    if (!has_flag(HIDDEN_CLASS) || has_flag(NESTMATE)) && !lookup_class.is_in_package_of(class) {
+      return refuse(self, "Lookup class and defined class are in different packages");
+    }
+    if initialize != 0 {
+      self.init_class(class.get_name())?;
+      self.check_pending()?;
+    }
+    Ok(types::Slot::obj_ref(mirror.get()))
+  }
 
-    log_class_load(&name, &dynamic_nest_host.map_or_else(|| "__JVM_LookupDefineClass__".to_owned(), |host| class_to_dotclass(host.get_name())));
-    vm!(self, class_loader).add_class_file(&name, new_class_file)?;
-
-    if let Some(host) = dynamic_nest_host {
+  /// SystemDictionary::resolve_hidden_class_from_stream: the mirror of a class that no name leads to.
+  fn define_hidden_class(&mut self, loader: &GcRoot, name: Option<&str>, bytes: &[u8], nest_host: Option<&'static ClassFile>, source: &str) -> Result<ju4> {
+    let mut class_file = ClassBox::new(self.parse_class(bytes, name, loader.get(), true)?)?;
+    let defining_loader = self.link_to_loader(&mut class_file, types::Slot::obj_ref(loader.get()))?;
+    // ClassFileParser::mangle_hidden_class_name, of the name that was asked for: the file can have another.
+    let name = class_file.unique_name(name.unwrap_or(class_file.get_name()));
+    class_file.set_hidden_name(name.clone())?;
+    log_class_load(&name, source);
+    vm!(self, class_loader).add_class_file(&name, class_file)?;
+    if let Some(host) = nest_host {
       vm!(self, class_loader).get(&name)?.nest_host.store(std::ptr::from_ref(host).cast_mut(), std::sync::atomic::Ordering::Release);
     }
+    self.new_mirror_of_loader(&name, defining_loader)
+  }
 
-    // Store classLoader as a Type on the class instance
-    let class_loader_type = if class_loader_slot.is_null() {
-      types::Slot::NULL
-    } else {
-      types::Slot::obj_ref(class_loader_slot.as_ref())
-    };
-
-    let new_class_obj = self.get_class_instance_mut(&name)?;
-    new_class_obj.new_field("classLoader", class_loader_type)?;
-    new_class_obj.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
-    // InstanceKlass::set_package: a hidden class is in the package of the lookup class,
-    // with its loader, and so in its module.
-    if lookup_ref != 0 {
-      let module = vm!(self, heap).get_obj_view(lookup_ref)?.get_field("module")?;
-      new_class_obj.put_field("module", module)?;
+  /// java_lang_Class::create_mirror for a class that has just been defined. Its module is that of its package.
+  fn new_mirror_of_loader(&mut self, class: &str, loader: types::Slot) -> Result<ju4> {
+    let mirror = self.get_class_instance_mut(class)?;
+    if !loader.is_null() {
+      mirror.put_field("classLoader", loader)?;
+      let named = self.class_named(class)?.module().map_or(0, |module| module.module());
+      let module = if named != 0 { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get(&types::LOADER_UNNAMED_MODULE)? };
+      mirror.put_field("module", module)?;
     }
-    // Store class data so MethodHandles.classData() can retrieve it
-    if !class_data.is_null() {
-      new_class_obj.new_field("classData", types::Slot::obj_ref(class_data.as_ref()))?;
-    }
-    let new_class_ref = new_class_obj.get_ref();
-
-    if initialize {
-      // init_class runs the (hidden) class's <clinit> — GC-capable. A moving GC
-      // there evacuates the Class mirror; the `new_class_ref` captured above would
-      // then dangle (this native runs INSIDE the invokedynamic bootstrap, so the
-      // stranded mirror flows into InvokerBytecodeGenerator.loadMethod → MemberName
-      // → a null-klass ObjectView under GC stress). Re-fetch the mirror by NAME
-      // after init — the class table is the mirror's canonical, GC-updated home.
-      self.init_class(&name)?;
-      let fresh = vm!(self, heap).get_class_ref(&name).unwrap_or(new_class_ref);
-      let ret_value = types::Slot::obj_ref(fresh);
-      return Ok(ret_value);
-    }
-
-    let ret_value = types::Slot::obj_ref(new_class_ref);
-    Ok(ret_value)
+    Ok(mirror.get_ref())
   }
 
   /// The name that a class to be defined should have, if the caller has given it.
@@ -317,16 +300,11 @@ impl JavaThread {
     }
 
     let java_name = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &class_to_dotclass(&name_of_file))?;
-    let mirror = self.get_class_instance_mut(&vm_name)?;
-    mirror.put_field("name", types::Slot::obj_ref(java_name))?;
-    mirror.put_field("classLoader", loader)?;
-    mirror.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
-    if !loader.is_null() {
-      let named = dictionary.map_or(0, |d| d.modules.of_class(&name_of_file).module());
-      let module = if named != 0 { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get(&types::LOADER_UNNAMED_MODULE)? };
-      mirror.put_field("module", module)?;
-    }
-    Ok(types::Slot::obj_ref(mirror.get_ref()))
+    let mirror = self.new_mirror_of_loader(&vm_name, loader)?;
+    let view = vm!(self, heap).get_obj_view(mirror)?;
+    view.put_field("name", types::Slot::obj_ref(java_name))?;
+    view.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
+    Ok(types::Slot::obj_ref(mirror))
   }
 
   /// The class resolves its names by the loader from now on, and has its supertypes. That runs

@@ -955,7 +955,8 @@ unsafe fn select_virtual(
         } else if r.vtable_slot == JavaThread::PRIVATE_DIRECT_SLOT && !r.is_native {
             // A private method is statically bound (HotSpot is_vfinal: the
             // CP-cache entry's method is called directly after the null check).
-            r.cached_code
+            // One of an interface only for the class that was checked to implement it.
+            r.cached_code.filter(|_| r.itable.is_none() || (*oop).klass.0 as u64 == r.receiver_klass)
         } else if r.vtable_slot < 0 || r.is_native {
             None
         } else {

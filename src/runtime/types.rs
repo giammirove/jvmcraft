@@ -897,6 +897,7 @@ well_known_fields! {
     THROWABLE_MESSAGE = "detailMessage", THROWABLE_STACKTRACE = "stackTrace";
   "java/lang/Thread": THREAD_EETOP = "eetop", THREAD_HOLDER = "holder", THREAD_INTERRUPTED = "interrupted", THREAD_NAME = "name",
     THREAD_PARK_BLOCKER = "parkBlocker", THREAD_TID = "tid";
+  "java/lang/NullPointerException": NPE_MESSAGE_STATE = "extendedMessageState";
   "java/lang/ThreadGroup": THREAD_GROUP_PARENT = "parent";
   "java/lang/ClassLoader": LOADER_NAME = "name", LOADER_NAME_AND_ID = "nameAndId", LOADER_PARALLEL_LOCK_MAP = "parallelLockMap",
     LOADER_PARENT = "parent", LOADER_UNNAMED_MODULE = "unnamedModule";

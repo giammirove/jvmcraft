@@ -69,6 +69,10 @@ impl JavaThread {
         match vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), class) {
             Ok(r) => {
                 self.populate_backtrace(r);
+                // As its fillInStackTrace does: the message is made from this backtrace.
+                if class == "java/lang/NullPointerException" {
+                    let _ = vm!(self, heap).get_obj_view(r).and_then(|e| e.put(&types::NPE_MESSAGE_STATE, types::Slot::int(1)));
+                }
                 errors::PendingException(r)
             }
             Err(_) => self.alloc_exception_msg("java/lang/Error", class),

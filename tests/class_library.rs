@@ -144,6 +144,8 @@ java_tests! { returns_1:
 
 java_tests! { same_as_hotspot:
     TestDeclaredClasses { testUnusedInnerClasses }
+    TestNullPointerMessages { testFieldsAndCalls testArrays testLaterStackTrace }
+    TestDefinedClasses { testInjectedInvoker testModuleOfProxy testDefinedTwice testHiddenClass }
     TestReflectiveCalls {
         testResults testArguments testSelection testExceptions testSignaturePolymorphic
         testSharedAnnotations testAccess

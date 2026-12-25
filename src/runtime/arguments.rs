@@ -298,6 +298,11 @@ flags! {
   LogVMOutput: bool = false;
   LogFile: Option<String> = None;
 
+  /// The most frames of a stack trace; 0: all.
+  MaxJavaStackTraceDepth: u32 = 1024, 0..=1073741823;
+  /// What a NullPointerException says about the code.
+  ShowCodeDetailsInExceptionMessages: bool = true;
+
   /// Commands for the first java.lang.OutOfMemoryError that the VM throws.
   OnOutOfMemoryError: Vec<String> = vec![];
   /// The VM ends at the first one.

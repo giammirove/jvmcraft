@@ -42,6 +42,9 @@ pub(crate) struct CallSite {
     pub(crate) appendix: Option<usize>,
     /// What the target is right for.
     pub(crate) dependency: Option<Dependency>,
+    /// The interface that the receiver has to be of, for a call that doesn't select by it
+    /// (`receiver_constraint` in Parse::do_call). The verifier doesn't check that.
+    pub(crate) receiver_constraint: Option<*const ClassFile>,
 }
 
 pub(crate) use crate::runtime::jvm::link_resolver::{INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL};
@@ -54,7 +57,7 @@ impl<'a> ConstantPool<'a> {
         let class = self.accessible_class(&class)?;
         let has_receiver = op != INVOKESTATIC;
         let signature = Signature::parse(&desc, has_receiver);
-        let site = |target| Ok(CallSite { target, has_receiver, signature: signature.clone(), appendix: None, dependency: None });
+        let site = |target| Ok(CallSite { target, has_receiver, signature: signature.clone(), appendix: None, dependency: None, receiver_constraint: None });
         let direct = |m: &MethodInfo| site(CallTarget::Method(m));
         let selected = |(target, dependency)| Ok(CallSite { dependency, ..site(target)? });
 
@@ -94,7 +97,8 @@ impl<'a> ConstantPool<'a> {
                     method = self.find_method(parent, &name, &desc)?.ok_or(Unresolved)?;
                 }
                 if method.is_static() || method.is_abstract() { return Err(Unresolved); }
-                direct(method)
+                let receiver_constraint = (self.holder.is_interface() && name != "<init>").then_some(std::ptr::from_ref(self.holder));
+                Ok(CallSite { receiver_constraint, ..direct(method)? })
             }
             INVOKEINTERFACE => {
                 if !class.is_interface() { return Err(Unresolved); }
@@ -103,9 +107,13 @@ impl<'a> ConstantPool<'a> {
                 for i in std::iter::once(class).chain(interfaces) {
                     let Some(index) = i.get_methods().iter().position(|m| is_wanted(m)) else { continue };
                     let method = &i.get_methods()[index];
-                    return if method.is_private() { direct(method) } else { site(CallTarget::Selected(Selector::Interface { interface: i, index })) };
+                    return if method.is_private() { Ok(CallSite { receiver_constraint: Some(class), ..direct(method)? }) } else { site(CallTarget::Selected(Selector::Interface { interface: i, index })) };
                 }
-                self.virtual_target(self.vm.loaded_class("java/lang/Object").ok_or(Unresolved)?, &name, &desc).and_then(selected)
+                let object = self.vm.loaded_class("java/lang/Object").ok_or(Unresolved)?;
+                // HotSpot's inline cache asks LinkResolver about each new class of a receiver. Final methods are linked once.
+                let is_final = self.find_method(object, &name, &desc)?.is_some_and(|m| m.is_final());
+                let receiver_constraint = (!is_final).then_some(std::ptr::from_ref(class));
+                Ok(CallSite { receiver_constraint, ..self.virtual_target(object, &name, &desc).and_then(selected)? })
             }
             _ => self.virtual_target(class, &name, &desc).and_then(selected),
         }
@@ -227,6 +235,7 @@ impl<'a> ConstantPool<'a> {
             signature,
             appendix: Some(appendix as *const _ as usize),
             dependency: None,
+            receiver_constraint: None,
         })
     }
 
@@ -245,6 +254,7 @@ impl<'a> ConstantPool<'a> {
             signature: Signature::parse(&descriptor, false),
             appendix: Some(&raw const linked.appendix as usize),
             dependency: None,
+            receiver_constraint: None,
         })
     }
 }

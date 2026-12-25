@@ -164,6 +164,7 @@ impl MethodData {
     /// Code went back to the interpreter here, and why (Deoptimization::uncommon_trap_inner):
     /// whether the code is wrong, and whether so is the profile.
     pub(crate) fn record_trap(&self, bci: usize, reason: TrapReason) -> (bool, bool) {
+        if reason.is_harmless() { return (false, false); }
         let bit = 1 << reason as u8;
         let wrong = if reason.invalidates() { RECOMPILED } else { 0 };
         let before = match self.entry(bci) {

@@ -394,6 +394,18 @@ impl Code {
     best_line
   }
 
+  /// The index of the name that the local variable `slot` has at `bci`.
+  pub(crate) fn local_variable_name(&self, bci: usize, slot: usize) -> Option<ju2> {
+    let tables = self.attributes.attributes.iter().filter_map(|attribute| match &attribute.info {
+      AttributeInfoInfoEnum::LocalVariableTable(table) => Some(table),
+      _ => None,
+    });
+    tables.flatten().find(|variable| {
+      let start = usize::from(variable.start);
+      (start..start + usize::from(variable.length)).contains(&bci) && usize::from(variable.slot) == slot
+    }).map(|variable| variable.name_index)
+  }
+
   /// HotSpot Method::fast_exception_handler_bci_for: the handler for an
   /// exception of class `ex_klass` (supers built) thrown at `bci`. If resolving
   /// a catch type fails, the error comes with that entry's handler bci.
@@ -454,6 +466,26 @@ impl Code {
     // recomputing frames after a prepend is non-trivial).
     self.attributes.attributes = std::mem::take(&mut self.attributes.attributes).into_vec().into_iter()
       .filter(|a| !matches!(a.info, AttributeInfoInfoEnum::StackMapTable(_))).collect();
+  }
+}
+
+/// Where a local variable has a name: an entry of a LocalVariableTable.
+#[derive(Debug, Clone)]
+pub struct LocalVariable {
+  start: ju2,
+  length: ju2,
+  name_index: ju2,
+  slot: ju2,
+}
+
+impl LocalVariable {
+  /// The entries: each is start, length, name, descriptor and slot.
+  fn parse_table(bytes: &[u8]) -> Result<Box<[LocalVariable]>> {
+    let (entries, _) = bytes.get(2..).unwrap_or_default().as_chunks::<10>();
+    entries.iter().map(|entry| {
+      let field = |i: usize| ju2_from_bytes(&entry[2 * i..2 * i + 2]);
+      Ok(LocalVariable { start: field(0)?, length: field(1)?, name_index: field(2)?, slot: field(4)? })
+    }).collect()
   }
 }
 
@@ -626,6 +658,11 @@ impl InnerClassesClass {
   pub(crate) fn get_name(&self) -> &str {
     &self.inner_name
   }
+
+  /// The index and the name of the constant.
+  pub(crate) fn inner_class(&self) -> (ju2, &str) { (self.inner_class_info_index, &self.inner_class_name) }
+
+  pub(crate) fn outer_class(&self) -> (ju2, &str) { (self.outer_class_info_index, &self.outer_class_name) }
 
   pub(crate) fn get_inner_class_name(&self) -> &str {
     &self.inner_class_name
@@ -1335,6 +1372,7 @@ pub enum AttributeInfoInfoEnum {
   Record(Record),
   SourceFile(SourceFile), /* https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.10 */
   LineNumberTable(LineNumberTable),
+  LocalVariableTable(Box<[LocalVariable]>),
   // ================================================== //
   // Not critical
   SourceDebugExtension,
@@ -1390,6 +1428,10 @@ impl AttributeInfo {
           AttributeInfoInfoEnum::LineNumberTable(source_file),
           bytes_read,
         )
+      }
+      "LocalVariableTable" => {
+        let table = &info_slice[..attribute_length as usize];
+        (AttributeInfoInfoEnum::LocalVariableTable(LocalVariable::parse_table(table)?), table.len())
       }
       "NestHost" => {
         let (nest_host, bytes_read) = NestHost::parse(info_slice)?;
@@ -1508,7 +1550,7 @@ impl Place {
       "PermittedSubclasses" => (self == Place::Class, 61),
       "ConstantValue" => (self == Place::Field, 0),
       "Code" | "Exceptions" | "MethodParameters" => (self == Place::Method, 0),
-      "LineNumberTable" => (self == Place::Code, 0),
+      "LineNumberTable" | "LocalVariableTable" => (self == Place::Code, 0),
       "StackMapTable" => (self == Place::Code, 50),
       "RuntimeVisibleParameterAnnotations" | "AnnotationDefault" => (self == Place::Method, 49),
       "Signature" | "RuntimeVisibleAnnotations" | "RuntimeVisibleTypeAnnotations" => (self != Place::Code, 49),
