@@ -105,6 +105,7 @@ fn jvm_main() -> Result<std::convert::Infallible> {
   let class_path = arguments.class_path.clone();
   arguments::publish(arguments);
   arguments::check_jdk().unwrap_or_else(|e| refuse(e));
+  arguments::print_final_flags()?;
 
   let (reload_filter, reload_handle) = reload::Layer::new(filter);
 

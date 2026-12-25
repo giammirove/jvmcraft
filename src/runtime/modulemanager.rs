@@ -123,7 +123,7 @@ impl ModuleManager {
     for p in &packages {
       // Store in slash format — defineModule0 is authoritative. Value = module NAME.
       let package = p.replace('.', "/");
-      if is_classpath_module(module_name) {
+      if is_classpath_module(module_name) || is_boot_append(module_name) {
         // The first entry of the class path that has a class is the one that counts.
         t.rev_mapping.entry(package).or_insert_with(|| module_name.to_owned());
       } else {
@@ -173,6 +173,11 @@ impl ModuleManager {
     let mut t = self.tables.write();
     let m = t.modules.get_mut(name).ok_or_eyre(eyre!("module not found with name {}", name))?;
     Ok(f(m))
+  }
+
+  /// ModuleEntryTable's unnamed module of the boot loader (BootLoader.setBootLoaderUnnamedModule0).
+  pub(crate) fn set_boot_unnamed_module(&self, module: ju4) {
+    for m in self.tables.write().modules.values_mut().filter(|m| is_boot_append(&m.name)) { m.obj_ref = module; }
   }
 
   /// Of all modules, sorted.
@@ -249,7 +254,7 @@ impl ModuleManager {
   /// Name and version of `class_name`'s module if it is a named one.
   pub(crate) fn named_module_of(&self, class_name: &str) -> Option<(String, Option<String>)> {
     let name = self.get_module_by_class(class_name).ok()?.name;
-    if name == UNNAMED || is_classpath_module(&name) { return None; }
+    if name == UNNAMED || is_classpath_module(&name) || is_boot_append(&name) { return None; }
     let version = self.tables.read().modules.get(&name)?.version.clone();
     Some((name, version))
   }
@@ -265,7 +270,13 @@ impl ModuleManager {
   /// `usermodule`/`usermodule$N` classpath entries are not.
   pub(crate) fn boot_package_location(&self, package_name: &str) -> Option<String> {
     let t = self.tables.read();
-    let mod_name = t.rev_mapping.get(package_name)?;
+    let Some(mod_name) = t.rev_mapping.get(package_name) else {
+      // Of -Xbootclasspath/a: the entry that has it.
+      let is_in = |class: &String| class.strip_prefix(package_name).is_some_and(|rest| rest.starts_with('/') && !rest[1..].contains('/'));
+      let mut entries: Vec<_> = t.modules.values().filter(|m| is_boot_append(&m.name) && m.packages.iter().any(is_in)).collect();
+      entries.sort_by_key(|m| boot_append_index(&m.name));
+      return entries.first().map(|m| m.location.clone());
+    };
     if !t.modules.get(mod_name).is_some_and(|m| m.is_boot) { return None; }
     // Named boot-layer module → jrt:/<module>, as findLoadedModule expects.
     Some(format!("jrt:/{mod_name}"))
@@ -280,6 +291,14 @@ impl ModuleManager {
 /// defined in it, and none are in the boot loader's package table.
 pub(crate) fn is_classpath_module(mod_name: &str) -> bool {
   mod_name == "usermodule" || mod_name.starts_with("usermodule$")
+}
+
+/// The entries of -Xbootclasspath/a are one module each, too. They are the unnamed module of the boot loader.
+pub(crate) const BOOT_APPEND: &str = "bootappend";
+pub(crate) fn is_boot_append(mod_name: &str) -> bool { boot_append_index(mod_name).is_some() }
+fn boot_append_index(mod_name: &str) -> Option<usize> {
+  let rest = mod_name.strip_prefix(BOOT_APPEND)?;
+  if rest.is_empty() { Some(0) } else { rest.strip_prefix('$')?.parse().ok() }
 }
 
 /// Which entry of the class path a module is.

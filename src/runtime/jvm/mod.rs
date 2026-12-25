@@ -1854,6 +1854,7 @@ impl JavaThread {
     fn bootstrap_user_module_entry(&mut self, module_name: &str, user_dir: &str) -> Result<()> {
         // MUST load the modules before anything else (used during class resolution !)
         let packages = get_classnames_in_module(user_dir);
+        let is_boot = super::modulemanager::is_boot_append(module_name);
 
         // Pre-register packages so class loading during alloc_obj can find them
         vm!(self, class_loader)
@@ -1867,7 +1868,7 @@ impl JavaThread {
             module_java_base_ref,
             module_name,
             true,
-            false,
+            is_boot,
             None,
             user_dir.to_owned(),
             packages.clone(),
@@ -1875,6 +1876,8 @@ impl JavaThread {
 
         let module_java_base = vm!(self, heap).get_obj_view(module_java_base_ref)?;
 
+        // Null is the boot loader.
+        if is_boot { return Ok(()); }
         // Set the module's classLoader to AppClassLoader
         let app_cl = vm!(self, class_loader)
             .get("java/lang/ClassLoader")
@@ -1928,7 +1931,7 @@ impl JavaThread {
             let module = vm!(self, class_loader).modulemanager.get_by_name(&name)?;
             let path = module.get_location().to_owned();
             // One of the classpath is named by its entry.
-            let (name_in_descriptor, provides) = if name.starts_with("usermodule") { (path, vec![]) }
+            let (name_in_descriptor, provides) = if name.starts_with("usermodule") || super::modulemanager::is_boot_append(&name) { (path, vec![]) }
                 else { (name.clone(), crate::utils::parse_module_provides(&path)) };
             let descriptor = self.alloc_module_descriptor(&name_in_descriptor, "", "", vec![], provides)?;
             // That may have moved the module.
@@ -1959,6 +1962,9 @@ impl JavaThread {
         // create unnamed module, must be after java base init
         self.load_module("unnamed")?;
 
+        // Before the class path, as the boot loader is asked first.
+        let append = &super::arguments::arguments().boot_class_path_append;
+        self.bootstrap_user_module(super::modulemanager::BOOT_APPEND, append)?;
         self.bootstrap_user_module("usermodule", user_dir)?;
 
         self.init_class("java/lang/System")?;
@@ -2476,6 +2482,7 @@ impl JavaThread {
         let prev = *vm!(self, boot_loader_unnamed_module);
         let slot = vm!(self, heap).set_boot_unnamed_module(prev, module_ref);
         *vm!(self, boot_loader_unnamed_module) = Some(slot);
+        vm!(self, class_loader).modulemanager.set_boot_unnamed_module(module_ref);
     }
 
     /// Convert a type-erased Report into a heap-allocated PendingException.

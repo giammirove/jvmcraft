@@ -90,6 +90,8 @@ impl JavaThread {
       ("java.vm.vendor", "JVMCraft"),
       ("java.vm.version", env!("CARGO_PKG_VERSION")),
       ("java.vm.info", arguments().vm_info()),
+      // VM_Version::jdk_debug_level
+      ("jdk.debug", "release"),
       ("java.vm.specification.name", "Java Virtual Machine Specification"),
       ("java.vm.specification.vendor", "Oracle Corporation"),
       ("java.vm.specification.version", &vm_spec_version),
@@ -98,6 +100,7 @@ impl JavaThread {
       // the class library) puts them during initPhase1, as in HotSpot.
       ("java.home", java_home),
       ("java.class.path", class_path),
+      ("jdk.boot.class.path.append", &arguments().boot_class_path_append),
       ("user.home", &user_home),
       ("user.dir", &user_dir),
       ("java.library.path", &java_library),

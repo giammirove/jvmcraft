@@ -30,15 +30,21 @@ impl Refusal {
   }
 }
 
+/// What a flag is set to, by its type in HotSpot.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FlagValue { Bool(bool), Intx(u32), Size(usize), Text(Option<String>), List(Vec<String>) }
+
 /// A flag's type.
 trait Value {
   const IS_BOOL: bool = false;
+  fn get(&self) -> FlagValue;
   /// Err: what to say besides that it is wrong.
   fn set(&mut self, name: &str, text: &str) -> Result<(), String>;
 }
 
 impl Value for bool {
   const IS_BOOL: bool = true;
+  fn get(&self) -> FlagValue { FlagValue::Bool(*self) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     *self = match text { "+" => true, "-" => false, _ => return Err(String::new()) };
     Ok(())
@@ -46,6 +52,7 @@ impl Value for bool {
 }
 
 impl Value for u32 {
+  fn get(&self) -> FlagValue { FlagValue::Intx(*self) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     *self = parse_memory_size(text).and_then(|n| u32::try_from(n).ok()).ok_or_else(String::new)?;
     Ok(())
@@ -54,6 +61,7 @@ impl Value for u32 {
 
 /// ccstrlist: more than one adds to the list.
 impl Value for Vec<String> {
+  fn get(&self) -> FlagValue { FlagValue::List(self.clone()) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     self.push(text.to_owned());
     Ok(())
@@ -62,8 +70,18 @@ impl Value for Vec<String> {
 
 /// A size in bytes; None: chosen by the VM.
 impl Value for Option<usize> {
+  fn get(&self) -> FlagValue { FlagValue::Size(self.unwrap_or_default()) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     *self = Some(parse_memory_size(text).ok_or_else(String::new)?);
+    Ok(())
+  }
+}
+
+/// ccstr
+impl Value for Option<String> {
+  fn get(&self) -> FlagValue { FlagValue::Text(self.clone()) }
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = Some(text.to_owned());
     Ok(())
   }
 }
@@ -82,6 +100,13 @@ macro_rules! flags {
       /// Whether there is one of that name, and whether it is a bool.
       fn is_bool(name: &str) -> Option<bool> {
         match name { $(stringify!($name) => Some(<$type as Value>::IS_BOOL),)* _ => None }
+      }
+
+      const NAMES: &[&str] = &[$(stringify!($name),)*];
+
+      /// JVMFlag::find_flag
+      pub(crate) fn get(&self, name: &str) -> Option<FlagValue> {
+        match name { $(stringify!($name) => Some(self.$name.get()),)* _ => None }
       }
 
       fn set(&mut self, name: &str, text: &str) -> Result<(), String> {
@@ -156,6 +181,20 @@ flags! {
   /// There are none.
   UseBASE64Intrinsics: bool = false;
 
+  /// The only collector there is; it works as Serial does.
+  UseSerialGC: bool = true;
+  /// Virtual threads that give their carrier back: there are none, so each has a thread of its own.
+  VMContinuations: bool = false;
+  /// The natives of jdk.test.whitebox.WhiteBox, for tests of the VM.
+  WhiteBoxAPI: bool = false;
+
+  /// All flags with their values, before the program starts.
+  PrintFlagsFinal: bool = false;
+  /// Where that goes: to stdout, to `LogFile`, or both.
+  DisplayVMOutput: bool = true;
+  LogVMOutput: bool = false;
+  LogFile: Option<String> = None;
+
   UnlockDiagnosticVMOptions: bool = true;
   UnlockExperimentalVMOptions: bool = false;
   IgnoreUnrecognizedVMOptions: bool = false;
@@ -183,6 +222,10 @@ pub(crate) struct Arguments {
   pub(crate) class_path: String,
   /// -D, and what other options become, in this order.
   pub(crate) properties: Vec<(String, String)>,
+  /// The flags among the options.
+  given: Vec<String>,
+  /// -Xbootclasspath/a
+  pub(crate) boot_class_path_append: String,
   /// -Xlog:gc
   pub(crate) log_gc: bool,
   /// -Xlog:all=LEVEL
@@ -193,6 +236,7 @@ impl Default for Arguments {
   fn default() -> Self {
     Arguments {
       flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
+      given: vec![], boot_class_path_append: String::new(),
       log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
     }
   }
@@ -215,6 +259,42 @@ pub(crate) fn arguments() -> &'static Arguments {
 }
 
 pub(crate) fn flags() -> &'static Flags { &arguments().flags }
+
+/// The flags as they are used: with what the VM chose itself.
+pub(crate) fn final_flags() -> Flags {
+  let max = super::gc::gc_threshold();
+  Flags { MaxHeapSize: Some(max), InitialHeapSize: Some(super::gc::initial_heap_size(max)), ..flags().clone() }
+}
+
+/// JVMFlag::printFlags for -XX:+PrintFlagsFinal
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn print_final_flags() -> std::io::Result<()> {
+  let flags = final_flags();
+  if !flags.PrintFlagsFinal { return Ok(()); }
+  let mut names = Flags::NAMES.to_vec();
+  names.sort_unstable();
+  let lines: String = names.into_iter().map(|name| describe_flag(name, &flags.get(name).expect("it is a flag"), arguments().given.iter().any(|g| g == name))).collect();
+  let text = format!("[Global flags]\n{lines}");
+  if flags.DisplayVMOutput { print!("{text}"); }
+  if !flags.LogVMOutput { return Ok(()); }
+  // defaultStream::init_log
+  let process = std::process::id();
+  let file = flags.LogFile.unwrap_or_else(|| "hotspot_%p.log".to_owned()).replace("%p", &format!("pid{process}"));
+  std::fs::write(file, format!("<?xml version='1.0' encoding='UTF-8'?>\n<hotspot_log version='160 1' process='{process}'>\n<tty>\n{text}</tty>\n</hotspot_log>\n"))
+}
+
+/// JVMFlag::print_on
+fn describe_flag(name: &str, value: &FlagValue, is_given: bool) -> String {
+  let (kind, value) = match value {
+    FlagValue::Bool(value) => ("bool", value.to_string()),
+    FlagValue::Intx(value) => ("intx", value.to_string()),
+    FlagValue::Size(value) => ("size_t", value.to_string()),
+    FlagValue::Text(value) => ("ccstr", value.clone().unwrap_or_default()),
+    FlagValue::List(value) => ("ccstrlist", value.join(&format!("\n          {name:<39} += "))),
+  };
+  let origin = if is_given { "command line" } else { "default" };
+  format!("{kind:>9} {name:<39}  = {value:<30} {:>20} {{{origin}}}\n", "{product}")
+}
 
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn publish(arguments: Arguments) { ARGUMENTS.set(arguments).expect("the command line is read once"); }
@@ -305,6 +385,10 @@ impl Arguments {
         self.set_max_heap(heap_size(size, "maximum")?)?;
       } else if let Some(size) = option.strip_prefix("-Xms") {
         self.flags.InitialHeapSize = Some(heap_size(size, "initial")?);
+      } else if let Some(path) = option.strip_prefix("-Xbootclasspath/a:") {
+        // Arguments::append_sysclasspath
+        if !self.boot_class_path_append.is_empty() { self.boot_class_path_append.push(':'); }
+        self.boot_class_path_append.push_str(path);
       } else if let Some(what) = option.strip_prefix("-Xlog") {
         self.set_log(what).ok_or_else(|| Refusal::invalid(format!("Invalid -Xlog option '{option}': there are gc and all, with a level")))?;
       } else if !(self.flags.IgnoreUnrecognizedVMOptions && (option.starts_with("-X") || option.starts_with("-verbose"))) {
@@ -342,6 +426,7 @@ impl Arguments {
       if self.flags.IgnoreUnrecognizedVMOptions { return Ok(()); }
       return Err(Refusal::invalid(format!("Unrecognized VM option '{argument}'")));
     };
+    self.given.push(name.to_owned());
     let improper = |why: String| Refusal::invalid(format!("{why}Improperly specified VM option '{argument}'"));
     match (is_bool, sign, value) {
       (true, None, _) => Err(Refusal::invalid(format!("Missing +/- setting for VM option '{argument}'"))),
@@ -453,17 +538,20 @@ fn expand_wildcards(class_path: &str) -> String {
   class_path.split(':').flat_map(|entry| expand(entry).unwrap_or_else(|| vec![entry.to_owned()])).collect::<Vec<_>>().join(":")
 }
 
+fn program() -> PathBuf { std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default() }
+
 fn find(variable: &str, folder: &str) -> PathBuf {
   if let Some(path) = std::env::var_os(variable) { return path.into(); }
-  let program = std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default();
-  program.ancestors().map(|above| above.join(folder)).find(|path| path.is_dir()).unwrap_or_default()
+  program().ancestors().map(|above| above.join(folder)).find(|path| path.is_dir()).unwrap_or_default()
 }
 
 /// java.home (os::jvm_path)
 pub(crate) fn java_home() -> &'static str {
   static HOME: OnceLock<String> = OnceLock::new();
   HOME.get_or_init(|| {
-    let folder = find("JHOME", JAVA_HOME);
+    // The program may be the bin/java of a JDK.
+    let own = program().ancestors().nth(2).filter(|home| home.join("lib/modules").is_file()).map(PathBuf::from);
+    let folder = own.filter(|_| std::env::var_os("JHOME").is_none()).unwrap_or_else(|| find("JHOME", JAVA_HOME));
     // For macOS the JDK comes in a bundle.
     let bundled = std::fs::read_dir(&folder).into_iter().flatten().flatten()
       .map(|entry| entry.path().join("Contents/Home")).find(|home| home.is_dir());

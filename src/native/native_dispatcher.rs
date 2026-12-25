@@ -157,6 +157,10 @@ impl JavaThread {
     if may_be_in_a_library(class_name) {
       return NativeEntry::Jni;
     }
+    // JVM_RegisterWhiteBoxMethods
+    if class_name == crate::native::jdk::test::whitebox::WHITE_BOX && crate::runtime::arguments::flags().WhiteBoxAPI {
+      if let Some(native) = Self::lookup_jdk_test_whitebox(name, type_str) { return NativeEntry::Native(native); }
+    }
     NativeEntry::Native(Self::lookup_builtin_native(class_name, name, type_str))
   }
 
@@ -2140,7 +2144,7 @@ impl JavaThread {
   /// `("jdk/internal/vm/ContinuationSupport", "isSupported0", "()Z")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_continuation_support_is_supported0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(0))
+    Ok(types::Slot::int(crate::runtime::arguments::flags().VMContinuations as i32))
   }
 
   /// `("sun/nio/fs/UnixNativeDispatcher", "realpath0", "(J)[B")`

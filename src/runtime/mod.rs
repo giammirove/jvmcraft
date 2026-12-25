@@ -30,4 +30,6 @@ pub(crate) mod polling_page;
 pub mod safepoint;
 pub mod sync;
 pub mod types;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod vm_version;
 pub(crate) mod vframe;
