@@ -532,7 +532,7 @@ impl JavaThread {
     }
     // Blocked, for a collection, until its closure runs: that of a deferred thread only does
     // after bootstrap.
-    let holder = vm!(self, heap).get_obj_view(thread_ref)?.get_field("holder")?.as_ref();
+    let holder = vm!(self, heap).get_obj_view(thread_ref)?.get(&types::THREAD_HOLDER)?.as_ref();
     let holder = vm!(self, heap).get_obj_view(holder)?;
     let stack_size = holder.get_field("stackSize")?.as_long().max(0) as usize;
     // DestroyJavaVM only waits for the others.
@@ -610,7 +610,7 @@ impl JavaThread {
       // Falls back to "unnamed" if name is null or unreadable.
       let java_thread_name = (|| -> Option<String> {
         let obj = vm!(self, heap).get_obj_view(thread_ref).ok()?;
-        let name_ref = obj.get_field("name").ok()?.as_ref();
+        let name_ref = obj.get(&types::THREAD_NAME).ok()?.as_ref();
         if name_ref == 0 { return None; }
         vm!(self, heap).get_string(name_ref).ok()
       })();
@@ -619,8 +619,8 @@ impl JavaThread {
       let Ok(handle) = builder.spawn(spawn_fn) else {
         // JVM_StartThread
         let thread = vm!(self, heap).get_obj_view(thread_ref)?;
-        thread.put_field("eetop", types::Slot::long(0))?;
-        let holder = vm!(self, heap).get_obj_view(thread.get_field("holder")?.as_ref())?;
+        thread.put(&types::THREAD_EETOP, types::Slot::long(0))?;
+        let holder = vm!(self, heap).get_obj_view(thread.get(&types::THREAD_HOLDER)?.as_ref())?;
         holder.put_field("threadStatus", types::Slot::int(crate::native::native_dispatcher::java_thread_status::NEW))?;
         let message = "unable to create native thread: possibly out of memory or process/resource limits reached";
         return Err(self.alloc_exception_msg("java/lang/OutOfMemoryError", message).into());
@@ -824,7 +824,7 @@ impl JavaThread {
     if let Some(rest) = name.strip_prefix('[') {
       // Array: one-or-more '[' then a component descriptor.
       let comp = rest.trim_start_matches('[');
-      if comp.is_empty() {
+      if comp.is_empty() || name.len() - comp.len() > MAX_DIMENSIONS {
         return false; // "[", "[[" — no element type
       }
       let first = comp.as_bytes()[0] as char;
@@ -859,6 +859,7 @@ impl JavaThread {
 
     let name_ref = args.params[0].as_ref();
 
+    if name_ref == 0 { return Err(self.alloc_exception("java/lang/NullPointerException").into()); }
     let name = vm!(self, heap).get_string(name_ref)?;
 
     // Class.forName(String) takes a BINARY name. Reject inputs the JDK rejects
@@ -1547,6 +1548,8 @@ impl JavaThread {
       return Ok(types::Slot::NONE);
     }
 
+    if dimensions_of(comp_type_classname) >= MAX_DIMENSIONS { return Err(self.alloc_exception("java/lang/IllegalArgumentException").into()); }
+
     if !self.check_array_allocation_length(size_i) { return Ok(types::Slot::NONE); }
     let array_ref = vm!(self, heap).alloc_array(comp_type_classname, vec![], size_i as usize)?;
     Ok(types::Slot::obj_ref(array_ref))
@@ -1578,11 +1581,7 @@ impl JavaThread {
     // Read the dimension sizes from the int[] argument.
     let dims_arr = vm!(self, heap).get_array_view(dims_ref)?;
     let ndims = dims_arr.len();
-    if ndims == 0 || ndims > 255 {
-      self.pending_exception = Some(
-        self.alloc_exception_msg("java/lang/IllegalArgumentException", "wrong number of dimensions").0);
-      return Ok(types::Slot::NONE);
-    }
+    if ndims == 0 || ndims > MAX_DIMENSIONS { return Err(self.alloc_exception("java/lang/IllegalArgumentException").into()); }
     let mut dims: Vec<usize> = Vec::with_capacity(ndims);
     for i in 0..ndims {
       let d = dims_arr.get(i)?.as_int();
@@ -1592,6 +1591,9 @@ impl JavaThread {
         return Ok(types::Slot::NONE);
       }
       dims.push(d as usize);
+    }
+    if comp_classname == "void" || dimensions_of(comp_classname) + ndims > MAX_DIMENSIONS {
+      return Err(self.alloc_exception("java/lang/IllegalArgumentException").into());
     }
     if !self.check_multiarray_lengths(dims.iter().map(|&d| d as i32)) { return Ok(types::Slot::NONE); }
 
@@ -1651,6 +1653,12 @@ pub(crate) fn classfile_major_version_of(java_home: &str) -> u16 {
 }
 
 /// Klass::external_name: binary name with '.' separators ("[Ljava.lang.String;" for arrays).
+/// Of arrays (JVMS 4.3.2)
+const MAX_DIMENSIONS: usize = 255;
+
+/// ArrayKlass::dimension, 0 for other classes
+fn dimensions_of(class_name: &str) -> usize { class_name.bytes().take_while(|&c| c == b'[').count() }
+
 fn external_name(name: &str) -> String { name.replace('/', ".") }
 
 /// type2name_tab[element_type()] of a primitive array klass ("[I" → "int").

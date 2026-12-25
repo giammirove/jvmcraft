@@ -85,7 +85,7 @@ impl JavaThread {
         if r != 0 {
             if let Ok(msg_ref) = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), msg) {
                 let _ = vm!(self, heap).get_obj_view(r).and_then(|obj| {
-                    obj.put_field("detailMessage", types::Slot::obj_ref(msg_ref))
+                    obj.put(&types::THROWABLE_MESSAGE, types::Slot::obj_ref(msg_ref))
                 });
             }
             self.populate_backtrace(r);

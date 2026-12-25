@@ -41,7 +41,6 @@ impl JavaThread {
             vm: vm.clone(),
             vm_ptr: vm.shared_ptr(),
             sync: Arc::new(ThreadSync::new()),
-            member_name_cache: Default::default(),
             is_at_poll: false,
             tlab: super::arena::Tlab::empty(),
             scratch_roots: Vec::new(),
@@ -106,13 +105,13 @@ impl JavaThread {
     fn report_exception_of_handler(&self, exception: ju4) {
         let heap = vm!(self, heap);
         let class = heap.get_obj_view(exception).map_or(String::new(), |e| e.get_classname().replace('/', "."));
-        let name = heap.get_obj_view(self.thread_obj.as_ref()).and_then(|t| t.get_field("name")).and_then(|n| heap.get_string(n.as_ref())).unwrap_or_default();
+        let name = heap.get_obj_view(self.thread_obj.as_ref()).and_then(|t| t.get(&crate::runtime::types::THREAD_NAME)).and_then(|n| heap.get_string(n.as_ref())).unwrap_or_default();
         let _ = writeln!(std::io::stderr(), "\nException: {class} thrown from the UncaughtExceptionHandler in thread \"{name}\"");
     }
 
     /// java_lang_Thread::set_thread. Thread.isAlive only looks whether it is 0.
     pub(crate) fn set_eetop(&self, value: i64) -> Result<()> {
-        vm!(self, heap).get_obj_view(self.thread_obj.as_ref())?.put_field("eetop", Slot::long(value))
+        vm!(self, heap).get_obj_view(self.thread_obj.as_ref())?.put(&crate::runtime::types::THREAD_EETOP, Slot::long(value))
     }
 
     /// Universe::main_thread_group
@@ -143,7 +142,7 @@ impl JavaThread {
         if let Some(e) = self.take_pending() { return Err(super::errors::PendingException(e).into()); }
         if is_daemon {
             let heap = vm!(self, heap);
-            let holder = heap.get_obj_view(self.thread_obj.as_ref())?.get_field("holder")?.as_ref();
+            let holder = heap.get_obj_view(self.thread_obj.as_ref())?.get(&crate::runtime::types::THREAD_HOLDER)?.as_ref();
             heap.get_obj_view(holder)?.put_field("daemon", Slot::int(1))?;
         }
         Ok(())
@@ -173,12 +172,12 @@ impl RegisteredThread {
     /// JavaThread::create_system_thread_object: a daemon of the VM, in the group above the main one.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn attach_system(vm: &Arc<VmState>, name: &str) -> Option<RegisteredThread> {
-        let system_group = |thread: &JavaThread| Ok(vm!(thread, heap).get_obj_view(thread.main_thread_group()?)?.get_field("parent")?.as_ref());
+        let system_group = |thread: &JavaThread| Ok(vm!(thread, heap).get_obj_view(thread.main_thread_group()?)?.get(&crate::runtime::types::THREAD_GROUP_PARENT)?.as_ref());
         let mut thread = Self::attach(vm, Some(name), system_group, true)?;
         const NEAR_MAX_PRIORITY: i32 = 9;
         thread.transition_from_native();
         let heap = vm!(thread, heap);
-        let is_set = heap.get_obj_view(thread.thread_obj.as_ref()).and_then(|t| t.get_field("holder"))
+        let is_set = heap.get_obj_view(thread.thread_obj.as_ref()).and_then(|t| t.get(&crate::runtime::types::THREAD_HOLDER))
             .and_then(|holder| heap.get_obj_view(holder.as_ref())).and_then(|holder| holder.put_field("priority", Slot::int(NEAR_MAX_PRIORITY)));
         thread.transition_to_native(false);
         is_set.is_ok().then_some(thread)
@@ -225,7 +224,7 @@ impl RegisteredThread {
     pub(crate) fn detach_current(mut self) {
         self.transition_from_native();
         let heap = vm!(self, heap);
-        let is_daemon = heap.get_obj_view(self.thread_obj.as_ref()).and_then(|t| t.get_field("holder"))
+        let is_daemon = heap.get_obj_view(self.thread_obj.as_ref()).and_then(|t| t.get(&crate::runtime::types::THREAD_HOLDER))
             .and_then(|holder| heap.get_obj_view(holder.as_ref())).and_then(|holder| holder.get_field("daemon")).is_ok_and(|d| d.as_int() != 0);
         self.exit(ExitType::JniDetach);
         if !is_daemon { self.vm.thread_registry.remove_attached(); }

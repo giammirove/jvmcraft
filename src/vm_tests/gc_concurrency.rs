@@ -463,8 +463,8 @@ mod tests {
                 for (i, line) in lines.iter().enumerate() {
                     let is_send_file = line.contains("restartable(|| unsafe { libc::sendfile(");
                     let calls = CALLS.iter().any(|c| line.contains(&format!("libc::{c}("))) && !is_send_file || line.contains("|| send_file(");
-                    // `sockaddr_op` and `transfer` call what they get that way.
-                    let is_safe = line.contains("jt.transfer(") || lines[i.saturating_sub(1)..=i].iter().any(|l| l.contains("blocking_native(")) || line.contains("sockaddr_op(") || line.trim_start().starts_with("//");
+                    // `sockaddr_op`, `transfer` and `unix_call(true, ..)` call what they get that way.
+                    let is_safe = line.contains("jt.transfer(") || line.contains("jt.unix_call(true,") || lines[i.saturating_sub(1)..=i].iter().any(|l| l.contains("blocking_native(")) || line.contains("sockaddr_op(") || line.trim_start().starts_with("//");
                     if calls && !is_safe { bad.push(format!("{}:{}: {}", path.display(), i + 1, line.trim())); }
                 }
             }

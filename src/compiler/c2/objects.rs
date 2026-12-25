@@ -1,6 +1,7 @@
 //! The bytecodes that have to do with objects, and calls: share/opto/parse3.cpp,
 //! parseHelper.cpp, doCall.cpp, and their part of graphKit.cpp.
 
+use crate::runtime::jvm::link_resolver::FieldAccess;
 use super::graph::*;
 use super::memory::is_subtype;
 use super::parse::{Exit, Map, Parser, Scope, NEVER, STATIC_FREQUENT, UNKNOWN_COUNT};
@@ -219,7 +220,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn get_static(&mut self, index: usize) -> Result<(), Unavailable> {
-        let e = self.scope.pool.static_field(index)?;
+        let e = self.scope.pool.static_field(FieldAccess::GET_STATIC, index, self.scope.method)?;
         let holder = e.holder_class();
         let address = holder.static_field_addr(e.index as usize);
         let kind = Kind::of(BasicType::of_state(e.tos_state)).ok_or("field without a type")?;
@@ -251,7 +252,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     pub(super) fn put_static(&mut self, index: usize) -> Result<(), Unavailable> {
-        let e = self.scope.pool.static_field(index)?;
+        let e = self.scope.pool.static_field(FieldAccess::PUT_STATIC, index, self.scope.method)?;
         let holder = e.holder_class();
         let address = holder.static_field_addr(e.index as usize) as usize;
         let kind = Kind::of(BasicType::of_state(e.tos_state)).ok_or("field without a type")?;
@@ -291,7 +292,7 @@ impl<'a> Parser<'a> {
 
     /// Parse::do_get_xxx
     pub(super) fn get_field(&mut self, index: usize) -> Result<(), Unavailable> {
-        let e = self.scope.pool.field(index)?;
+        let e = self.scope.pool.field(FieldAccess::GET_FIELD, index, self.scope.method)?;
         let (alias, offset, descriptor) = self.field(index)?;
         let cell = Cell::of(e.field.ty());
         let obj = self.pop()?;
@@ -318,7 +319,7 @@ impl<'a> Parser<'a> {
     }
     /// Parse::do_put_xxx
     pub(super) fn put_field(&mut self, index: usize) -> Result<(), Unavailable> {
-        let e = self.scope.pool.field(index)?;
+        let e = self.scope.pool.field(FieldAccess::PUT_FIELD, index, self.scope.method)?;
         let (alias, offset, _) = self.field(index)?;
         let cell = Cell::of(e.field.ty());
         let (mut value, obj) = (self.pop()?, self.pop()?);

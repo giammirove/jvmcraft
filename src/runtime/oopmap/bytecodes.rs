@@ -192,6 +192,23 @@ pub fn instruction_starts(code: &[u8]) -> Vec<usize> {
     out
 }
 
+/// RetTable: where each subroutine starts, with each place that it returns to.
+pub fn subroutine_returns(code: &[u8]) -> Vec<(usize, usize)> {
+    instruction_starts(code).into_iter().filter(|&bci| matches!(java_code(code[bci]), JSR | JSR_W)).flat_map(|bci| {
+        let next = bci + instruction_length_at(code, bci) as usize;
+        jump_targets(code, bci, next - bci).targets.into_iter().map(move |start| (start, next))
+    }).collect()
+}
+
+/// The local variable that a `ret` at `bci` jumps to.
+pub fn ret_variable(code: &[u8], bci: usize) -> Option<usize> {
+    match (java_code(code[bci]), code.get(bci + 1)) {
+        (RET, Some(&index)) => Some(index as usize),
+        (WIDE, Some(&RET)) => Some(u16::from_be_bytes([code[bci + 2], code[bci + 3]]) as usize),
+        _ => None,
+    }
+}
+
 /// Whether the bytecode `c` can throw an exception (`Bytecodes::can_trap`).
 /// 1:1 with HotSpot's bytecode-table `can_trap` flag for the STANDARD opcode
 /// set (the `_fast_*`/`_nofast_*`/`_breakpoint` rewrite forms don't exist in
@@ -296,6 +313,7 @@ pub fn jump_targets(code: &[u8], bci: usize, len: usize) -> Flow {
         }
         // Returns / athrow / ret: terminate the block, no targets, no fall-through.
         IRETURN..=RETURN | ATHROW | RET => Flow { targets, fell_through: false },
+        WIDE if code[bci + 1] == RET => Flow { targets, fell_through: false },
         // Everything else: straight-line, falls through, no targets.
         _ => {
             let _ = len;

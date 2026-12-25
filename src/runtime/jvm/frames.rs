@@ -207,25 +207,6 @@ impl JavaThread {
         Ok(returned)
     }
 
-    /// invokeBasic's `invoke_target(vmtarget)` (HotSpot Zero
-    /// methodHandles_zero.cpp:41/119). Pushes the target frame from a
-    /// pre-resolved `*const MethodInfo`, copying `args` VERBATIM — they were
-    /// popped raw by exec_invoke_polymorphic, so cat-2 already occupies two
-    /// slots and must NOT be re-expanded (unlike invoke_target_ptr, which
-    /// expands from the collapsed linkTo representation). Leaves the callee's
-    /// return value on the caller's operand stack (returns nothing) exactly
-    /// like the name-based dispatch_invokebasic_target it replaces.
-    /// SAFETY: `method_ptr` is a Box-pinned MethodInfo (vmtarget set at
-    /// resolution); its `holder()` is a Box-pinned ClassFile.
-    pub(crate) fn invoke_basic_target_ptr(
-        &mut self,
-        method_ptr: *const crate::class_loader::methods::MethodInfo,
-        args: &[types::Slot],
-    ) -> Result<()> {
-        self.push_frame_method_ptr(method_ptr, args)?;
-        self.run_frame()
-    }
-
     /// Runs a method, with `args` in the raw layout, and takes its result.
     pub(crate) fn call_method_ptr(
         &mut self,
@@ -299,7 +280,7 @@ impl JavaThread {
         let method: &crate::class_loader::methods::MethodInfo = unsafe { &*method_ptr };
         let holder = method.holder();
         let code = method.get_code()
-            .ok_or_else(|| eyre!("invoke_basic_target_ptr: target has no code"))?;
+            .ok_or_else(|| eyre!("a method handle whose method has no code"))?;
         let max_locals = code.get_max_locals();
         let max_stack = code.get_max_stack();
         let code_arc = code.get_code_vec().clone();
@@ -340,39 +321,7 @@ impl JavaThread {
         Ok(())
     }
 
-    /// In-place (zero-copy) variant of `invoke_basic_target_ptr` — the 1:1
-    /// analogue of HotSpot's `MethodHandles::invoke_target`
-    /// (methodHandles_zero.cpp), which "trims back the stack to put the
-    /// parameters at the top" and jumps, never moving the args. Instead of
-    /// receiving an `&[Slot]` snapshot, this OVERLAPS the caller's top
-    /// `total_slots` operand slots as the callee's first locals — exactly like
-    /// `pop_args_and_push_frame_cached_inner` does for normal invokes — so the
-    /// args never leave the arena. No per-call Vec, no copy_from_slice.
-    ///
-    /// PRECONDITIONS (caller must guarantee; this is why the cold MH paths keep
-    /// the snapshotting `invoke_basic_target_ptr`):
-    /// 1. The `total_slots` args (receiver MH + params, cat-2 already doubled)
-    ///    are the top of the CURRENT frame's operand stack.
-    /// 2. `arena.ptr == caller.stack_end` — nothing has allocated on the frame
-    ///    arena since those args were pushed (NO init_class / Holder gen /
-    ///    asType rewrite in between). The LambdaForm$MH steady-state path
-    ///    satisfies this (init ran on an earlier call; the guard skips it).
-    /// 3. Args are used VERBATIM (no cat-2 re-expansion) — true for invokeBasic
-    ///    on a LambdaForm$MH/N.invoke target.
-    ///
-    /// SAFETY: `method_ptr` is a Box-pinned MethodInfo; its holder is a
-    /// Box-pinned ClassFile (stable). The receiver-null check matches the
-    /// snapshot path's `args[0]` usage (caller already validated the receiver).
-    pub(crate) fn invoke_basic_target_ptr_overlap(
-        &mut self,
-        method_ptr: *const crate::class_loader::methods::MethodInfo,
-        total_slots: usize,
-    ) -> Result<()> {
-        if self.push_basic_target_ptr_overlap(method_ptr, total_slots)? { self.run_frame()?; }
-        Ok(())
-    }
-
-    /// The push half of `invoke_basic_target_ptr_overlap`: the target's
+    /// The target's
     /// activation is pushed over the caller's top `total_slots` slots and left
     /// for the running dispatch loop (HotSpot: the method-handle entry jumps to
     /// the target in the same interpreter activation). Only for callers that
@@ -397,7 +346,7 @@ impl JavaThread {
         let method: &crate::class_loader::methods::MethodInfo = unsafe { &*method_ptr };
         let holder = method.holder();
         let code = method.get_code()
-            .ok_or_else(|| eyre!("invoke_basic_target_ptr_overlap: target has no code"))?;
+            .ok_or_else(|| eyre!("a method handle whose method has no code"))?;
         let max_locals = code.get_max_locals();
         let max_stack = code.get_max_stack();
         let code_ptr = code.get_code_vec().as_ptr();
@@ -574,17 +523,11 @@ impl JavaThread {
         if tid == 0 { return "<no-obj>".to_string(); }
         (|| -> Option<String> {
             let obj = vm!(self, heap).get_obj_view(tid).ok()?;
-            let name_ref = obj.get_field("name").ok()?.as_ref();
+            let name_ref = obj.get(&types::THREAD_NAME).ok()?.as_ref();
             if name_ref == 0 { return None; }
             vm!(self, heap).get_string(name_ref).ok()
         })().unwrap_or_else(|| "<unnamed>".to_string())
     }
-
-    // invoke_target_ptr / invoke_target_cached were removed: they were the
-    // collapsed-arg vmtarget/vtable fast-path bodies in link_to_core, which is
-    // now the cold collapsed path that resolves the target by name via
-    // call_and_resolve_method. The hot linkTo dispatch runs on RAW args through
-    // invoke_basic_target_ptr (try_link_to_static_raw / try_link_to_virtual_raw).
 
     /// InstanceKlass::initialize and allocate_instance. Initialization can run Java code,
     /// so the caller has no references but in roots.
@@ -607,7 +550,7 @@ impl JavaThread {
         let message = format!("Could not initialize class {}", class_name.replace('/', "."));
         let error = self.alloc_exception_msg("java/lang/NoClassDefFoundError", &message);
         if let Some(cause) = vm!(self, heap).initialization_error(class_name) {
-            vm!(self, heap).get_obj_view(error.0)?.put_field("cause", types::Slot::obj_ref(cause))?;
+            vm!(self, heap).get_obj_view(error.0)?.put(&types::THROWABLE_CAUSE, types::Slot::obj_ref(cause))?;
         }
         Err(eyre!(error))
     }
@@ -621,7 +564,7 @@ impl JavaThread {
         let heap = vm!(self, heap);
         let Ok(object) = heap.get_obj_view(thrown.get()) else { return };
         let kind = object.get_classname().replace('/', ".");
-        let message = object.get_field("detailMessage").map_or(0, |m| m.as_ref());
+        let message = object.get(&types::THROWABLE_MESSAGE).map_or(0, |m| m.as_ref());
         let message = if message == 0 { String::new() } else { format!(": {}", heap.get_string(message).unwrap_or_default()) };
         let thread = self.debug_thread_name();
         let error = self.alloc_exception_msg(ERROR, &format!("Exception {kind}{message} [in thread \"{thread}\"]")).0;
@@ -630,11 +573,11 @@ impl JavaThread {
             &[types::Slot::obj_ref(thrown.get())]);
         let heap = vm!(self, heap);
         let Ok(object) = heap.get_obj_view(error.get()) else { return };
-        let _ = object.put_field("cause", types::Slot::NULL);
+        let _ = object.put(&types::THROWABLE_CAUSE, types::Slot::NULL);
         match trace {
             Ok(trace) if self.pending_exception.is_none() => {
-                let _ = object.put_field("stackTrace", trace);
-                let _ = object.put_field("backtrace", types::Slot::NULL);
+                let _ = object.put(&types::THROWABLE_STACKTRACE, trace);
+                let _ = object.put(&types::THROWABLE_BACKTRACE, types::Slot::NULL);
             }
             _ => self.pending_exception = None,
         }
@@ -758,7 +701,7 @@ impl JavaThread {
                     if let Ok(obj) = vm!(self, heap).get_obj_view(pe.0) {
                         let cn = obj.get_classname().to_string();
                         let msg = {
-                            let mr = obj.get_field("detailMessage").map(|s| s.as_ref()).unwrap_or(0);
+                            let mr = obj.get(&types::THROWABLE_MESSAGE).map(|s| s.as_ref()).unwrap_or(0);
                             if mr != 0 { vm!(self, heap).get_string(mr).unwrap_or_default() } else { String::new() }
                         };
                         format!("{}: {}", cn, msg)
@@ -770,7 +713,7 @@ impl JavaThread {
                 };
                 // The throwable's captured backtrace.
                 let throwable_trace = err.downcast_ref::<errors::PendingException>()
-                    .and_then(|pe| vm!(self, heap).get_obj_view(pe.0).ok()?.get_field("backtrace").ok())
+                    .and_then(|pe| vm!(self, heap).get_obj_view(pe.0).ok()?.get(&types::THROWABLE_BACKTRACE).ok())
                     .and_then(|bt| self.backtrace_frames(bt.as_ref()).ok())
                     .unwrap_or_default()
                     .into_iter().take(12)
@@ -846,7 +789,7 @@ impl JavaThread {
                             // the field directly for simplicity since we don't
                             // run constructors on the no-ctor exception path.
                             let _ = vm!(self, heap).get_obj_view(eiie)
-                                .and_then(|o| o.put_field("cause", types::Slot::obj_ref(pe_ref)));
+                                .and_then(|o| o.put(&types::THROWABLE_CAUSE, types::Slot::obj_ref(pe_ref)));
                             // Capture a backtrace at this point (the EIIE didn't
                             // go through alloc_exception so populate_backtrace
                             // hasn't run yet).

@@ -105,7 +105,11 @@ impl JavaThread {
             return Ok(self.run_native(linked, &native, class(), name, descriptor)?.0);
         }
         if method.get_code().is_none() {
-            return Ok(self.throw("java/lang/AbstractMethodError", Some(&format!("{}.{name}{descriptor}", class()))));
+            // SAFETY: classes stay as long as the VM.
+            let receiver = args.next().filter(|_| !method.is_static()).map(|receiver| unsafe { &*vm!(self, heap).obj_klass(receiver.1.as_ref()) });
+            let error = self.abstract_method_error(method, None, receiver);
+            self.pending_exception = Some(self.report_to_exception(&error).0);
+            return Ok(0);
         }
 
         let mut slots: SmallVec<[Slot; 16]> = SmallVec::new();

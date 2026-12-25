@@ -1,5 +1,6 @@
 //! From bytecodes to HIR by abstract interpretation (c1_GraphBuilder).
 
+use crate::runtime::jvm::link_resolver::FieldAccess;
 use super::canonicalizer::{canonicalize, canonicalize_if, Canonical};
 use super::ir::*;
 use super::method_scope::{Caller, MethodScope};
@@ -650,7 +651,7 @@ impl<'a> GraphBuilder<'a> {
                 return Ok(Some((self.method_return(None), false)));
             }
             0xb2 => {
-                let e = pool.static_field(u16_at(0) as usize)?;
+                let e = pool.static_field(FieldAccess::GET_STATIC, u16_at(0) as usize, self.scope.method)?;
                 let address = e.holder_class().static_field_addr(e.index as usize);
                 let ty = BasicType::of_state(e.tos_state);
                 let node = Node::LoadStatic { address: address as usize, volatile: e.is_volatile };
@@ -663,7 +664,7 @@ impl<'a> GraphBuilder<'a> {
                 });
             }
             0xb3 => {
-                let e = pool.static_field(u16_at(0) as usize)?;
+                let e = pool.static_field(FieldAccess::PUT_STATIC, u16_at(0) as usize, self.scope.method)?;
                 let holder = e.holder_class();
                 let address = holder.static_field_addr(e.index as usize) as usize;
                 let modified_oops = (BasicType::of_state(e.tos_state) == Object).then_some(holder.modified_oops.as_ptr() as usize);
@@ -672,7 +673,7 @@ impl<'a> GraphBuilder<'a> {
             }
             0xb4 => {
                 // Loads on x86 are in order: a volatile one is like others.
-                let e = pool.field(u16_at(0) as usize)?;
+                let e = pool.field(FieldAccess::GET_FIELD, u16_at(0) as usize, self.scope.method)?;
                 let obj = self.pop()?;
                 let index = u16_at(0) as usize;
                 let constant = match self.known_object(obj) {
@@ -697,7 +698,7 @@ impl<'a> GraphBuilder<'a> {
                 self.push(ty, node);
             }
             0xb5 => {
-                let e = pool.field(u16_at(0) as usize)?;
+                let e = pool.field(FieldAccess::PUT_FIELD, u16_at(0) as usize, self.scope.method)?;
                 let (value, obj) = (self.pop()?, self.pop()?);
                 self.append_node(Void, Node::StoreField { obj, field: e.field, value, volatile: e.is_volatile });
             }

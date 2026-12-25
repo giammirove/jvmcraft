@@ -229,15 +229,6 @@ impl JavaThread {
         Ok(())
     }
 
-    /// Pop ONLY the trailing MemberName off the operand stack (the single ref
-    /// slot on top), leaving the call args in place below it in raw layout.
-    /// Mirrors HotSpot Zero's `popFromStack` of the linkTo* appendix
-    /// (methodHandles_zero.cpp) — the MemberName is always exactly one ref slot,
-    /// never cat-2. Returns the MemberName reference.
-    pub(crate) fn pop_member_name(&mut self) -> Result<ju4> {
-        Ok(self.pop_stack()?.as_ref())
-    }
-
     /// Push logical args onto the stack, expanding cat-2 (J/D) to 2 slots.
     pub(crate) fn restore_stack_expanding(&mut self, args: &[types::Slot], descriptor: &str) -> Result<()> {
         let param_descs = crate::utils::parse_parameter_types(
@@ -299,10 +290,6 @@ impl JavaThread {
             }
         }
         slots
-    }
-
-    pub(crate) fn parse_argument_count(descriptor: &str) -> Result<usize> {
-        Ok(crate::utils::get_argument_classnames(descriptor).len())
     }
 
     pub(super) fn pop_arguments(

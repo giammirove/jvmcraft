@@ -1113,7 +1113,7 @@ impl ClassFile {
     // If this class is listed as an inner class of itself, use those flags.
     if let Some(inner) = self.get_inner_classes() {
       for ic in inner.get_inner_classes() {
-        if ic.get_inner_class_info_name() == self.get_name() {
+        if ic.get_inner_class_info_name() == super::dictionary::symbolic_name(self.get_name()) {
           access = ic.get_inner_class_access_flags() as u32;
           break;
         }

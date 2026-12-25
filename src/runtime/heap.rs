@@ -1688,7 +1688,7 @@ impl Heap {
         *slot = Some(id);
         let msg = self.alloc_string(loader, kind.message())?;
         let err = self.oop_storage.storage(StorageId::VmGlobal).get(id);
-        self.get_obj_view(err)?.put_field("detailMessage", types::Slot::obj_ref(msg))?;
+        self.get_obj_view(err)?.put(&types::THROWABLE_MESSAGE, types::Slot::obj_ref(msg))?;
         Ok(err)
     }
 

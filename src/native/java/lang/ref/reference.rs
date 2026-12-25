@@ -67,7 +67,7 @@ impl JavaThread {
 
     let reference = vm!(self, heap).get_obj_view(reference_ref)?;
 
-    let referent = reference.get_field("referent");
+    let referent = reference.get(&types::REFERENCE_REFERENT);
 
     let result = match referent {
       Ok(slot) => slot.as_ref() == target_ref,
@@ -83,7 +83,7 @@ impl JavaThread {
 
     let reference = vm!(self, heap).get_obj_view(reference_ref)?;
 
-    reference.put_field("referent", types::Slot::NULL)?;
+    reference.put(&types::REFERENCE_REFERENT, types::Slot::NULL)?;
     Ok(types::Slot::NONE)
   }
 }

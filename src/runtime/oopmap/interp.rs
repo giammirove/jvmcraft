@@ -346,7 +346,8 @@ pub fn analyze<C: CpDescriptors>(
     // An upper bound for the monitors that a method holds if it leaves them in order.
     let instructions = || bytecodes::instruction_starts(code).into_iter().map(|bci| bytecodes::java_code(code[bci]));
     let max_monitors = instructions().filter(|&c| c == 194).count();
-    // Where `ret` goes isn't followed.
+    let returns = bytecodes::subroutine_returns(code);
+    // jsr and monitors aren't in the same method since long.
     let mut monitor_safe = !instructions().any(|c| matches!(c, 168 | 201));
     let state_len = max_locals + max_stack + max_monitors;
     for b in blocks.iter_mut() {
@@ -380,7 +381,7 @@ pub fn analyze<C: CpDescriptors>(
             if !blocks[bi].changed { continue; }
             blocks[bi].changed = false;
             change = true;
-            monitor_safe &= interp_bb(code, &mut blocks, bi, [max_locals, max_stack, max_monitors], exception_ranges, cp);
+            monitor_safe &= interp_bb(code, &mut blocks, bi, [max_locals, max_stack, max_monitors], exception_ranges, &returns, cp);
         }
     }
 
@@ -392,7 +393,7 @@ pub fn analyze<C: CpDescriptors>(
 fn interp_bb<C: CpDescriptors>(
     code: &[u8], blocks: &mut [BasicBlock], bi: usize,
     [max_locals, max_stack, max_monitors]: [usize; 3],
-    exception_ranges: &[(usize, usize, usize, bool)], cp: &C,
+    exception_ranges: &[(usize, usize, usize, bool)], returns: &[(usize, usize)], cp: &C,
 ) -> bool {
     let bb_bci = blocks[bi].bci;
     let bb_end = blocks[bi].end_bci;
@@ -449,6 +450,12 @@ fn interp_bb<C: CpDescriptors>(
             }
             if flow.fell_through {
                 merge_into(blocks, &mut interp, next_block_bci);
+            }
+            // ret_jump_targets_do
+            if let Some(variable) = bytecodes::ret_variable(code, bci) {
+                let address = interp.state[variable];
+                if !address.is_good_address() { return false; }
+                for &(_, next) in returns.iter().filter(|(start, _)| *start == address.get_info() as usize) { merge_into(blocks, &mut interp, next); }
             }
         }
         bci += len;
@@ -637,7 +644,7 @@ impl<'a, C: CpDescriptors> Interp<'a, C> {
             173 | 175 => { self.do_return_monitor_check(); self.ppop(&[v(), v()]) }
             // if_acmp<cond>: pop two refs
             165 | 166 => self.ppop(&[r(), r()]),
-            168 | 201 => self.do_jsr(),                       // jsr, jsr_w
+            168 | 201 => self.do_jsr(bci),                    // jsr, jsr_w
             169 => {}                                          // ret
             178 => self.do_field(true, true, self.cp_index(bci), bci),   // getstatic
             179 => self.do_field(false, true, self.cp_index(bci), bci),  // putstatic
@@ -661,10 +668,10 @@ impl<'a, C: CpDescriptors> Interp<'a, C> {
         }
     }
 
-    fn do_jsr(&mut self) {
-        // We do not resolve jsr targets in this step; push an addr cell (never a
-        // reported oop). The jsr return-address handling is conservative-safe.
-        self.push(CellTypeState::make_addr(0));
+    /// The address stands for the start of the subroutine.
+    fn do_jsr(&mut self, bci: usize) {
+        let target = bytecodes::jump_targets(self.code, bci, 0).targets[0];
+        self.push(CellTypeState::make_addr(target as i32));
     }
 
     /// `wide` prefix: the following opcode with a u2 local index.

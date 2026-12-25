@@ -183,7 +183,11 @@ impl PackageEntry {
 }
 
 /// ClassLoader::package_from_class_name. None: the unnamed package.
-pub(crate) fn package_of(class: &str) -> Option<&str> { class.rsplit_once('/').map(|(package, _)| package) }
+/// ClassLoader::package_from_class_name: of an array, that of its elements.
+pub(crate) fn package_of(class: &str) -> Option<&str> {
+  let class = match class.trim_start_matches('[') { element if element.len() < class.len() => element.strip_prefix('L')?, class => class };
+  class.rsplit_once('/').map(|(package, _)| package)
+}
 
 /// The loaders in Java have their dictionaries for as long as the VM.
 pub(crate) type Dictionaries = parking_lot::Mutex<Vec<&'static Dictionary>>;

@@ -389,6 +389,11 @@ pub struct ObjectView {
 }
 
 impl ObjectView {
+  pub(crate) fn get(&self, field: &WellKnownField) -> Result<Slot> {
+    field.read(self).ok_or_else(|| eyre!("{}.{} not in layout of {}", field.class, field.name, self.get_classname()))
+  }
+  pub(crate) fn put(&self, field: &WellKnownField, value: Slot) -> Result<()> { field.write(self, value) }
+
   #[inline(always)]
   pub fn new(obj_ref: ju4, oop: OopHeader) -> Self { Self { obj_ref, oop } }
 
@@ -444,27 +449,12 @@ impl ObjectView {
     Ok(types::Slot::NULL)
   }
 
-  pub fn get_field_declaring(&self, fieldname: &str, declaring_class: &str) -> Result<types::Slot> {
-    if let Some(field) = self.layout().find_field(declaring_class, fieldname) {
-      return Ok(self.load_field(field));
-    }
-    self.get_field(fieldname)
-  }
-
   pub fn put_field(&self, fieldname: &str, fieldvalue: types::Slot) -> Result<()> {
     if let Some(field) = self.layout().find_field_by_name(fieldname) {
       self.store_field(field, fieldvalue);
       return Ok(());
     }
     Err(eyre!("field not found: {}.{}", self.get_classname(), fieldname))
-  }
-
-  pub fn put_field_declaring(&self, fieldname: &str, fieldvalue: types::Slot, declaring_class: &str) -> Result<()> {
-    if let Some(field) = self.layout().find_field(declaring_class, fieldname) {
-      self.store_field(field, fieldvalue);
-      return Ok(());
-    }
-    self.put_field(fieldname, fieldvalue)
   }
 
   /// Alias for put_field (ObjectInstance.new_field was identical — instances
@@ -895,7 +885,20 @@ impl WellKnownField {
 /// mirrors. A raw non-oop long (`J`), never traced by the GC.
 pub(crate) static CLASS_KLASS: WellKnownField = WellKnownField::new("java/lang/Class", "klass");
 
-/// java_lang_Throwable's _backtrace, _depth and _stackTrace offsets.
-pub(crate) static THROWABLE_BACKTRACE: WellKnownField = WellKnownField::new("java/lang/Throwable", "backtrace");
-pub(crate) static THROWABLE_DEPTH: WellKnownField = WellKnownField::new("java/lang/Throwable", "depth");
-pub(crate) static THROWABLE_STACKTRACE: WellKnownField = WellKnownField::new("java/lang/Throwable", "stackTrace");
+// Those of classes that others extend: a subclass can have fields with the same names.
+macro_rules! well_known_fields {
+  ($($class:literal: $($constant:ident = $name:literal),+;)+) => { $($(
+    pub(crate) static $constant: WellKnownField = WellKnownField::new($class, $name);
+  )+)+ };
+}
+well_known_fields! {
+  "java/lang/Throwable": THROWABLE_BACKTRACE = "backtrace", THROWABLE_CAUSE = "cause", THROWABLE_DEPTH = "depth",
+    THROWABLE_MESSAGE = "detailMessage", THROWABLE_STACKTRACE = "stackTrace";
+  "java/lang/Thread": THREAD_EETOP = "eetop", THREAD_HOLDER = "holder", THREAD_INTERRUPTED = "interrupted", THREAD_NAME = "name",
+    THREAD_PARK_BLOCKER = "parkBlocker", THREAD_TID = "tid";
+  "java/lang/ThreadGroup": THREAD_GROUP_PARENT = "parent";
+  "java/lang/ClassLoader": LOADER_NAME = "name", LOADER_NAME_AND_ID = "nameAndId", LOADER_PARALLEL_LOCK_MAP = "parallelLockMap",
+    LOADER_PARENT = "parent", LOADER_UNNAMED_MODULE = "unnamedModule";
+  "java/lang/ref/Reference": REFERENCE_REFERENT = "referent";
+  "java/util/concurrent/locks/AbstractOwnableSynchronizer": SYNCHRONIZER_OWNER = "exclusiveOwnerThread";
+}

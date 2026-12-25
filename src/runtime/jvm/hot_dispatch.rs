@@ -799,7 +799,7 @@ impl JavaThread {
         }
         if entry.mh_link != crate::class_loader::class_file::MH_LINK_NONE {
             return match self.link_to_intrinsic(entry.mh_link, entry.arg_slots as usize) {
-                Ok(handled) => handled,
+                Ok(()) => true,
                 Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); false }
             };
         }
@@ -920,10 +920,12 @@ impl JavaThread {
         // the op holds an immutable borrow of it.
         let sp0 = frame.stack_top;
         match wide_op {
-            21 | 25 => { let nsp = hot_ops::op_iload(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
-            22 => { let nsp = hot_ops::op_lload(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
-            54 | 58 => { let nsp = hot_ops::op_istore(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
-            55 => { let nsp = hot_ops::op_lstore(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
+            21 | 23 | 25 => { let nsp = hot_ops::op_iload(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
+            22 | 24 => { let nsp = hot_ops::op_lload(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
+            54 | 56 | 58 => { let nsp = hot_ops::op_istore(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
+            55 | 57 => { let nsp = hot_ops::op_lstore(frame, arena_ptr, hot_ops::Sp::at(arena_ptr, sp0), index); frame.stack_top = nsp.index(arena_ptr); }
+            // ret
+            169 => frame.pc = frame.get_local_val(self.arena.buf(), index).as_int() as usize,
             132 => {
                 let constant = match self.frames.last_mut().unwrap().read_ju2() {
                     Ok(v) => v as i16,

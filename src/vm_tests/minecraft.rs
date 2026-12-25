@@ -38,7 +38,7 @@ mod tests {
             if let Ok(ref_num) = rest[..end].parse::<u64>() {
               eprintln!("[EXCEPTION] class={} ref={}", vm!(jvm, heap).classname_of(ref_num), ref_num);
               if let Ok(obj_inst) = vm!(jvm, heap).get_obj_view(ref_num) {
-                if let Ok(msg_slot) = obj_inst.get_field("detailMessage") {
+                if let Ok(msg_slot) = obj_inst.get(&types::THROWABLE_MESSAGE) {
                   let msg_ref = msg_slot.as_ref();
                   if msg_ref != 0 {
                     if let Ok(msg) = vm!(jvm, heap).get_string(msg_ref) {

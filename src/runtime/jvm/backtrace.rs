@@ -34,6 +34,27 @@ struct Chunk {
     len: usize,
 }
 
+/// Backtrace::get_line_number. -1: not known, -2: a native method.
+fn line_number(method: &MethodInfo, bci: usize) -> i32 {
+    if method.is_native() { return -2; }
+    method.get_code().and_then(|code| code.get_line_number(bci as u16)).map_or(-1, |line| line as i32)
+}
+
+/// print_stack_element_to_stream
+fn stack_element_text(method: &MethodInfo, bci: usize) -> String {
+    // SAFETY: classes stay as long as the VM.
+    let holder = unsafe { &*method.holder() };
+    let module = holder.module().and_then(|module| Some((module.name.as_deref()?, module.version())));
+    let module = module.map_or(String::new(), |(name, version)| version.map_or(format!("{name}/"), |version| format!("{name}@{version}/")));
+    let place = match (line_number(method, bci), holder.get_source_file_name()) {
+        (-2, _) => "Native Method".to_owned(),
+        (-1, Some(file)) => file.to_string(),
+        (line, Some(file)) => format!("{file}:{line}"),
+        (_, None) => "Unknown Source".to_owned(),
+    };
+    format!("{}.{}({module}{place})", holder.external_name(), method.get_name())
+}
+
 impl JavaThread {
     /// java_lang_Throwable::fill_in_stack_trace. Allocates without a
     /// safepoint, so raw references stay valid throughout.
@@ -209,20 +230,14 @@ impl JavaThread {
         // SAFETY: as above.
         let holder = unsafe { &*method.holder() };
         let mirror = self.mirror_of(holder)?;
-        let class_name = holder.get_name();
-        // A hidden class's name keeps the '/' before its suffix.
-        let class_name = match class_name.rsplit_once('/') {
-            Some((name, suffix)) if holder.is_hidden_class => format!("{}/{}", name.replace('/', "."), suffix),
-            _ => class_name.replace('/', "."),
-        };
         let mut fields = vec![
-            ("declaringClass", self.intern_string(&class_name)?),
+            ("declaringClass", self.intern_string(&holder.external_name())?),
             ("declaringClassObject", mirror),
             ("methodName", self.intern_string(method.get_name())?),
         ];
         let loader = vm!(self, heap).get_obj_view(mirror)?.get_field("classLoader")?.as_ref();
         if loader != 0 {
-            fields.push(("classLoaderName", vm!(self, heap).get_obj_view(loader)?.get_field("name")?.as_ref()));
+            fields.push(("classLoaderName", vm!(self, heap).get_obj_view(loader)?.get(&types::LOADER_NAME)?.as_ref()));
         }
         if let Some((name, module)) = holder.module().and_then(|m| Some((m.name.as_deref()?, m))) {
             fields.push(("moduleName", self.intern_string(name)?));
@@ -231,13 +246,53 @@ impl JavaThread {
         if let Some(file) = holder.get_source_file_name() {
             fields.push(("fileName", self.intern_string(&file)?));
         }
-        // Backtrace::get_line_number
-        let line = if method.is_native() { -2 } else {
-            method.get_code().and_then(|c| c.get_line_number(bci as u16)).map_or(-1, |l| l as i32)
-        };
         let e = vm!(self, heap).get_obj_view(element)?;
         for (name, value) in fields { e.put_field(name, Slot::obj_ref(value))?; }
-        e.put_field("lineNumber", Slot::int(line))
+        e.put_field("lineNumber", Slot::int(line_number(method, bci)))
+    }
+
+    /// java_lang_Throwable::print: the class and the message
+    fn throwable_text(&self, throwable: ju4) -> Result<String> {
+        let heap = vm!(self, heap);
+        let object = heap.get_obj_view(throwable)?;
+        // SAFETY: classes stay as long as the VM.
+        let class = unsafe { &*heap.obj_klass(throwable) }.external_name();
+        Ok(match object.get(&types::THROWABLE_MESSAGE)?.as_ref() {
+            0 => class,
+            message => format!("{class}: {}", heap.get_string(message)?),
+        })
+    }
+
+    /// java_lang_Throwable::print_stack_trace, with the causes
+    fn print_stack_trace(&mut self, throwable: ju4) -> Result<()> {
+        println!("{}", self.throwable_text(throwable)?);
+        let mut throwable = throwable;
+        loop {
+            let object = vm!(self, heap).get_obj_view(throwable)?;
+            let (class, backtrace) = (object.get_classname().to_owned(), object.get(&types::THROWABLE_BACKTRACE)?.as_ref());
+            if backtrace == 0 {
+                println!("\t<<no stack trace available>>");
+                return Ok(());
+            }
+            for (method, bci) in self.backtrace_frames(backtrace)? {
+                // SAFETY: as in `get_stack_trace_elements`.
+                println!("\tat {}", unsafe { stack_element_text(&*method, bci) });
+            }
+            throwable = self.call_and_resolve_method(&class, "getCause", "()Ljava/lang/Throwable;", &[Slot::obj_ref(throwable)])?.as_ref();
+            // As in HotSpot, what getCause throws is ignored.
+            if self.pending_exception.take().is_some() || throwable == 0 { return Ok(()); }
+            println!("Caused by: {}", self.throwable_text(throwable)?);
+        }
+    }
+
+    /// vm_exit_during_initialization, for what Java code threw. Other errors are returned.
+    pub(super) fn exit_during_initialization(&mut self, error: color_eyre::Report) -> Result<()> {
+        let Some(&errors::PendingException(thrown)) = error.downcast_ref() else { return Err(error) };
+        self.pending_exception = None;
+        println!("Error occurred during initialization of VM");
+        self.print_stack_trace(thrown)?;
+        println!();
+        std::process::exit(1)
     }
 
     /// What each of `threads` (a java.lang.Thread) runs, at one moment. None for one that

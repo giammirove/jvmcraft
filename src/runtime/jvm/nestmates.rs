@@ -10,7 +10,7 @@ use crate::class_loader::dictionary::symbolic_name;
 
 impl JavaThread {
     /// The class named so in the VM's table.
-    fn class_named(&self, name: &str) -> Result<&'static ClassFile> {
+    pub(crate) fn class_named(&self, name: &str) -> Result<&'static ClassFile> {
         // SAFETY: classes stay as long as the VM.
         Ok(unsafe { &*(vm!(self, class_loader).get(name)? as *const ClassFile) })
     }

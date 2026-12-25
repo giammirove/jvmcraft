@@ -32,6 +32,7 @@
 
 #![allow(unused_unsafe)] // the macros have unsafe blocks of their own, for use outside of one too
 
+use super::link_resolver::{PUTFIELD, PUTSTATIC};
 use crate::class_loader::class_file::{MethodEntry, ResolvedFieldEntry, TosState};
 use crate::runtime::oopmap::bytecodes::fast;
 use crate::runtime::types::ElemType;
@@ -598,6 +599,7 @@ handler!(op_putfield, |pc, sp, l, c, t| {
     let cls = (*c).cls;
     if cls.is_null() { bail!(pc, sp); }
     let Some(e) = (&*cls).resolved_fields.get(u16_at(pc, 1)).and_then(|c| c.get()) else { bail!(pc, sp) };
+    if !(&*cls).constant_pool.is_member_linked(u16_at(pc, 1) as u16, PUTFIELD) { bail!(pc, sp) }
     let (value, obj_slot) = if e.field.is_wide() { (rd(sp, 2), sp.sub(3)) } else { (rd(sp, 1), sp.sub(2)) };
     let obj_ref = (*obj_slot).as_ref();
     if obj_ref == 0 || guard_on() { bail!(pc, sp); }
@@ -622,6 +624,7 @@ handler!(op_putstatic, |pc, sp, l, c, t| {
     let cls = (*c).cls;
     if cls.is_null() { bail!(pc, sp); }
     let Some(e) = (&*cls).resolved_statics.get(u16_at(pc, 1)).and_then(|ao| ao.get()) else { bail!(pc, sp) };
+    if !(&*cls).constant_pool.is_member_linked(u16_at(pc, 1) as u16, PUTSTATIC) { bail!(pc, sp) }
     let s = if e.tos_state.is_wide() { sp.sub(2) } else { sp.sub(1) };
     e.store(*s);
     (3, s)
@@ -2041,6 +2044,7 @@ unsafe fn t_putfield(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *mut Ctx, t:
         let cls = (*c).cls;
         if cls.is_null() { bail_t!(pc, sp, tos); }
         let Some(e) = (&*cls).resolved_fields.get(u16_at(pc, 1)).and_then(|c| c.get()) else { bail_t!(pc, sp, tos) };
+        if !(&*cls).constant_pool.is_member_linked(u16_at(pc, 1) as u16, PUTFIELD) { bail_t!(pc, sp, tos) }
         if e.field.is_wide() {
             *sp = Slot(tos);
             become op_putfield(pc, sp.add(1), l, c, t, tos, Ft::uninit(), Dt::uninit());

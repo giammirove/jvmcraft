@@ -8,6 +8,7 @@ use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::methods::MethodInfo;
 use crate::compiler::dependencies::Dependency;
 use crate::compiler::runtime::dispatch::Selector;
+use crate::runtime::jvm::link_resolver::MethodTag;
 use crate::runtime::jvm::JavaThread;
 use crate::runtime::types::FieldRef;
 
@@ -43,10 +44,7 @@ pub(crate) struct CallSite {
     pub(crate) dependency: Option<Dependency>,
 }
 
-pub(crate) const INVOKEVIRTUAL: u8 = 0xb6;
-pub(crate) const INVOKESPECIAL: u8 = 0xb7;
-pub(crate) const INVOKESTATIC: u8 = 0xb8;
-pub(crate) const INVOKEINTERFACE: u8 = 0xb9;
+pub(crate) use crate::runtime::jvm::link_resolver::{INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL};
 pub(crate) const INVOKEDYNAMIC: u8 = 0xba;
 
 impl<'a> ConstantPool<'a> {
@@ -78,6 +76,7 @@ impl<'a> ConstantPool<'a> {
                 _ => self.method_handle_call_site(index, signature),
             };
         }
+        if !self.holder.constant_pool.is_member_linked(index as u16, op) { self.check_method(op, index, class, &name, &desc)?; }
         match op {
             INVOKESTATIC => {
                 let method = self.find_method(class, &name, &desc)?.filter(|m| m.is_static()).ok_or(Unresolved)?;
@@ -88,13 +87,13 @@ impl<'a> ConstantPool<'a> {
             INVOKESPECIAL => {
                 let mut method = self.find_method(class, &name, &desc)?.ok_or(Unresolved)?;
                 // JVMS 6.5: super.method() is that of the direct superclass.
-                let is_super_call = name != "<init>" && !method.is_private() && !class.is_interface()
-                    && !std::ptr::eq(class, self.holder) && self.holder.has_parent();
+                let is_super_call = name != "<init>" && !class.is_interface() && !std::ptr::eq(class, self.holder)
+                    && self.supertypes(self.holder)?.0.iter().any(|&c| std::ptr::eq(c, class));
                 if is_super_call {
                     let parent = self.vm.loaded_class(self.holder.get_parent_name()).ok_or(Unresolved)?;
                     method = self.find_method(parent, &name, &desc)?.ok_or(Unresolved)?;
                 }
-                if method.is_static() { return Err(Unresolved); }
+                if method.is_static() || method.is_abstract() { return Err(Unresolved); }
                 direct(method)
             }
             INVOKEINTERFACE => {
@@ -110,6 +109,29 @@ impl<'a> ConstantPool<'a> {
             }
             _ => self.virtual_target(class, &name, &desc).and_then(selected),
         }
+    }
+
+    /// What LinkResolver checks of a method and its reference, but for what `call_site` does.
+    fn check_method(&self, op: u8, index: usize, class: &ClassFile, name: &str, desc: &str) -> Result<(), Unavailable> {
+        let is_interface = class.is_interface();
+        let is_right_kind = match op {
+            INVOKEVIRTUAL => !is_interface,
+            INVOKEINTERFACE => is_interface,
+            _ => true,
+        };
+        let tag = if is_interface { MethodTag::Interface } else { MethodTag::Class };
+        if !is_right_kind || self.holder.constant_pool.method_tag_at(index as u16) != Some(tag) { return Err(Unresolved); }
+        let method = self.find_method(class, name, desc)?.ok_or(Unresolved)?;
+        // SAFETY: the holder outlives its method.
+        let holder = unsafe { &*method.holder() };
+        let is_direct = match op {
+            INVOKESPECIAL if name == "<init>" => std::ptr::eq(holder, class),
+            INVOKESPECIAL if is_interface => std::ptr::eq(class, self.holder) || self.holder.get_interfaces().iter().any(|i| *i == *class.get_name()),
+            _ => true,
+        };
+        let is_clone_of_array = class.is_array_klass && name == "clone";
+        if !is_direct || !is_clone_of_array && !self.will_link(op, index, class, holder, method.get_access_flags()) { return Err(Unresolved); }
+        Ok(())
     }
 
     /// What a call of `method` through a MemberName calls, if it selects.
@@ -144,7 +166,7 @@ impl<'a> ConstantPool<'a> {
     }
 
     /// The superclasses of a class, itself first, and all its superinterfaces.
-    fn supertypes(&self, class: &ClassFile) -> Result<(Vec<&'a ClassFile>, Vec<&'a ClassFile>), Unavailable> {
+    pub(super) fn supertypes(&self, class: &ClassFile) -> Result<(Vec<&'a ClassFile>, Vec<&'a ClassFile>), Unavailable> {
         let loaded = |name: &str| self.vm.loaded_class(name).ok_or(Unresolved);
         let mut classes = vec![loaded(class.get_name())?];
         while let Some(c) = classes.last().filter(|c| c.has_parent()) { classes.push(loaded(c.get_parent_name())?); }

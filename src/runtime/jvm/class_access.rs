@@ -43,7 +43,7 @@ impl JavaThread {
     }
 
     /// can_relax_access_check_for: classes for older versions from the same place, on the class path.
-    fn can_relax_access_check(&mut self, holder: &ClassFile, class: &ClassFile) -> Result<bool> {
+    pub(super) fn can_relax_access_check(&mut self, holder: &ClassFile, class: &ClassFile) -> Result<bool> {
         if [holder, class].iter().any(|c| c.get_major_version() >= NO_RELAXED_ACCESS_VERSION) { return Ok(false); }
         let [holder, class] = [self.mirror_of(holder)?, self.mirror_of(class)?].map(|mirror| vm!(self, heap).get_obj_view(mirror));
         let (holder, class) = (holder?, class?);
@@ -59,12 +59,12 @@ impl JavaThread {
         let mut trusted = self.call_and_resolve_method("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", &[])?.as_ref();
         while trusted != loader.get() {
             if trusted == 0 { return Ok(false); }
-            trusted = vm!(self, heap).get_obj_view(trusted)?.get_field("parent")?.as_ref();
+            trusted = vm!(self, heap).get_obj_view(trusted)?.get(&types::LOADER_PARENT)?.as_ref();
         }
         Ok(true)
     }
 
-    fn loader_of(&mut self, class: &ClassFile) -> Result<ju4> {
+    pub(super) fn loader_of(&mut self, class: &ClassFile) -> Result<ju4> {
         let mirror = self.mirror_of(class)?;
         Ok(vm!(self, heap).get_obj_view(mirror)?.get_field("classLoader")?.as_ref())
     }
@@ -74,7 +74,7 @@ impl JavaThread {
         let (Some(from), Some(to)) = (holder.module(), class.module()) else { return Ok(None) };
         let unnamed = |loader| -> Result<String> {
             let heap = vm!(self, heap);
-            let module = if loader == 0 { heap.boot_unnamed_module() } else { heap.get_obj_view(loader)?.get_field("unnamedModule")?.as_ref() };
+            let module = if loader == 0 { heap.boot_unnamed_module() } else { heap.get_obj_view(loader)?.get(&types::LOADER_UNNAMED_MODULE)?.as_ref() };
             Ok(format!("unnamed module @{:#x}", heap.obj_hash(module)))
         };
         let named = |module: &ModuleEntry| module.name.as_ref().map(|name| format!("module {name}"));
@@ -124,7 +124,7 @@ impl JavaThread {
         // is_builtin_class_loader_data
         let is_builtin = loader == 0 || vm!(self, heap).get_obj_view(loader)?.get_classname().starts_with("jdk/internal/loader/ClassLoaders$");
         let parent = if is_builtin || !with_parent { String::new() } else {
-            let parent = vm!(self, heap).get_obj_view(loader)?.get_field("parent")?;
+            let parent = vm!(self, heap).get_obj_view(loader)?.get(&types::LOADER_PARENT)?;
             format!(", parent loader {}", self.loader_name_and_id(parent)?)
         };
         Ok(format!("{} {verb} in {module} of loader {}{parent}", class.external_name(), self.loader_name_and_id(types::Slot::obj_ref(loader))?))

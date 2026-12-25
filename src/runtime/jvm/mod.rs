@@ -6,8 +6,10 @@ mod frames;
 mod hot_dispatch;
 pub(crate) mod hot_ops;
 mod intrinsics;
+mod inner_classes;
 mod nestmates;
 mod invoke;
+pub(crate) mod link_resolver;
 mod stack_ops;
 mod synchronizer;
 pub(crate) mod system_dictionary;
@@ -30,7 +32,6 @@ use crate::{
 use super::gc::{Cause, Collection};
 use super::oopmap::bytecodes::fast;
 use color_eyre::eyre::{eyre, OptionExt, Result};
-use fxhash::FxHashMap as HashMap;
 
 use log::debug;
 use std::{
@@ -75,19 +76,6 @@ macro_rules! vm_direct {
     };
 }
 pub(crate) use vm_direct;
-
-/// Cached resolution of a MemberName object — avoids repeated heap reads.
-#[derive(Debug, Clone)]
-pub(crate) struct ResolvedMemberName {
-    // Arc<str> (not String) so the per-call cache-hit clone in
-    // resolve_member_name_cached is 3 refcount bumps, not 3 heap allocations
-    // + memcpy. This struct is returned on every invokeBasic/linkTo* dispatch.
-    pub class: Arc<str>,
-    pub name: Arc<str>,
-    pub descriptor: Arc<str>,
-    pub flags: i32,
-    pub is_field: bool,
-}
 
 /// Shared JVM state (heap, class loader, etc.) — protected by a single RwLock in VmState.
 /// All mutable access goes through the write guard cached on each JavaThread.
@@ -176,16 +164,6 @@ pub struct JavaThread {
     /// Raw pointer to SharedJVM — stable for the lifetime of VmState (Box-pinned).
     pub(crate) vm_ptr: *mut SharedJVM,
     pub(crate) sync: Arc<super::sync::ThreadSync>,
-    /// Cache of resolved MemberName objects, keyed by the MemberName's heap
-    /// ref. A MemberName is immutable once resolved (its clazz/name/type never
-    /// change), so resolving its class/name/descriptor/flags strings exactly
-    /// once and reusing them is sound — and avoids the per-call
-    /// get_classname_from_class_obj + get_string + descriptor-parse storm that
-    /// dominates MethodHandle-heavy workloads (string concat, lambdas). This
-    /// is our analogue of HotSpot caching the resolved Method* in the
-    /// MemberName's vmtarget. Cleared on class redefinition (we don't support
-    /// that, so it lives for the thread's lifetime).
-    pub(crate) member_name_cache: HashMap<ju4, ResolvedMemberName>,
     /// Scratch GC roots — a minimal HotSpot-style HandleArea. Rust code that
     /// holds heap obj_refs in native locals across a safepoint (e.g.
     /// invokedynamic bootstrap building `factory_args`, then calling the
@@ -573,17 +551,6 @@ impl JavaThread {
         for v in self.lock_stack.oops_mut() {
             roots.push(v as *mut ju4);
         }
-        // member_name_cache keys are MemberName heap refs (the resolved
-        // vmentry MemberNames of MethodHandle chains). They must stay live: the
-        // MH dispatch fast path looks them up by ref, and the MethodHandle/
-        // LambdaForm machinery (incl. DirectMethodHandle$Accessor for record
-        // component getters) is reachable through them. Cast &key to *mut is
-        // safe — GC only reads the value (HashMap keys aren't relocated here).
-        for k in self.member_name_cache.keys() {
-            if *k != 0 {
-                roots.push(k as *const ju4 as *mut ju4);
-            }
-        }
         roots
     }
 
@@ -632,7 +599,7 @@ impl JavaThread {
     /// slot whose value happens to look like a from-space address would otherwise
     /// be "evacuated" and overwritten with a forwarding pointer, corrupting it.
     /// 1:1 with HotSpot (every frame has an oop map). Non-frame roots (thread_obj,
-    /// scratch, member_name_cache) are exact refs already and are included as-is.
+    /// scratch) are exact refs already and are included as-is.
     ///
     /// If a method-less frame is encountered (no Method* → no precise map), it is
     /// a JVMCraft divergence (see feedback_always_1to1): we panic rather than
@@ -787,17 +754,6 @@ impl JavaThread {
         for v in self.scratch_roots.iter_mut() {
             if *v != 0 { roots.push(v as *mut ju4); }
         }
-        // member_name_cache is keyed by a MemberName's raw oop address. A MOVING
-        // collector cannot keep an oop-address-keyed side table: rooting the keys
-        // (rewriting them in place to the post-move address) corrupts the map
-        // (HashMap never rehashes → the entry is misfiled → the next lookup
-        // SIGSEGVs in fxhash). HotSpot stores the resolved target IN the MemberName
-        // oop (vmtarget), so its "cache" moves with the object — there is no
-        // address-keyed table. We mirror the EFFECT by discarding this derived
-        // cache at each GC (like HotSpot clearing inline caches at a safepoint): it
-        // repopulates lazily, and the MemberName oops stay live via their real
-        // owners (MH.form.vmentry), so we neither root nor evacuate the stale keys.
-        self.member_name_cache.clear();
         // pending_exception: a heap ref held outside the frame slots — must move
         // with the object or it dangles after evacuation.
         if let Some(ref mut pe) = self.pending_exception {
@@ -1734,7 +1690,7 @@ impl JVM {
 
         // The boot loader finds the classes of the tests.
         vm!(jvm, class_loader).boot_append = split_path(user_dir);
-        if bootstrap { jvm.bootstrap()?; } else { jvm.bootstrap_primitive_types()?; }
+        if bootstrap { jvm.bootstrap().or_else(|e| jvm.exit_during_initialization(e))?; } else { jvm.bootstrap_primitive_types()?; }
         #[cfg(jit)]
         if crate::compiler::options::is_enabled() { jvm.start_compiler()?; }
 
@@ -1753,7 +1709,7 @@ impl JVM {
         vm!(jvm, heap).init_prim_array_klasses(vm!(jvm, class_loader));
 
         vm!(jvm, class_loader).boot_append = split_path(&super::arguments::arguments().boot_class_path_append);
-        jvm.bootstrap()?;
+        jvm.bootstrap().or_else(|e| jvm.exit_during_initialization(e))?;
 
         Ok(jvm)
     }
@@ -1820,6 +1776,7 @@ impl JavaThread {
     /// call_initPhase2: the modules.
     fn init_phase_2(&mut self) -> Result<()> {
         let result = self.call_and_resolve_method("java/lang/System", "initPhase2", "(ZZ)I", &[types::Slot::int(0), types::Slot::int(0)])?;
+        self.check_pending()?;
         // vm_exit_during_initialization. Java has printed why.
         if result.as_int() != 0 { std::process::exit(1); }
         Ok(())
@@ -1827,7 +1784,8 @@ impl JavaThread {
 
     /// call_initPhase3: the class loader of the application.
     fn init_phase_3(&mut self) -> Result<()> {
-        self.call_and_resolve_method("java/lang/System", "initPhase3", "()V", &[]).map(|_| ())
+        self.call_and_resolve_method("java/lang/System", "initPhase3", "()V", &[])?;
+        self.check_pending()
     }
 
     fn bootstrap_primitive_types(&mut self) -> Result<()> {
@@ -1981,7 +1939,7 @@ impl JavaThread {
         // in their spawn path, but the main thread never did).
         self.set_eetop(1)?;
 
-        let tid = vm!(self, heap).get_obj_view(thread_obj)?.get_field("tid")?.as_long();
+        let tid = vm!(self, heap).get_obj_view(thread_obj)?.get(&types::THREAD_TID)?.as_long();
         vm!(self, next_thread_id).fetch_max(tid + 1, std::sync::atomic::Ordering::Relaxed);
         Ok(types::Slot::obj_ref(thread_obj))
     }
@@ -2963,6 +2921,23 @@ impl JavaThread {
                             if offset < 0 { safepoint!(8); }
                         }
                     }
+                    0xa8 | 0xc9 => { // jsr, jsr_w
+                        let offset = if op == 0xa8 {
+                            i16::from_be_bytes(unsafe { [*code.add(lpc), *code.add(lpc + 1)] }) as i32
+                        } else {
+                            i32::from_be_bytes(unsafe { [*code.add(lpc), *code.add(lpc + 1), *code.add(lpc + 2), *code.add(lpc + 3)] })
+                        };
+                        let return_address = pc + if op == 0xa8 { 3 } else { 5 };
+                        unsafe { *sp.ptr() = types::Slot::int(return_address as i32) };
+                        sp += 1;
+                        lpc = (pc as i32 + offset) as usize;
+                        if offset < 0 { safepoint!(8); }
+                    }
+                    0xa9 => { // ret
+                        let index = unsafe { *code.add(lpc) } as usize;
+                        lpc = unsafe { *locals_base.add(index) }.as_int() as usize;
+                        if lpc < pc { safepoint!(8); }
+                    }
                     0xc8 => { // goto_w
                         let b1 = unsafe { *code.add(lpc) } as i32;
                         let b2 = unsafe { *code.add(lpc + 1) } as i32;
@@ -3226,6 +3201,7 @@ impl JavaThread {
                         let entry = if !class_ptr.is_null() {
                             let cls = unsafe { &*class_ptr };
                             cls.resolved_fields.get(index as usize).and_then(|c| c.get())
+                                .filter(|_| cls.constant_pool.is_member_linked(index, link_resolver::PUTFIELD))
                         } else {
                             None
                         };
@@ -3347,6 +3323,7 @@ impl JavaThread {
                         let entry = if !class_ptr.is_null() {
                             let cls = unsafe { &*class_ptr };
                             cls.resolved_statics.get(index as usize).and_then(|ao| ao.get())
+                                .filter(|_| cls.constant_pool.is_member_linked(index, link_resolver::PUTSTATIC))
                         } else {
                             None
                         };
@@ -3542,6 +3519,8 @@ impl JavaThread {
                     // Wide
                     0xc4 => {
                         let jvm = unsafe { &mut *jvm_ptr };
+                        sync_sp!();
+                        frame.pc = lpc;
                         frame.last_opcode_pc = pc;
                         jvm.cold_wide(pc, min_frames);
                         if jvm.has_pending() { break 'dispatch; }

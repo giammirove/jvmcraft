@@ -10,6 +10,9 @@ use super::Unavailable::{self, Unresolved};
 use super::Ci;
 use super::objects::FieldValue;
 use crate::class_loader::class_file::{ClassFile, FieldEntry, ResolvedFieldEntry, ResolvedStaticEntry, TosState, ADDED_FIELDS};
+use crate::class_loader::fields::FieldInfo;
+use crate::class_loader::methods::MethodInfo;
+use crate::runtime::jvm::link_resolver::FieldAccess;
 use crate::utils::ju4;
 
 /// trust_final_non_static_fields. Those of Class: see `is_set_later`.
@@ -88,7 +91,51 @@ impl<'a> ConstantPool<'a> {
         self.vm.loaded_class(&name).ok_or(Unresolved)
     }
 
-    pub(crate) fn field(&self, index: usize) -> Result<ResolvedFieldEntry, Unavailable> {
+    /// ciField::will_link and ciEnv::lookup_method, for access: whether the interpreter has linked a member with this
+    /// instruction, or would. A class that isn't loaded can make the answer no.
+    pub(super) fn will_link(&self, opcode: u8, index: usize, resolved: &ClassFile, holder: &ClassFile, flags: u16) -> bool {
+        self.holder.constant_pool.is_member_linked(index as u16, opcode) || self.is_member_accessible(resolved, holder, flags)
+    }
+
+    /// Reflection::verify_member_access
+    fn is_member_accessible(&self, resolved: &ClassFile, holder: &ClassFile, flags: u16) -> bool {
+        const ACC_PUBLIC: u16 = 0x1;
+        const ACC_PRIVATE: u16 = 0x2;
+        const ACC_PROTECTED: u16 = 0x4;
+        const ACC_STATIC: u16 = 0x8;
+        let current = self.holder;
+        let extends = |class: &ClassFile, other: &ClassFile| self.supertypes(class).is_ok_and(|(classes, _)| classes.iter().any(|&c| std::ptr::eq(c, other)));
+        if std::ptr::eq(current, holder) || flags & ACC_PUBLIC != 0 { return true; }
+        if flags & ACC_PROTECTED != 0 && !current.is_interface() && extends(current, holder)
+            && (flags & ACC_STATIC != 0 || std::ptr::eq(resolved, holder) || extends(current, resolved) || extends(resolved, current)) {
+            return true;
+        }
+        if flags & ACC_PRIVATE == 0 { return current.is_in_package_of(holder); }
+        let nest_host = |class: &ClassFile| {
+            let host = class.nest_host.load(std::sync::atomic::Ordering::Acquire).cast_const();
+            if host.is_null() && class.get_nest_host().is_none() { std::ptr::from_ref(class) } else { host }
+        };
+        let host = nest_host(current);
+        !host.is_null() && std::ptr::eq(host, nest_host(holder))
+    }
+
+    /// LinkResolver::resolve_field, for access
+    fn check_field(&self, access: FieldAccess, index: usize, method: &MethodInfo, class: &str, holder: &ClassFile, field: &FieldInfo) -> Result<(), Unavailable> {
+        let is_final_put = access.is_put && field.is_final();
+        let may_put = !is_final_put || std::ptr::eq(holder, self.holder) && access.may_set_final(holder, method);
+        if !may_put || !self.will_link(access.opcode(), index, self.accessible_class(class)?, holder, field.get_access_flags()) { return Err(Unresolved); }
+        Ok(())
+    }
+
+    /// The field of a constant, for an instruction in `method`.
+    pub(crate) fn field(&self, access: FieldAccess, index: usize, method: &MethodInfo) -> Result<ResolvedFieldEntry, Unavailable> {
+        if !self.holder.constant_pool.is_member_linked(index as u16, access.opcode()) {
+            let entry = self.field_entry(index)?;
+            let holder = self.vm.loaded_class(&entry.declaring_class).ok_or(Unresolved)?;
+            let field = holder.get_fields().iter().find(|f| !f.is_static() && f.get_name() == &*entry.name && f.get_descriptor() == &*entry.descriptor).ok_or(Unresolved)?;
+            let (class, _, _) = self.holder.resolve_field_ref(index as u16).map_err(|_| Unresolved)?;
+            self.check_field(access, index, method, &class, holder, field)?;
+        }
         if let Some(e) = self.holder.resolved_fields.get(index).and_then(|c| c.get()) { return Ok(e); }
         let e = self.field_entry(index)?;
         Ok(ResolvedFieldEntry { field: e.field, tos_state: TosState::from_descriptor(&e.descriptor), is_volatile: e.is_volatile })
@@ -126,25 +173,28 @@ impl<'a> ConstantPool<'a> {
         if is_stable { dimensions(&desc) } else { 0 }
     }
 
-    pub(crate) fn static_field(&self, index: usize) -> Result<ResolvedStaticEntry, Unavailable> {
-        if let Some(e) = self.holder.resolved_statics.get(index).and_then(|c| c.get()) { return Ok(*e); }
+    /// The same for a static field.
+    pub(crate) fn static_field(&self, access: FieldAccess, index: usize, method: &MethodInfo) -> Result<ResolvedStaticEntry, Unavailable> {
+        let is_linked = self.holder.constant_pool.is_member_linked(index as u16, access.opcode());
+        if let Some(e) = self.holder.resolved_statics.get(index).and_then(|c| c.get()).filter(|_| is_linked) { return Ok(*e); }
         let (class, name, desc) = self.holder.resolve_field_ref(index as u16).map_err(|_| Unresolved)?;
         let _fields_stay = ADDED_FIELDS.read();
-        let (holder, is_volatile) = self.find_static_field(&class, &name, &desc)?;
+        let (holder, field) = self.find_static_field(&class, &name, &desc)?;
+        self.check_field(access, index, method, &class, holder, field)?;
         if !self.vm.is_initialized(holder) { return Err(Unresolved); }
         let index = holder.static_field_index(&name).ok_or(Unresolved)?;
-        Ok(ResolvedStaticEntry { holder, index: index as u16, tos_state: TosState::from_descriptor(&desc), is_volatile })
+        Ok(ResolvedStaticEntry { holder, index: index as u16, tos_state: TosState::from_descriptor(&desc), is_volatile: field.is_volatile() })
     }
 
     /// JVMS 5.4.3.2: in the class, its interfaces, its superclass.
-    fn find_static_field(&self, class: &str, name: &str, desc: &str) -> Result<(&'a ClassFile, bool), Unavailable> {
+    fn find_static_field(&self, class: &str, name: &str, desc: &str) -> Result<(&'a ClassFile, &'a FieldInfo), Unavailable> {
         let class = self.accessible_class(class)?;
         self.search_static_field(class.get_name(), name, desc)?.ok_or(Unresolved)
     }
-    fn search_static_field(&self, class: &str, name: &str, desc: &str) -> Result<Option<(&'a ClassFile, bool)>, Unavailable> {
+    fn search_static_field(&self, class: &str, name: &str, desc: &str) -> Result<Option<(&'a ClassFile, &'a FieldInfo)>, Unavailable> {
         let class = self.vm.loaded_class(class).ok_or(Unresolved)?;
         if let Some(f) = class.get_fields().iter().find(|f| f.get_name() == name && f.get_descriptor() == desc) {
-            return if f.is_static() { Ok(Some((class, f.is_volatile()))) } else { Err(Unresolved) };
+            return if f.is_static() { Ok(Some((class, f))) } else { Err(Unresolved) };
         }
         let interfaces = class.get_interfaces_arc();
         let parent = class.has_parent().then(|| class.get_parent_name());

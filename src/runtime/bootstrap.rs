@@ -317,7 +317,7 @@ impl JavaThread {
     let thrown = vm!(self, heap).get_obj_view(thrown.0)?;
     let class = thrown.get_classname().to_string();
     if !types::is_subtype(vm_mut!(self, class_loader), "java/lang/LinkageError", &class)? { return Ok(None); }
-    let message = thrown.get_field("detailMessage")?.as_ref();
+    let message = thrown.get(&types::THROWABLE_MESSAGE)?.as_ref();
     let message = if message == 0 { None } else { Some(vm!(self, heap).get_string(message)?) };
     Ok(Some(ResolutionError { class, message }))
   }

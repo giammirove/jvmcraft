@@ -10,7 +10,7 @@ use color_eyre::eyre::Result;
 use super::jvm::{vm, vm_direct, vm_mut, GcRoot, JavaThread};
 use super::oopmap::cp_adapter::monitors_at;
 use super::thread_statistics::{Waits, MONITORS_CONTENTION};
-use super::types::{Oop, Slot};
+use super::types::{self, Oop, Slot, WellKnownField};
 use super::vframe::VFrame;
 use crate::class_loader::methods::MethodInfo;
 use crate::native::native_dispatcher::java_thread_status as status;
@@ -108,23 +108,23 @@ impl JavaThread {
 
     /// The tid of a java.lang.Thread
     pub(crate) fn thread_id(&self, thread: ju4) -> Option<i64> {
-        Some(vm!(self, heap).get_obj_view(thread).ok()?.get_field("tid").ok()?.as_long())
+        Some(vm!(self, heap).get_obj_view(thread).ok()?.get(&types::THREAD_TID).ok()?.as_long())
     }
 
-    fn object_field(&self, object: ju4, field: &str) -> ju4 {
+    fn object_field(&self, object: ju4, field: &WellKnownField) -> ju4 {
         if object == 0 { return 0; }
-        vm!(self, heap).get_obj_view(object).and_then(|o| o.get_field(field)).map_or(0, |v| v.as_ref())
+        vm!(self, heap).get_obj_view(object).and_then(|o| o.get(field)).map_or(0, |v| v.as_ref())
     }
 
     fn thread_status_of(&self, thread: ju4) -> i32 {
-        vm!(self, heap).get_obj_view(self.object_field(thread, "holder")).and_then(|h| h.get_field("threadStatus")).map_or(status::NEW, |s| s.as_int())
+        vm!(self, heap).get_obj_view(self.object_field(thread, &types::THREAD_HOLDER)).and_then(|h| h.get_field("threadStatus")).map_or(status::NEW, |s| s.as_int())
     }
 
     /// current_park_blocker
-    fn park_blocker(&self, thread: ju4) -> ju4 { self.object_field(thread, "parkBlocker") }
+    fn park_blocker(&self, thread: ju4) -> ju4 { self.object_field(thread, &types::THREAD_PARK_BLOCKER) }
 
     fn synchronizer_owner(&mut self, object: ju4) -> Option<ju4> {
-        self.is_instance_of(object, SYNCHRONIZER).unwrap_or(false).then(|| self.object_field(object, "exclusiveOwnerThread"))
+        self.is_instance_of(object, SYNCHRONIZER).unwrap_or(false).then(|| self.object_field(object, &types::SYNCHRONIZER_OWNER))
     }
 
     /// Of all inflated monitors
@@ -152,7 +152,7 @@ impl JavaThread {
             let class_address = std::ptr::from_ref(class) as usize;
             if *is_synchronizer.entry(class_address).or_insert_with(|| class.is_subtype_of(base, depth)) { candidates.push(object as ju4); }
         });
-        candidates.into_iter().map(|object| (object, self.object_field(object, "exclusiveOwnerThread"))).filter(|&(_, owner)| owner != 0).collect()
+        candidates.into_iter().map(|object| (object, self.object_field(object, &types::SYNCHRONIZER_OWNER))).filter(|&(_, owner)| owner != 0).collect()
     }
 
     /// ThreadSnapshot::initialize and dump_stack_at_safepoint

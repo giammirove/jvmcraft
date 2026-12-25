@@ -1,3 +1,5 @@
+use super::link_resolver::Call;
+use crate::class_loader::methods::MethodInfo;
 use super::*;
 
 impl JavaThread {
@@ -42,8 +44,7 @@ impl JavaThread {
                 }
                 if entry.mh_link != class_file::MH_LINK_NONE {
                     match self.link_to_intrinsic(entry.mh_link, entry.arg_slots as usize) {
-                        Ok(true) => return None,
-                        Ok(false) => {}
+                        Ok(()) => return None,
                         Err(e) => {
                             let exc = self.report_to_exception(&e);
                             self.pending_exception = Some(exc.0);
@@ -182,12 +183,8 @@ impl JavaThread {
                 }
             }
             // As the linked site does, above.
-            let entered = if mh_link == class_file::MH_LINK_NONE { Ok(false) } else { self.link_to_intrinsic(mh_link, arg_slots as usize) };
-            let called = match entered {
-                Ok(true) => Ok(()),
-                Ok(false) => self.call_native(true, &class_name, &method_name, &method_type).map(|_| ()),
-                Err(e) => Err(e),
-            };
+            let called = if mh_link != class_file::MH_LINK_NONE { self.link_to_intrinsic(mh_link, arg_slots as usize) }
+                else { self.call_native(true, &class_name, &method_name, &method_type).map(|_| ()) };
             if let Err(e) = called {
                 let exc = self.report_to_exception(&e);
                 self.pending_exception = Some(exc.0);
@@ -202,32 +199,17 @@ impl JavaThread {
 
         let arg_count = JavaThread::parse_argument_stack_slots(&method_type);
 
-        let (method_class, actual_desc) = match vm!(self, class_loader)
-            .resolve_method_ptr(&class_name, &method_name, &method_type, false)
-            .map(|mp| {
-                let m = unsafe { &*mp };
-                let mc = { let h = m.holder(); if h.is_null() { class_name.to_string() } else { unsafe { &*h }.get_name().to_string() } };
-                (mc, Arc::from(m.get_descriptor()))
-            }).ok_or(()) {
-            Ok((mc, d)) => (mc, d),
-            Err(_) => {
-                // Erased descriptors (LambdaForm uses Object for all types): match by name + param count.
-                // Also searches interfaces (lambda proxy classes reference methods from functional interfaces).
-                match vm!(self, class_loader).get_any_method_ptr_only(&class_name, &method_name, &method_type) {
-                    Ok((mc, m, _)) => (mc, Arc::from(unsafe { &*m }.get_descriptor())),
-                    Err(_) => {
-                        // Last resort: search the calling class's hierarchy (the method may be defined
-                        // in an interface of the calling class, not the target class from CP).
-                        match vm!(self, class_loader).get_any_method_ptr_only(curr_class_name, &method_name, &method_type) {
-                            Ok((mc, m, _)) => (mc, Arc::from(unsafe { &*m }.get_descriptor())),
-                            Err(e) => {
-                                let exc = self.report_to_exception(&e);
-                                self.pending_exception = Some(exc.0);
-                                return None;
-                            }
-                        }
-                    }
-                }
+        let method = vm!(self, class_loader).resolve_method_ptr(&class_name, &method_name, &method_type, false)
+            .ok_or_else(|| eyre!(errors::InternalError::CodeNotFound(class_name.to_string(), method_name.to_string(), method_type.to_string())));
+        let (method_class, actual_desc) = match method {
+            Ok(method) => {
+                // SAFETY: methods and their classes stay as long as the VM.
+                let method = unsafe { &*method };
+                (unsafe { method.holder().as_ref() }.map_or_else(|| class_name.to_string(), |holder| holder.get_name().to_owned()), method_type.clone())
+            }
+            Err(e) => {
+                self.pending_exception = Some(self.report_to_exception(&e).0);
+                return None;
             }
         };
 
@@ -456,18 +438,9 @@ impl JavaThread {
         let (method_class, is_native) = match method_result {
             Ok(v) => v,
             Err(_) => {
-                // Erased descriptor or private interface method: try name+count on receiver, then
-                // search the CP-resolved class and its interfaces.
-                if let Ok((mc, m, _)) = vm!(self, class_loader).get_any_method_ptr_only(caller_class, &method_name, &method_type) {
-                    (Arc::from(mc.as_str()), unsafe { &*m }.is_native())
-                } else if let Ok((mc, m, _)) = vm!(self, class_loader).get_any_method_ptr_only(&class_name, &method_name, &method_type) {
-                    (Arc::from(mc.as_str()), unsafe { &*m }.is_native())
-                } else {
-                    let e = eyre!("MethodNotFound: {}.{}{}", caller_class, method_name, method_type);
-                    let exc = self.report_to_exception(&e);
-                    self.pending_exception = Some(exc.0);
-                    return None;
-                }
+                let error = self.missing_virtual_method(&class_name, &method_name, &method_type, receiver_slot.as_ref());
+                self.pending_exception = Some(self.report_to_exception(&error).0);
+                return None;
             }
         };
 
@@ -608,7 +581,16 @@ impl JavaThread {
             }
         }
 
-        // TODO: skip for now -> handle later
+        // SAFETY: classes stay as long as the VM.
+        let class_name = match unsafe { caller_ptr.as_ref() }.map(|caller| self.link_method(caller, index, Call::Special)) {
+            Some(Ok(Some(method))) => vm!(self, class_loader).intern(unsafe { &*method.holder() }.get_name()),
+            Some(Err(e)) => {
+                self.pending_exception = Some(self.report_to_exception(&e).0);
+                return None;
+            }
+            _ => class_name,
+        };
+
         let is_native = match vm!(self, class_loader)
             .is_method_native(&class_name, &method_name, &method_type) {
             Ok(v) => v,
@@ -679,6 +661,25 @@ impl JavaThread {
         }
 
         None
+    }
+
+    /// The method of a reference that is linked.
+    fn resolved_method(&mut self, class: &str, name: &str, descriptor: &str) -> Result<&'static MethodInfo> {
+        let class = self.class_named(class)?;
+        vm!(self, class_loader).look_up_method(class, name, descriptor)?
+            .ok_or_else(|| eyre!(errors::InternalError::CodeNotFound(class.get_name().to_owned(), name.to_owned(), descriptor.to_owned())))
+    }
+
+    /// Why the class of `receiver` has no method to call for an invokevirtual.
+    fn missing_virtual_method(&mut self, class: &str, name: &str, descriptor: &str, receiver: ju4) -> color_eyre::Report {
+        // SAFETY: classes stay as long as the VM.
+        let receiver = unsafe { &*vm!(self, heap).obj_klass(receiver) };
+        let methods = self.resolved_method(class, name, descriptor)
+            .and_then(|resolved| Ok((resolved, vm!(self, class_loader).look_up_method(receiver, name, descriptor)?)));
+        match methods {
+            Ok((resolved, selected)) => self.abstract_method_error(resolved, selected, Some(receiver)),
+            Err(e) => e,
+        }
     }
 
     /// InterpreterRuntime::throw_IncompatibleClassChangeErrorVerbose
@@ -831,35 +832,30 @@ impl JavaThread {
             }
         }
 
-        // function of interface might have been defined using the "default" keywork
-        // => no implementation found in the caller but in the interface class
-        let method_mptr = match vm!(self, class_loader)
-                .resolve_method_ptr(caller_class, &method_name, &method_type, false) {
-            Some(mp) => mp,
-            None => {
-                self.pending_exception = Some(self.alloc_exception_msg("java/lang/AbstractMethodError", &format!("{}.{}{}", caller_class, method_name, method_type)).0);
+        // SAFETY: classes and methods stay as long as the VM.
+        let selected = self.resolved_method(&class_name, &method_name, &method_type)
+            .and_then(|resolved| Ok((resolved, self.select_interface_method(resolved, unsafe { &*receiver_class })?)));
+        let (resolved, method) = match selected {
+            Ok(methods) => methods,
+            Err(e) => {
+                self.pending_exception = Some(self.report_to_exception(&e).0);
                 return None;
             }
         };
-        let method = unsafe { &*method_mptr };
-        let method_class: String = { let h = method.holder(); if h.is_null() { caller_class.to_string() } else { unsafe { &*h }.get_name().to_string() } };
+        let method_class = vm!(self, class_loader).intern(unsafe { &*method.holder() }.get_name());
 
         // Populate IC for next call.
-        if !iface_class_ptr.is_null() {
+        if !iface_class_ptr.is_null() && resolved.is_private() {
+            self.private_ic_populate(iface_class_ptr, index, &method_class, &method_name, &method_type, arg_count, method.is_native());
+        } else if !iface_class_ptr.is_null() {
             // Link-time interface method resolution (JVMS §5.4.3.4, HotSpot
             // LinkResolver::resolve_interface_call): an interface method is
             // selected through the receiver's itable by (interface, index);
             // a java/lang/Object method is selected through the vtable.
-            let itable = vm!(self, class_loader)
-                .resolve_method_ptr(&class_name, &method_name, &method_type, true)
-                .and_then(|mp| {
-                    let h = unsafe { &*mp }.holder();
-                    if h.is_null() { return None; }
-                    let hc = unsafe { &*h };
-                    if !hc.is_interface() { return None; }
-                    hc.get_methods().iter().position(|m| std::ptr::eq(&**m, mp))
-                        .map(|i| class_file::ItableRef { iface: h, index: i as u32 })
-                });
+            // SAFETY: as above.
+            let interface = unsafe { &*resolved.holder() };
+            let itable = interface.is_interface().then(|| interface.get_methods().iter().position(|m| std::ptr::eq(&**m, resolved))).flatten()
+                .map(|index| class_file::ItableRef { iface: interface, index: index as u32 });
             self.virtual_ic_populate(
                 iface_class_ptr,
                 index,
@@ -880,7 +876,7 @@ impl JavaThread {
             return None;
         }
 
-        if let Err(e) = self.pop_args_and_push_frame(caller_class, &method_name, &method_type, arg_count, true) { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
+        if let Err(e) = self.pop_args_and_push_frame(&method_class, &method_name, &method_type, arg_count, true) { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
 
         None
     }
@@ -1221,6 +1217,8 @@ impl JavaThread {
         } else if let Some(code) = method.linked_code() {
             if code.may_be_intrinsic && self.try_virtual_intrinsic(&code.method_class, name, descriptor)?.is_some() { return Ok(Some(())); }
             self.pop_args_and_push_frame_cached(code, r.arg_count)?;
+        } else if method.is_abstract() {
+            return Err(self.abstract_method_error(method, None, Some(klass)));
         } else {
             // Without code: resolved from the receiver's class.
             let class = klass.get_name_arc().clone();

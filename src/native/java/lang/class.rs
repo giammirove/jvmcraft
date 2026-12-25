@@ -59,17 +59,14 @@ impl JavaThread {
       // Arrays never reach here (Class.getClassAccessFlagsRaw uses elementType).
       ("getClassAccessFlagsRaw0", "()I") => Self::nat_class_get_class_access_flags_raw0,
       ("getClassFileVersion0", "()I") => Self::nat_class_get_class_file_version0,
-      ("getProtectionDomain0", "()Ljava/security/ProtectionDomain;") => Self::nat_class_get_protection_domain0,
       // 1:1 with HotSpot's JVM_GetClassSigners
       // (src/hotspot/share/prims/jvm.cpp:1243). Reads `signers` field on the
       // Class mirror; null for primitives, arrays, and any class that never
       // had setSigners called. We never call setSigners so the field is
       // always null — the unsigned-class case HotSpot returns nullptr for.
-      ("getSigners", "()[Ljava/lang/Object;") => Self::nat_class_get_signers,
       // 1:1 with HotSpot's JVM_SetClassSigners — stores the array in the
       // mirror's `signers` field. We don't track signers, so treat as no-op
       // (matches HotSpot's behaviour for primitive and array classes).
-      ("setSigners", "([Ljava/lang/Object;)V") => Self::nat_class_set_signers,
       _ => Self::nat_class,
     }
   }
@@ -333,30 +330,11 @@ impl JavaThread {
   /// `("getSimpleBinaryName0", "()Ljava/lang/String;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_class_get_simple_binary_name0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let this_ref = args.recv().as_ref();
-    let class_name = symbolic_name(vm!(self, heap).mirror_name(this_ref)?);
-    // HotSpot: look in InnerClasses attribute for this class's entry and return inner_name.
-    let simple_name = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref).ok().and_then(|c| {
-      c.get_inner_classes().and_then(|ic| {
-        for entry in ic.get_inner_classes() {
-          let entry_name = entry.get_name();
-          if !entry_name.is_empty() && class_name.ends_with(entry_name) {
-            let prefix_len = class_name.len() - entry_name.len();
-            if prefix_len > 0 && class_name.as_bytes()[prefix_len - 1] == b'$' {
-              return Some(entry_name.to_string());
-            }
-          }
-        }
-        None
-      })
-    });
-    if let Some(name) = simple_name {
-      let str_ref = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &name)?;
-      return Ok(types::Slot::obj_ref(str_ref));
-    } else {
-      return Ok(types::Slot::NULL);
+    let Some(class) = self.instance_class_of(args.recv().as_ref())? else { return Ok(types::Slot::NULL) };
+    match self.inner_class_entry(class)?.map(|entry| entry.get_name()) {
+      None | Some("") => Ok(types::Slot::NULL),
+      Some(name) => vm!(self, heap).alloc_string(vm_mut!(self, class_loader), name).map(types::Slot::obj_ref),
     }
-    Ok(types::Slot::NONE)
   }
 
   /// `("isHidden", "()Z")`
@@ -419,28 +397,6 @@ impl JavaThread {
       ((cf.get_minor_version() as i32) << 16) | cf.get_major_version() as i32
     };
     Ok(types::Slot::int(version))
-  }
-
-  /// `("getProtectionDomain0", "()Ljava/security/ProtectionDomain;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_class_get_protection_domain0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv();
-    Ok(types::Slot::NULL)
-  }
-
-  /// `("getSigners", "()[Ljava/lang/Object;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_class_get_signers(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv();
-    Ok(types::Slot::NULL)
-  }
-
-  /// `("setSigners", "([Ljava/lang/Object;)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_class_set_signers(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _signers = args.params[0];
-    let _this = args.recv();
-    Ok(types::Slot::NONE)
   }
 
   /// `_`
@@ -566,79 +522,19 @@ impl JavaThread {
   }
 
   fn exec_native_get_declaring_class0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_obj = args.recv().as_ref();
-
-    let classname = vm!(self, heap).mirror_name(class_obj)?;
-    if crate::runtime::types::is_primitive(classname) || classname.starts_with("[") {
-      return Ok(types::Slot::NULL);
-    }
-
-    let class = vm!(self, heap)
-      .get_class_from_class_obj( vm_mut!(self, class_loader), class_obj)?;
-
-    // HotSpot: find InnerClasses entry where inner_class == this class, return outer_class.
-    let ret_value = if let Some(inner_classes) = class.get_inner_classes() {
-      let mut found = types::Slot::NULL;
-      for entry in inner_classes.get_inner_classes() {
-        if entry.get_inner_class_name() == symbolic_name(classname) && !entry.get_outer_class_name().is_empty() {
-          // SAFETY: classes stay as long as the VM.
-          let holder = unsafe { &*(class as *const crate::class_loader::class_file::ClassFile) };
-          let outer_name = self.resolve_class_for(holder, entry.get_outer_class_name())?;
-          let outer_class = vm!(self, heap)
-            .get_class_instance( vm_mut!(self, class_loader), &outer_name)?
-            .get_ref();
-          found = types::Slot::obj_ref(outer_class);
-          break;
-        }
-      }
-      found
-    } else {
-      types::Slot::NULL
-    };
-
-    Ok(ret_value)
+    let Some(class) = self.instance_class_of(args.recv().as_ref())? else { return Ok(types::Slot::NULL) };
+    Ok(self.declaring_class(class)?.map_or(types::Slot::NULL, |outer| types::Slot::obj_ref(outer.java_mirror())))
   }
 
-  // HotSpot JVM_GetDeclaredClasses: the member classes/interfaces declared in
-  // this class — InnerClasses entries whose OUTER class is this class (and which
-  // have a non-empty inner name; anonymous/local classes have inner_name==0 and
-  // are excluded). Returns an empty array (never null) for classes with none.
+  /// JVM_GetDeclaredClasses
   fn exec_native_get_declared_classes0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let class_obj = args.recv().as_ref();
-    let classname = vm!(self, heap).mirror_name(class_obj)?;
-
-    let mut members: Vec<types::Slot> = vec![];
-    if !crate::runtime::types::is_primitive(classname)
-      && !classname.starts_with('[')
-    {
-      let class = vm!(self, heap)
-        .get_class_from_class_obj(vm_mut!(self, class_loader), class_obj)?;
-      if let Some(inner_classes) = class.get_inner_classes() {
-        // Collect names first to avoid holding the ClassFile borrow across allocs.
-        let mut names: Vec<String> = vec![];
-        for entry in inner_classes.get_inner_classes() {
-          if entry.get_outer_class_name() == symbolic_name(classname)
-            && !entry.get_name().is_empty()
-            && !entry.get_inner_class_info_name().is_empty()
-          {
-            names.push(entry.get_inner_class_info_name().to_owned());
-          }
-        }
-        // SAFETY: classes stay as long as the VM.
-        let holder = unsafe { &*(class as *const crate::class_loader::class_file::ClassFile) };
-        for name in &mut names { *name = self.resolve_class_for(holder, name)?; }
-        for name in names {
-          let class_ref = vm!(self, heap)
-            .get_class_instance(vm_mut!(self, class_loader), &name)?
-            .get_ref();
-          members.push(types::Slot::obj_ref(class_ref));
-        }
-      }
-    }
-
-    let len = members.len();
-    let arr = vm!(self, heap).alloc_array("Ljava/lang/Class;", members, len)?;
-    Ok(types::Slot::obj_ref(arr))
+    let members = match self.instance_class_of(args.recv().as_ref())? {
+      Some(class) => self.declared_classes(class)?,
+      None => vec![],
+    };
+    let mirrors: Vec<_> = members.iter().map(|member| types::Slot::obj_ref(member.java_mirror())).collect();
+    let len = mirrors.len();
+    vm!(self, heap).alloc_array("Ljava/lang/Class;", mirrors, len).map(types::Slot::obj_ref)
   }
 
   pub(crate) fn exec_native_is_instance(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {

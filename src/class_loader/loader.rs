@@ -188,7 +188,7 @@ impl ClassLoader {
         if let Some(package) = class.package() {
             // InstanceKlass::set_package: one that no module has is in the unnamed one.
             if dictionary.modules.package(package).is_none() && self.java_base.module() != 0 { dictionary.modules.add_packages(dictionary.modules.unnamed, vec![package.to_owned()]); }
-            if let Some(entry) = dictionary.modules.package(package) { entry.has_classes.store(true, std::sync::atomic::Ordering::Release); }
+            if let Some(entry) = dictionary.modules.package(package) { entry.has_classes.fetch_or(!name.starts_with('['), std::sync::atomic::Ordering::AcqRel); }
         }
         // Before its field layout is ever computed.
         Self::inject_vm_fields(&mut class);
@@ -1110,6 +1110,57 @@ impl ClassLoader {
         found.or_else(|| self.resolve_maximally_specific_interface_method(classname, name, desc, true))
     }
 
+    /// lookup_method_in_klasses and lookup_method_in_interfaces of LinkResolver
+    pub(crate) fn look_up_method(&mut self, class: &ClassFile, name: &str, descriptor: &str) -> Result<Option<&'static MethodInfo>> {
+        let (name, descriptor) = (self.intern(name), self.intern(descriptor));
+        let is_interface = class.is_interface();
+        let found = self.find_in_superclasses(class.get_name(), |holder, method| {
+            Arc::ptr_eq(&name, method.name_symbol()) && Arc::ptr_eq(&descriptor, method.descriptor_symbol())
+                // An interface only has the public instance methods of Object (JVMS 5.4.3.4).
+                && (!is_interface || holder.is_interface() || method.is_public() && !method.is_static())
+        })?;
+        let found = found.or_else(|| self.resolve_maximally_specific_interface_method(class.get_name(), &name, &descriptor, true));
+        // SAFETY: methods stay as long as the VM.
+        Ok(found.map(|method| unsafe { &*method }))
+    }
+
+    /// lookup_instance_method_in_klasses, also of private methods if `finds_private`
+    pub(crate) fn look_up_instance_method(&mut self, class: &ClassFile, name: &str, descriptor: &str, finds_private: bool) -> Result<Option<&'static MethodInfo>> {
+        let (name, descriptor) = (self.intern(name), self.intern(descriptor));
+        let found = self.find_in_superclasses(class.get_name(), |_, method| {
+            !method.is_static() && (finds_private || !method.is_private())
+                && Arc::ptr_eq(&name, method.name_symbol()) && Arc::ptr_eq(&descriptor, method.descriptor_symbol())
+        })?;
+        let found = found.or_else(|| self.resolve_maximally_specific_interface_method(class.get_name(), &name, &descriptor, true));
+        // SAFETY: as above.
+        Ok(found.map(|method| unsafe { &*method }))
+    }
+
+    /// InstanceKlass::find_field: of the class, then of its superinterfaces, then of its superclass.
+    pub(crate) fn look_up_field(&mut self, class: &ClassFile, name: &str, descriptor: &str) -> Result<Option<(&'static ClassFile, &'static FieldInfo)>> {
+        let mut next = Some(self.pinned(class.get_name())?);
+        while let Some(class) = next {
+            if let Some(field) = class.get_fields().iter().find(|field| field.get_name() == name && field.get_descriptor() == descriptor) { return Ok(Some((class, field))); }
+            for interface in class.get_interfaces_arc().iter() {
+                let interface = self.pinned(interface)?;
+                if let Some(found) = self.look_up_field(interface, name, descriptor)? { return Ok(Some(found)); }
+            }
+            next = self.superclass(class)?;
+        }
+        Ok(None)
+    }
+
+    /// Whether `interface` is in the list of `class`.
+    pub(crate) fn has_direct_interface(&self, class: &ClassFile, interface: &ClassFile) -> bool {
+        class.get_interfaces().iter().any(|name| *name == *interface.get_name())
+    }
+
+    fn pinned(&mut self, name: &str) -> Result<&'static ClassFile> {
+        let class: *const ClassFile = self.get(name)?;
+        // SAFETY: classes stay as long as the VM.
+        Ok(unsafe { &*class })
+    }
+
     /// The first method that `is_it` takes, of the class and then its superclasses.
     fn find_in_superclasses(&mut self, classname: &str, is_it: impl Fn(&ClassFile, &MethodInfo) -> bool) -> Result<Option<*const MethodInfo>> {
         // SAFETY: Box-pinned ClassFile, never freed while the loader lives.
@@ -1126,7 +1177,7 @@ impl ClassLoader {
     }
 
     /// Klass::super; loads it the first time.
-    fn superclass<'a>(&mut self, class: &'a ClassFile) -> Result<Option<&'a ClassFile>> {
+    pub(crate) fn superclass<'a>(&mut self, class: &'a ClassFile) -> Result<Option<&'a ClassFile>> {
         use std::sync::atomic::Ordering;
         if !class.has_parent() || class.get_parent_name() == class.get_name() { return Ok(None); }
         let mut parent = class.super_klass.load(Ordering::Acquire) as *const ClassFile;
@@ -1224,7 +1275,7 @@ impl ClassLoader {
             let Ok(class) = self.get(iface) else { continue };
             let methods = class.get_methods();
             for (i, method) in methods.iter().enumerate() {
-                if method.is_static() {
+                if method.is_static() || !method.is_public() {
                     continue;
                 }
                 if Arc::ptr_eq(method_name, method.name_symbol()) && Arc::ptr_eq(type_str, method.descriptor_symbol()) {
@@ -1268,98 +1319,6 @@ impl ClassLoader {
             return maximal.first().map(|c| c.1);
         }
         None
-    }
-
-    /// Returns the STABLE
-    /// `*const MethodInfo` (our Method*) instead of cloning the whole
-    /// MethodInfo (Code bytes + attributes). Mirrors HotSpot's
-    /// `InstanceKlass::find_method` returning `Method*` — the method object is
-    /// pinned in the class and lookups hand back its address, never a copy.
-    /// `allow_abstract = true` (matches get_any_method_by_name_with_index).
-    /// SAFETY: the returned pointer is valid for the VM lifetime (MethodInfo is
-    /// Box-pinned in the Box-pinned ClassFile, never freed/moved).
-    pub fn get_any_method_ptr_with_index(
-        &mut self,
-        classname: &str,
-        method_name: &str,
-        type_str: &str,
-    ) -> Result<(String, *const MethodInfo, i32)> {
-        self.find_method_ptr_with_index(classname, method_name, type_str, true)
-            .ok_or_else(|| eyre!("MethodNotFound: {}.{}{}", classname, method_name, type_str))
-    }
-
-    /// Pointer-returning twin of `_find_method` (no MethodInfo clone). Walks
-    /// class → parent → interfaces exactly like `_find_method`, returning
-    /// `(declaring_class, *const MethodInfo, vtable_index)`.
-    fn find_method_ptr_with_index(
-        &mut self,
-        classname: &str,
-        method_name: &str,
-        type_str: &str,
-        allow_abstract: bool,
-    ) -> Option<(String, *const MethodInfo, i32)> {
-        let class = self.get(classname).ok()?;
-        let methods = class.methods_ref();
-        for (i, method) in class.get_methods().iter().enumerate() {
-            if (allow_abstract || method.has_code() || method.is_native())
-                && method_name == method.get_name()
-                && (method.has_polymorphic_signature()
-                    || method_name == "invokeBasic"
-                    || (method_name == "invoke" && classname.contains("LambdaForm"))
-                    || type_str == method.get_descriptor())
-            {
-                let idx = if method.is_static() || method_name == "<init>" { -1 } else { i as i32 };
-                return Some((classname.to_string(), methods.method_ptr(i), idx));
-            }
-        }
-        let has_parent = class.has_parent();
-        if has_parent {
-            let parent_name = self.get(classname).ok()?.get_parent_name().to_owned();
-            if let Some(found) =
-                self.find_method_ptr_with_index(&parent_name, method_name, type_str, allow_abstract)
-            {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    /// Pointer-returning twin of `get_any_method_by_name_only` (no clone):
-    /// match by name + parameter count (ignoring exact types), for polymorphic
-    /// Holder classes. Returns the stable `*const MethodInfo` + its index.
-    pub fn get_any_method_ptr_only(
-        &mut self,
-        classname: &str,
-        method_name: &str,
-        type_str: &str,
-    ) -> Result<(String, *const MethodInfo, i32)> {
-        use crate::runtime::jvm::JavaThread;
-        let class = self.get(classname)?;
-        let methods = class.methods_ref();
-        let requested_count = JavaThread::parse_argument_count(type_str).unwrap_or(0);
-        for (i, method) in class.get_methods().iter().enumerate() {
-            if method.get_name() == method_name {
-                let mc = JavaThread::parse_argument_count(method.get_descriptor()).unwrap_or(usize::MAX);
-                if mc == requested_count {
-                    return Ok((classname.to_string(), methods.method_ptr(i), i as i32));
-                }
-            }
-        }
-        let class = self.get(classname)?;
-        let has_parent = class.has_parent();
-        let interfaces: Vec<String> = class.get_interfaces().iter().map(|s| s.to_string()).collect();
-        if has_parent {
-            let parent = self.get(classname)?.get_parent_name().to_owned();
-            if let Ok(r) = self.get_any_method_ptr_only(&parent, method_name, type_str) {
-                return Ok(r);
-            }
-        }
-        for iface in interfaces {
-            if let Ok(r) = self.get_any_method_ptr_only(&iface, method_name, type_str) {
-                return Ok(r);
-            }
-        }
-        Err(eyre!("Method '{}' not found in '{}'", method_name, classname))
     }
 
     /// Get Field by Name with Index (for vtable)
@@ -2160,29 +2119,5 @@ mod intern_tests {
         let result2 =
             loader.get_method_code_fast("java/lang/Object", "toString", "()Ljava/lang/String;");
         assert!(result2.is_ok());
-    }
-
-    #[test]
-    fn test_parse_argument_count() {
-        assert_eq!(
-            crate::runtime::jvm::JavaThread::parse_argument_count("()V").unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::runtime::jvm::JavaThread::parse_argument_count("(I)V").unwrap(),
-            1
-        );
-        assert_eq!(
-            crate::runtime::jvm::JavaThread::parse_argument_count("(IJ)V").unwrap(),
-            2
-        );
-        assert_eq!(
-            crate::runtime::jvm::JavaThread::parse_argument_count("(Ljava/lang/String;I)V").unwrap(),
-            2
-        );
-        assert_eq!(
-            crate::runtime::jvm::JavaThread::parse_argument_count("([I[J)V").unwrap(),
-            2
-        );
     }
 }

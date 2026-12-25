@@ -52,6 +52,7 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_classloader_find_loaded_class0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     // JVM_FindLoadedClass
+    if args.params[0].is_null() { return Ok(types::Slot::NULL); }
     let class = crate::utils::dotclass_to_class(&vm!(self, heap).get_string(args.params[0].as_ref())?);
     Ok(types::Slot::obj_ref(self.find_loaded_class(args.recv().as_ref(), &class)?.unwrap_or(0)))
   }
@@ -137,7 +138,7 @@ impl JavaThread {
     let flags = args.params[8].as_int();
     let initialize = args.params[7].as_int() != 0;
 
-    let _protection_domain = args.params[6].as_ref(); // may be null
+    let protection_domain = self.gc_root(args.params[6].as_ref()); // may be null
     let len = args.params[5].as_int() as usize;
     let off = args.params[4].as_int() as usize;
     let _byte_array_ref = self.non_null_ref(args.params[3].as_ref())?;
@@ -194,6 +195,7 @@ impl JavaThread {
 
     let new_class_obj = self.get_class_instance_mut(&name)?;
     new_class_obj.new_field("classLoader", class_loader_type)?;
+    new_class_obj.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
     // InstanceKlass::set_package: a hidden class is in the package of the lookup class,
     // with its loader, and so in its module.
     if lookup_ref != 0 {
@@ -237,7 +239,7 @@ impl JavaThread {
     let name = self.expected_name(args.params[1].as_ref())?;
     // SAFETY: the memory of the buffer, which the caller keeps.
     let class_file = ClassFile::parse_from_bytes(unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) }, name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[6].as_ref())
+    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[5].as_ref(), args.params[6].as_ref())
   }
 
   // HotSpot: ClassLoader.c Java_java_lang_ClassLoader_defineClass1
@@ -248,12 +250,12 @@ impl JavaThread {
     let (off, len) = (args.params[3].as_int() as usize, args.params[4].as_int() as usize);
     let name = self.expected_name(args.params[1].as_ref())?;
     let class_file = ClassFile::parse_from_bytes(&vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len], name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[6].as_ref())
+    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[5].as_ref(), args.params[6].as_ref())
   }
 
   /// jvm_define_class_common and SystemDictionary::resolve_class_from_stream. `name`: what the
   /// caller expects, if not null. `source`: a string for the log, or null.
-  fn define_class(&mut self, loader: types::Slot, name: ju4, class_file: ClassFile, source: ju4) -> Result<types::Slot> {
+  fn define_class(&mut self, loader: types::Slot, name: ju4, class_file: ClassFile, protection_domain: ju4, source: ju4) -> Result<types::Slot> {
     use crate::runtime::unified_logging::{is_enabled, Level, CLASS_LOAD};
     let source = match source {
       _ if !is_enabled(Level::Info, CLASS_LOAD) => String::new(),
@@ -261,6 +263,7 @@ impl JavaThread {
       0 => String::new(),
       source => vm!(self, heap).get_string(source)?,
     };
+    let protection_domain = self.gc_root(protection_domain);
     let mut class_file = ClassBox::new(class_file)?;
     let name_of_file = class_file.get_name().to_owned();
     if name != 0 {
@@ -301,9 +304,10 @@ impl JavaThread {
     let mirror = self.get_class_instance_mut(&vm_name)?;
     mirror.put_field("name", types::Slot::obj_ref(java_name))?;
     mirror.put_field("classLoader", loader)?;
+    mirror.put_field("protectionDomain", types::Slot::obj_ref(protection_domain.get()))?;
     if !loader.is_null() {
       let named = dictionary.map_or(0, |d| d.modules.of_class(&name_of_file).module());
-      let module = if named != 0 { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("unnamedModule")? };
+      let module = if named != 0 { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get(&types::LOADER_UNNAMED_MODULE)? };
       mirror.put_field("module", module)?;
     }
     Ok(types::Slot::obj_ref(mirror.get_ref()))
@@ -335,7 +339,7 @@ impl JavaThread {
   /// ClassLoaderData::loader_name_and_id
   pub(crate) fn loader_name_and_id(&self, loader: types::Slot) -> Result<String> {
     if loader.is_null() { return Ok("'bootstrap'".to_owned()); }
-    vm!(self, heap).get_string(vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("nameAndId")?.as_ref())
+    vm!(self, heap).get_string(vm!(self, heap).get_obj_view(loader.as_ref())?.get(&types::LOADER_NAME_AND_ID)?.as_ref())
   }
 
   /// Klass::class_in_module_of_loader(false, true)

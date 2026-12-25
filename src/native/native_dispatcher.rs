@@ -3231,9 +3231,9 @@ impl JavaThread {
     let t = self.thread_obj.as_ref();
     if t == 0 { return false; }
     let obj = match vm!(self, heap).get_obj_view(t) { Ok(o) => o, Err(_) => return false };
-    let was = obj.get_field("interrupted").map(|s| s.as_int() != 0).unwrap_or(false);
+    let was = obj.get(&types::THREAD_INTERRUPTED).map(|s| s.as_int() != 0).unwrap_or(false);
     if was {
-      let _ = obj.put_field("interrupted", types::Slot::int(0));
+      let _ = obj.put(&types::THREAD_INTERRUPTED, types::Slot::int(0));
     }
     was
   }
@@ -3245,7 +3245,7 @@ impl JavaThread {
     let t = self.thread_obj.as_ref();
     if t == 0 { return false; }
     match vm!(self, heap).get_obj_view(t) {
-      Ok(o) => o.get_field("interrupted").map(|s| s.as_int() != 0).unwrap_or(false),
+      Ok(o) => o.get(&types::THREAD_INTERRUPTED).map(|s| s.as_int() != 0).unwrap_or(false),
       Err(_) => false,
     }
   }
@@ -3267,7 +3267,7 @@ impl JavaThread {
     let mut old = 0;
     if t == 0 { return old; }
     if let Ok(obj) = vm!(self, heap).get_obj_view(t) {
-      if let Ok(holder) = obj.get_field("holder") {
+      if let Ok(holder) = obj.get(&types::THREAD_HOLDER) {
         if holder.as_ref() != 0 {
           if let Ok(h) = vm!(self, heap).get_obj_view(holder.as_ref()) {
             old = h.get_field("threadStatus").map_or(0, |s| s.as_int());

@@ -1,11 +1,12 @@
 use core::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use color_eyre::eyre::{eyre, Result};
 use log::debug;
 
 use crate::class_loader::dictionary::Dictionary;
+use crate::runtime::jvm::link_resolver::{MethodTag, GETSTATIC};
 use crate::{notimpl, utils::*};
 
 /// A loadable ConstantValue (JVMS §4.7.2) resolved from the constant pool.
@@ -138,6 +139,9 @@ pub(crate) struct Utf8Info {
 
 /// Where a CONSTANT_Dynamic's word has whether it is of a reference type.
 const REFERENCE_SHIFT: u32 = 32;
+
+/// The instructions for fields and methods come one after another.
+const FIRST_MEMBER_OPCODE: u8 = GETSTATIC;
 
 /// Of all Utf8 entries.
 #[derive(Default, Debug, Clone)]
@@ -615,6 +619,8 @@ pub struct ConstantPool {
   pub(crate) dictionary: Option<&'static Dictionary>,
   /// A bit for each entry whose class is loaded, see `klass_at`.
   resolved_classes: OnceLock<Box<[AtomicU64]>>,
+  /// For which instructions a field or method was linked: bit 0 is getstatic, bit 7 invokeinterface.
+  linked_members: OnceLock<Box<[AtomicU8]>>,
 }
 
 impl fmt::Display for ConstantPool {
@@ -691,7 +697,7 @@ impl ConstantPool {
 
   pub(crate) fn empty() -> ConstantPool {
     // There is no entry 0.
-    ConstantPool { tags: vec![0], values: vec![0], text: Text::default(), dictionary: None, resolved_classes: OnceLock::new() }
+    ConstantPool { tags: vec![0], values: vec![0], text: Text::default(), dictionary: None, resolved_classes: OnceLock::new(), linked_members: OnceLock::new() }
   }
 
   fn push_entry(&mut self, info: CpInfoInfoEnum) -> ju2 {
@@ -880,6 +886,25 @@ impl ConstantPool {
   pub(crate) fn set_class_resolved(&self, index: ju2) {
     let bits = self.resolved_classes.get_or_init(|| (0..self.size().div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
     if let Some(word) = bits.get(index as usize / 64) { word.fetch_or(1 << (index % 64), Ordering::Release); }
+  }
+
+  #[inline]
+  pub(crate) fn is_member_linked(&self, index: ju2, opcode: u8) -> bool {
+    self.linked_members.get().and_then(|members| members.get(index as usize))
+      .is_some_and(|member| member.load(Ordering::Acquire) >> (opcode - FIRST_MEMBER_OPCODE) & 1 != 0)
+  }
+  pub(crate) fn set_member_linked(&self, index: ju2, opcode: u8) {
+    let members = self.linked_members.get_or_init(|| (0..self.size()).map(|_| AtomicU8::new(0)).collect());
+    if let Some(member) = members.get(index as usize) { member.fetch_or(1 << (opcode - FIRST_MEMBER_OPCODE), Ordering::Release); }
+  }
+
+  /// Whether a Methodref or an InterfaceMethodref is at `index`.
+  pub(crate) fn method_tag_at(&self, index: ju2) -> Option<MethodTag> {
+    match &self.resolve_index(index).ok()?.info {
+      CpInfoInfoEnum::Methodref(_) => Some(MethodTag::Class),
+      CpInfoInfoEnum::Interfaceref(_) => Some(MethodTag::Interface),
+      _ => None,
+    }
   }
 
   pub(crate) fn resolve_class(&self, index: ju2) -> Result<ju2> {

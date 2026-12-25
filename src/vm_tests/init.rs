@@ -149,7 +149,7 @@ mod tests {
     let mut jvm = make_jvm();
     let thread_ref = jvm.get_current_thread_obj().as_ref();
     let thread_obj = vm!(jvm, heap).get_obj_view(thread_ref).unwrap();
-    let tid = thread_obj.get_field("tid").unwrap().as_long();
+    let tid = thread_obj.get(&types::THREAD_TID).unwrap().as_long();
     // Thread.PRIMORDIAL_TID of JDK 25.
     assert_eq!(tid, 3, "main thread tid should be 3, got {}", tid);
   }

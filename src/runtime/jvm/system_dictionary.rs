@@ -3,7 +3,9 @@
 use std::ops::ControlFlow;
 
 use super::*;
+use super::link_resolver::{Call, FieldAccess, LinkInfo, GETSTATIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL};
 use crate::class_loader::class_file::ClassFile;
+use crate::class_loader::methods::MethodInfo;
 use crate::class_loader::dictionary::{element_class, symbolic_name, Dictionary};
 use crate::utils::{class_to_dotclass, get_argument_classnames, get_return_type_classname};
 
@@ -24,8 +26,61 @@ impl JavaThread {
     pub(super) fn resolve_class_of_instruction(&mut self) -> ControlFlow<()> {
         let Some(frame) = self.frames.last() else { return ControlFlow::Continue(()) };
         // SAFETY: the pc is at the operands of an instruction, which has two bytes for an index.
-        let index = unsafe { u16::from_be_bytes([*frame.code_ptr.add(frame.pc), *frame.code_ptr.add(frame.pc + 1)]) };
-        self.resolve_class_of_entry(index)
+        let [opcode, high, low] = unsafe { std::array::from_fn(|i| *frame.code_ptr.add(frame.pc + i - 1)) };
+        let index = u16::from_be_bytes([high, low]);
+        self.resolve_class_of_entry(index)?;
+        // SAFETY: classes and methods stay as long as the VM.
+        let (Some(holder), Some(method)) = (unsafe { (self.frames.last().and_then(|f| f.class_ptr.as_ref()), self.frames.last().and_then(|f| f.method_ptr().as_ref())) })
+            else { return ControlFlow::Continue(()) };
+        if !matches!(opcode, GETSTATIC..=INVOKEINTERFACE) || holder.constant_pool.is_member_linked(index, opcode) { return ControlFlow::Continue(()); }
+        match self.link_member(holder, method, index, opcode) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => {
+                self.pending_exception = Some(self.report_to_exception(&e).0);
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    /// The checks of LinkResolver for the field or method of an instruction, of which the class is resolved.
+    #[cold]
+    fn link_member(&mut self, holder: &'static ClassFile, method: &'static MethodInfo, index: u16, opcode: u8) -> Result<()> {
+        match FieldAccess::of_opcode(opcode) {
+            Some(access) => {
+                let (class, name, descriptor) = holder.resolve_field_ref(index)?;
+                let class = self.resolve_class_for(holder, &class)?;
+                let link = LinkInfo { class: self.class_named(&class)?, name: &name, descriptor: &descriptor, current: Some(holder), tag: None };
+                self.resolve_field(link, Some((access, method)))?;
+            }
+            None => {
+                let call = match opcode {
+                    INVOKEVIRTUAL => Call::Virtual,
+                    INVOKESPECIAL => Call::Special,
+                    INVOKESTATIC => Call::Static,
+                    _ => Call::Interface,
+                };
+                self.link_method(holder, index, call)?;
+            }
+        }
+        holder.constant_pool.set_member_linked(index, opcode);
+        Ok(())
+    }
+
+    /// The method of a constant, or for invokespecial the one that it calls. None: a method that has to be
+    /// linked in another way.
+    pub(super) fn link_method(&mut self, holder: &'static ClassFile, index: u16, call: Call) -> Result<Option<&'static MethodInfo>> {
+        let (class, name, descriptor) = holder.resolve_method_ref(index)?;
+        let class = self.resolve_class_for(holder, &class)?;
+        let link = LinkInfo { class: self.class_named(&class)?, name: &name, descriptor: &descriptor, current: Some(holder), tag: holder.constant_pool.method_tag_at(index) };
+        if Self::is_signature_polymorphic(link) { return Ok(None); }
+        let method = self.resolve_method(link, call)?;
+        Ok(Some(if call == Call::Special { self.select_special_method(link, method)? } else { method }))
+    }
+
+    /// MethodHandles::is_signature_polymorphic_name
+    fn is_signature_polymorphic(link: LinkInfo) -> bool {
+        matches!(link.class.get_name(), "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle")
+            && link.class.get_methods().iter().any(|method| method.has_polymorphic_signature() && method.get_name() == link.name)
     }
 
     /// The same for `ldc`, whose index has one byte.
@@ -90,10 +145,10 @@ impl JavaThread {
         let heap = vm!(self, heap);
         let describe = |object: ju4| -> Result<(String, Option<String>)> {
             let view = heap.get_obj_view(object)?;
-            let message = view.get_field("detailMessage")?.as_ref();
+            let message = view.get(&types::THROWABLE_MESSAGE)?.as_ref();
             Ok((view.get_classname().to_owned(), if message == 0 { None } else { Some(heap.get_string(message)?) }))
         };
-        let cause = heap.get_obj_view(thrown)?.get_field("cause")?.as_ref();
+        let cause = heap.get_obj_view(thrown)?.get(&types::THROWABLE_CAUSE)?.as_ref();
         Ok(ResolutionError { error: describe(thrown)?, cause: if cause == 0 || cause == thrown { None } else { Some(describe(cause)?) } })
     }
 
@@ -111,7 +166,7 @@ impl JavaThread {
         let _scope = self.scratch_scope();
         let cause = cause.map(|c| self.gc_root(c));
         let error = self.exception(class, message);
-        if let Some(cause) = cause { vm!(self, heap).get_obj_view(error)?.put_field("cause", types::Slot::obj_ref(cause.get()))?; }
+        if let Some(cause) = cause { vm!(self, heap).get_obj_view(error)?.put(&types::THROWABLE_CAUSE, types::Slot::obj_ref(cause.get()))?; }
         Ok(errors::PendingException(error).into())
     }
 
@@ -199,7 +254,7 @@ impl JavaThread {
         let _scope = self.scratch_scope();
         let loader = self.gc_root(loader);
         // ObjectLocker: a loader that isn't parallel capable loads one class at a time.
-        let is_locked = vm!(self, heap).get_obj_view(loader.get())?.get_field("parallelLockMap")?.is_null();
+        let is_locked = vm!(self, heap).get_obj_view(loader.get())?.get(&types::LOADER_PARALLEL_LOCK_MAP)?.is_null();
         if is_locked {
             let monitor = self.inflate(loader.get());
             if !monitor.try_enter() { self.monitor_enter_blocked(&monitor, loader.get()); }

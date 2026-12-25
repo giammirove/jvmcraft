@@ -293,7 +293,7 @@ pub(crate) fn external_method_name(class: &str, name: &str, descriptor: &str) ->
 }
 
 /// The Java name of the type of a descriptor.
-fn external_type_name(descriptor: &str) -> String {
+pub(crate) fn external_type_name(descriptor: &str) -> String {
     let element = descriptor.trim_start_matches('[');
     let name = match PrimitiveType::from_descriptor(element) {
         Some(primitive) => primitive.name().to_string(),
@@ -364,7 +364,7 @@ unsafe extern "C" fn find_class(_: Env, name: CStrPtr) -> JClass {
         if !is_a(jt, error, not_found)? { return Err(super::errors::PendingException(error).into()); }
         let cause = jt.gc_root(error);
         let error = jt.alloc_exception_msg("java/lang/NoClassDefFoundError", &name);
-        vm!(jt, heap).get_obj_view(error.0)?.put_field("cause", Slot::obj_ref(cause.get()))?;
+        vm!(jt, heap).get_obj_view(error.0)?.put(&types::THROWABLE_CAUSE, Slot::obj_ref(cause.get()))?;
         Err(error.into())
     }) }
 }
@@ -463,7 +463,7 @@ unsafe extern "C" fn exception_describe(_: Env) {
     unsafe { entry_no_preserve(|jt| {
         let Some(e) = jt.take_pending() else { return };
         let heap = vm!(jt, heap);
-        let thread_name = heap.get_obj_view(jt.thread_obj.as_ref()).and_then(|t| t.get_field("name"))
+        let thread_name = heap.get_obj_view(jt.thread_obj.as_ref()).and_then(|t| t.get(&types::THREAD_NAME))
             .and_then(|name| heap.get_string(name.as_ref()));
         eprint!("Exception {}", thread_name.map_or(String::new(), |name| format!("in thread \"{name}\" ")));
         let class = heap.classname_of(e).to_owned();
