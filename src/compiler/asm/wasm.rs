@@ -163,6 +163,8 @@ pub(crate) struct Function {
     code: Vec<u8>,
     /// Where in the code the numbers of these belong.
     calls: Vec<(usize, Callee)>,
+    /// Where there is an `if` or `br_if` whose condition nearly always holds, or never does.
+    hints: Vec<(usize, bool)>,
 }
 /// The bytes of such a number, whatever it is.
 const CALLEE_BYTES: usize = 5;
@@ -172,11 +174,22 @@ impl Function {
     pub(crate) fn ty(&self) -> u32 { self.ty }
     /// What runs before the code that there is so far.
     pub(crate) fn prepend(&mut self, before: impl FnOnce(&mut Self)) {
-        let (code, calls) = (std::mem::take(&mut self.code), std::mem::take(&mut self.calls));
+        let (code, calls, hints) = (std::mem::take(&mut self.code), std::mem::take(&mut self.calls), std::mem::take(&mut self.hints));
         before(self);
         let start = self.code.len();
         self.calls.extend(calls.into_iter().map(|(at, callee)| (start + at, callee)));
+        self.hints.extend(hints.into_iter().map(|(at, is_likely)| (start + at, is_likely)));
         self.code.extend(code);
+    }
+    /// The local variables, as a function in a module begins with them.
+    fn declared_locals(&self) -> Vec<u8> {
+        let (mut out, groups) = (vec![], self.locals.chunk_by(|a, b| a == b));
+        unsigned(&mut out, groups.clone().count() as u32);
+        for group in groups {
+            unsigned(&mut out, group.len() as u32);
+            out.push(group[0] as u8);
+        }
+        out
     }
     pub(crate) fn op(&mut self, op: Op) { self.code.push(op as u8); }
     pub(crate) fn ops(&mut self, ops: &[Op]) { for &op in ops { self.op(op); } }
@@ -282,6 +295,10 @@ impl Function {
     pub(crate) fn block(&mut self) { self.code.extend([0x02, 0x40]); }
     pub(crate) fn loop_(&mut self) { self.code.extend([0x03, 0x40]); }
     pub(crate) fn if_(&mut self) { self.code.extend([0x04, 0x40]); }
+    /// Browsers keep what such a branch needs out of the way of the others.
+    pub(crate) fn if_rarely(&mut self) { self.hint(false); self.if_(); }
+    /// Whether the next instruction, an `if` or a `br_if`, is likely to find that its condition holds.
+    pub(crate) fn hint(&mut self, is_likely: bool) { self.hints.push((self.code.len(), is_likely)); }
     /// With a value from each branch.
     pub(crate) fn if_with(&mut self, ty: ValType) { self.code.extend([0x04, ty as u8]); }
 
@@ -331,40 +348,48 @@ pub(crate) fn module(exports: &[(&str, &Function)], shared: &[&(Shared, Function
     let functions: Vec<_> = exports.iter().map(|e| e.1).chain(shared.iter().map(|s| &s.1)).collect();
     let types = TYPES.lock();
     let mut out = b"\0asm\x01\0\0\0".to_vec();
-    let mut section = |id: u8, count: usize, content: &dyn Fn(&mut Vec<u8>)| {
+    let mut section = |id: u8, count: Option<usize>, content: &dyn Fn(&mut Vec<u8>)| {
         let mut bytes = vec![];
-        unsigned(&mut bytes, count as u32);
+        if let Some(count) = count { unsigned(&mut bytes, count as u32); }
         content(&mut bytes);
         out.push(id);
         sized(&mut out, &bytes);
     };
-    section(1, types.len(), &|s| for t in &*types {
+    section(1, Some(types.len()), &|s| for t in &*types {
         s.push(0x60);
         unsigned(s, t.params.len() as u32);
         s.extend(t.params.iter().map(|&p| p as u8));
         unsigned(s, t.result.is_some() as u32);
         s.extend(t.result.map(|r| r as u8));
     });
-    section(2, 2, &|s| {
+    section(2, Some(2), &|s| {
         // Shared, of up to 65536 pages.
         s.extend(b"\x01e\x01m\x02\x03\x00\x80\x80\x04");
         s.extend(b"\x01e\x01t\x01\x70\x00\x00");
     });
-    section(3, functions.len(), &|s| for f in &functions { unsigned(s, f.ty); });
-    section(7, exports.len(), &|s| for i in 0..exports.len() {
+    section(3, Some(functions.len()), &|s| for f in &functions { unsigned(s, f.ty); });
+    section(7, Some(exports.len()), &|s| for i in 0..exports.len() {
         // No numbers: browsers would sort them.
         sized(s, format!("f{i}").as_bytes());
         s.push(0);
         unsigned(s, i as u32);
     });
-    section(10, functions.len(), &|s| for (number, f) in functions.iter().enumerate() {
-        let mut body = vec![];
-        let groups: Vec<_> = f.locals.chunk_by(|a, b| a == b).collect();
-        unsigned(&mut body, groups.len() as u32);
-        for group in groups {
-            unsigned(&mut body, group.len() as u32);
-            body.push(group[0] as u8);
+    // The section before that of the code: https://webassembly.github.io/spec/metadata/code
+    let mut hints = b"\x19metadata.code.branch_hint".to_vec();
+    let hinted = || functions.iter().enumerate().filter(|(_, f)| !f.hints.is_empty());
+    unsigned(&mut hints, hinted().count() as u32);
+    for (number, f) in hinted() {
+        unsigned(&mut hints, number as u32);
+        unsigned(&mut hints, f.hints.len() as u32);
+        let start = f.declared_locals().len();
+        for &(at, is_likely) in &f.hints {
+            unsigned(&mut hints, (start + at) as u32);
+            hints.extend([1, is_likely as u8]);
         }
+    }
+    section(0, None, &|s| s.extend(&hints));
+    section(10, Some(functions.len()), &|s| for (number, f) in functions.iter().enumerate() {
+        let mut body = f.declared_locals();
         let start = body.len();
         body.extend(&f.code);
         for &(at, callee) in &f.calls {

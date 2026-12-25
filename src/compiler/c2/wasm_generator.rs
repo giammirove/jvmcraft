@@ -115,6 +115,9 @@ fn local_type(kind: Kind) -> ValType {
     }
 }
 
+/// A branch is hardly ever taken if it is so much rarer than the other one.
+const RARE: f64 = 0.01;
+
 /// A place that calls something.
 pub(super) struct Site<'a> {
     m: &'a Machine,
@@ -352,7 +355,9 @@ impl<'a> C2Generator<'a> {
             }
             Inst::Branch(c, test) => {
                 self.compare(c, test, &end.uses);
-                blocks.branch(&mut self.c.f, code.succs[0], code.succs[1]);
+                let [then, otherwise] = [0, 1].map(|i| self.n.code.blocks[code.succs[i]].frequency);
+                let is_likely = if then < otherwise * RARE { Some(false) } else if otherwise < then * RARE { Some(true) } else { None };
+                blocks.branch(&mut self.c.f, code.succs[0], code.succs[1], is_likely);
             }
             Inst::Return => {
                 if let Some(v) = end.uses.first().and_then(|u| u.value()) { self.get(v); }
@@ -563,7 +568,7 @@ impl<'a> C2Generator<'a> {
                 } else {
                     self.c.f.i32(1);
                 }
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(VmCall::Safepoint, [Argument::Number(0); 2], site);
                 return self.c.f.op(Op::End);
             }
@@ -736,7 +741,7 @@ impl<'a> C2Generator<'a> {
                 }
                 self.c.call_rust(generic_arraycopy as usize, &[ValType::I32, ValType::I64, ValType::I32, ValType::I64, ValType::I32, ValType::I32], Some(ValType::I32));
                 self.c.f.op(Op::I32Eqz);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_method(CallTarget::Method(method), &args, BasicType::Void, None, site);
                 self.load_references(site);
                 return self.c.f.op(Op::End);
@@ -759,7 +764,7 @@ impl<'a> C2Generator<'a> {
                 self.get(args[0]);
                 self.c.lock_or_unlock(locks);
                 self.c.f.op(Op::I32Eqz);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(call, [Argument::Value(args[0]), Argument::Number(0)], site);
                 return self.c.f.op(Op::End);
             }

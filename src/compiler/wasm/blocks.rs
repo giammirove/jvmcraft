@@ -98,12 +98,13 @@ impl Blocks {
 
     pub(crate) fn goto(&mut self, to: usize) { self.steps.push(Step::Branch(to)); }
 
-    /// To `then` if the condition on the stack holds.
-    pub(crate) fn branch(&mut self, f: &mut Function, then: usize, otherwise: usize) {
+    /// To `then` if the condition on the stack holds. `is_likely`: whether it nearly always or never does.
+    pub(crate) fn branch(&mut self, f: &mut Function, then: usize, otherwise: usize, is_likely: Option<bool>) {
         match (self.depth_of(then), self.depth_of(otherwise)) {
-            (Some(depth), _) => { f.br_if(depth); self.goto(otherwise); }
-            (_, Some(depth)) => { f.op(Op::I32Eqz); f.br_if(depth); self.goto(then); }
+            (Some(depth), _) => { is_likely.inspect(|&l| f.hint(l)); f.br_if(depth); self.goto(otherwise); }
+            (_, Some(depth)) => { f.op(Op::I32Eqz); is_likely.inspect(|&l| f.hint(!l)); f.br_if(depth); self.goto(then); }
             _ => {
+                is_likely.inspect(|&l| f.hint(l));
                 f.if_();
                 self.around.push(Around::If);
                 self.steps.extend([Step::End, Step::Branch(otherwise), Step::Else, Step::Branch(then)]);

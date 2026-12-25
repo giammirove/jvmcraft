@@ -179,7 +179,7 @@ impl<'a> Code<'a> {
                 f.get(THREAD);
                 f.access(Access::I32Load, STACK_LIMIT);
                 f.op(Op::I32LtU);
-                f.if_();
+                f.if_rarely();
                 for i in 0..FIRST_ARGUMENT + self.signature.params.len() as u32 { f.get(i); }
                 f.address(std::ptr::from_ref(method) as usize);
                 f.call(caller);
@@ -265,7 +265,7 @@ impl<'a> Code<'a> {
             let (object, top, place, mark) = (1, f.new_local(ValType::I32), f.new_local(ValType::I32), f.new_local(ValType::I32));
             // If the condition on the stack holds.
             let give_up = |f: &mut Function| {
-                f.if_();
+                f.if_rarely();
                 f.i32(0);
                 f.ops(&[Op::Return, Op::End]);
             };
@@ -488,7 +488,7 @@ pub(crate) trait Generator<'a> {
     }
     /// Leave if the condition on the stack holds.
     fn leave_if(&mut self, call: VmCall, arguments: [Argument<Self::Value>; 2], info: &Self::Site) {
-        self.code().f.if_();
+        self.code().f.if_rarely();
         self.leave(call, arguments, info);
         self.code().f.op(Op::End);
     }
@@ -505,7 +505,7 @@ pub(crate) trait Generator<'a> {
         self.code().f.access(Access::I32Load, RETURN_ADDRESS);
         self.code().f.address(place.return_address);
         self.code().f.op(Op::I32Ne);
-        self.code().f.if_();
+        self.code().f.if_rarely();
         // Without a state only an exception comes back so.
         if !self.code().debug_info.last().expect("just added").states.is_empty() {
             self.store_values(place);
@@ -640,7 +640,7 @@ pub(crate) trait Generator<'a> {
         self.code().f.get(entry);
         self.code().f.access(Access::I32Load, offset_of!(InterfaceMethods, interface) as u32);
         self.code().f.op(Op::I32Eqz);
-        self.code().f.if_();
+        self.code().f.if_rarely();
         // Nobody uses the references any more but for a state.
         let place = self.add_call(info);
         self.store_references(&place);
@@ -689,6 +689,7 @@ pub(crate) trait Generator<'a> {
             }
         }
         self.code().f.tee(function);
+        self.code().f.hint(true);
         match val_type(ty) { Some(ty) => self.code().f.if_with(ty), None => self.code().f.if_() }
         let push = |g: &mut Self| {
             g.code().f.get(THREAD);
@@ -726,7 +727,7 @@ pub(crate) trait Generator<'a> {
         } else {
             self.code().f.i32(1);
         }
-        self.code().f.if_();
+        self.code().f.if_rarely();
         self.call_vm(VmCall::NewInstance, [Argument::Number(klass as usize), Argument::Number(0)], info);
         self.code().get_result();
         self.code().f.op(Op::I32WrapI64);
@@ -771,7 +772,7 @@ pub(crate) trait Generator<'a> {
         } else {
             self.code().f.i32(1);
         }
-        self.code().f.if_();
+        self.code().f.if_rarely();
         self.call_vm(VmCall::NewArray, [Argument::Number(klass as usize), Argument::Value(length)], info);
         self.code().get_result();
         self.code().f.op(Op::I32WrapI64);
@@ -790,7 +791,7 @@ pub(crate) trait Generator<'a> {
         self.code().f.set(sub);
         self.code().is_known_subtype(sub, klass);
         self.code().f.op(Op::I32Eqz);
-        self.code().f.if_();
+        self.code().f.if_rarely();
         self.call_vm(call, [Argument::Number(klass as usize), Argument::Value(obj)], info);
         self.code().f.ops(&[Op::End, Op::End]);
     }

@@ -189,7 +189,7 @@ impl<'a> C1Generator<'a> {
             } else {
                 self.c.f.i32(1);
             }
-            self.c.f.if_();
+            self.c.f.if_rarely();
             self.call_vm(VmCall::Safepoint, [Argument::Number(0); 2], &Info { live: self.live.after[&Call::Poll(b.idx())].clone(), handlers: info.handlers, ..info });
             self.c.f.op(Op::End);
         }
@@ -209,7 +209,7 @@ impl<'a> C1Generator<'a> {
                 }
                 if then == otherwise { return self.blocks.goto(then.idx()); }
                 self.compare(cond, x, y, unordered);
-                self.blocks.branch(&mut self.c.f, then.idx(), otherwise.idx());
+                self.blocks.branch(&mut self.c.f, then.idx(), otherwise.idx(), None);
             }
             End::Switch { tag, ref cases, default, profile } => {
                 if let Some(cells) = profile { self.profile_switch(tag, cases, cells); }
@@ -560,7 +560,7 @@ impl<'a> C1Generator<'a> {
                 self.get(x);
                 self.c.lock_or_unlock(locks);
                 self.c.f.op(Op::I32Eqz);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(call, [Argument::Value(x), Argument::Number(0)], &info);
                 self.c.f.op(Op::End);
             }
@@ -571,7 +571,7 @@ impl<'a> C1Generator<'a> {
                 self.c.f.access(Access::I32Load, offset_of!(ClassFile, java_mirror) as u32);
                 self.c.f.tee(temp);
                 self.c.f.op(Op::I32Eqz);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(VmCall::Mirror, [Argument::Value(x), Argument::Number(0)], &info);
                 self.c.f.get(self.c.long_temp);
                 self.c.f.op(Op::I32WrapI64);
@@ -612,7 +612,7 @@ impl<'a> C1Generator<'a> {
                 self.get(x);
                 self.c.f.access(Access::I32Load, KLASS);
                 self.c.f.access(Access::I32Load8U, offset_of!(ClassFile, has_finalizer) as u32);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(VmCall::RegisterFinalizer, [Argument::Value(x), Argument::Number(0)], &info);
                 self.c.f.op(Op::End);
             }
@@ -629,7 +629,7 @@ impl<'a> C1Generator<'a> {
                 }
                 self.c.call_rust(generic_arraycopy as usize, &[ValType::I32, ValType::I64, ValType::I32, ValType::I64, ValType::I32, ValType::I32], Some(ValType::I32));
                 self.c.f.op(Op::I32Eqz);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_method(CallTarget::Method(method), args, BasicType::Void, None, &info);
                 self.load_references(&info);
                 self.c.f.op(Op::End);
@@ -688,7 +688,7 @@ impl<'a> C1Generator<'a> {
                 self.get(offset);
                 self.c.f.i64(STATIC_FIELD_OFFSET_BASE);
                 self.c.f.op(Op::I64GeS);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.get(obj);
                 self.c.f.if_();
                 self.get(obj);
@@ -743,7 +743,7 @@ impl<'a> C1Generator<'a> {
                     f.get(count);
                     f.get(2);
                     f.ops(&[Op::I32And, Op::I32Eqz]);
-                    f.if_();
+                    f.if_rarely();
                     for i in [THREAD, 3, 4] { f.get(i); }
                     call_rust(f, stubs::invocation_event as usize, &[ValType::I32; 3], None);
                     f.op(Op::End);
@@ -760,7 +760,7 @@ impl<'a> C1Generator<'a> {
                 self.c.f.get(temp);
                 self.c.f.i32(mask as i32);
                 self.c.f.ops(&[Op::I32And, Op::I32Eqz]);
-                self.c.f.if_();
+                self.c.f.if_rarely();
                 self.call_vm(VmCall::CounterOverflow, [Argument::Number(method as usize), Argument::Number(bci.map_or(0, |bci| bci + 1))], &info);
                 self.c.f.op(Op::End);
             }
