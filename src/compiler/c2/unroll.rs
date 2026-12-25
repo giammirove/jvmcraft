@@ -15,6 +15,7 @@ const NONE: NodeId = NodeId::NONE;
 /// LoopUnrollLimit and LoopMaxUnroll
 const MOST_NODES: usize = 60;
 const MOST_COPIES: u32 = 16;
+const MOST_COPIES_UNCOUNTED: u32 = 4;
 /// The body of a loop that is peeled, or unswitched.
 const MOST_NODES_PEELED: usize = 255;
 /// LoopNode::_unswitch_max
@@ -330,6 +331,40 @@ fn peel(g: &mut Graph, l: &Loops, body: &Body) {
         let last = copy.map.get(&last).copied().unwrap_or(last);
         rewire(g, n, ENTRY, last);
     }
+}
+
+/// Two iterations of a loop that doesn't count in one, each with its own ways out, but with a single poll
+/// (Leopoldseder et al., Fast-Path Loop Unrolling of Non-Counted Loops, as in Graal). Browsers have a check
+/// of their own at the head of each loop, too.
+pub(super) fn unroll_uncounted(g: &mut Graph, l: &Loops, head: NodeId) -> bool {
+    let copies = match g.node(head).extra { Extra::None | Extra::Rotated | Extra::Unswitched(_) => 1, Extra::Unrolled(copies) => copies, _ => return false };
+    let Some(index) = l.loops.iter().position(|l| l.head == head) else { return false };
+    if copies >= MOST_COPIES_UNCOUNTED || l.loops.iter().any(|other| other.parent == Some(index)) || counter(g, head).is_some() { return false; }
+    // The poll, which all iterations come to.
+    let mut polls = (0..l.order.len()).filter(|&i| l.innermost[i] == Some(index) && g.op(l.order[i]) == Op::SafePoint);
+    let (Some(at), None) = (polls.next(), polls.next()) else { return false };
+    if l.common_dominator(at, l.place(g.input(head, BACK))) != at { return false; }
+    let poll = l.order[at];
+    let Some(body) = Body::find(g, l, index) else { return false };
+    if body.size() > MOST_NODES || body.nodes.iter().any(|&n| g.op(n) == Op::Call) { return false; }
+    // How often one of the ways out is taken. Without a profile there is nothing to gain for sure.
+    let mut leaves = 0.0;
+    for exit in body.exits.iter().filter(|e| !e.is_trap) {
+        let Extra::Branch { probability, count } = g.node(g.input(exit.way, 0)).extra else { return false };
+        if count <= 0.0 { return false; }
+        leaves += if g.op(exit.way) == Op::IfProj(true) { probability } else { 1.0 - probability };
+    }
+    if leaves * 2.0 * copies as f32 > 1.0 { return false; }
+
+    // The copy goes on from the end of the body, and the loop from that of the copy.
+    let starts: Vec<_> = std::iter::once(head).chain(body.phis.iter().copied()).collect();
+    let known: Vec<_> = starts.iter().map(|&n| (n, g.input(n, BACK))).collect();
+    let copy = Copy::new(g, l, &body, &known, None);
+    let ends: Vec<_> = starts.iter().map(|&n| { let last = g.input(n, BACK); copy.map.get(&last).copied().unwrap_or(last) }).collect();
+    for (&n, end) in starts.iter().zip(ends) { rewire(g, n, BACK, end); }
+    remove_poll(g, poll);
+    g.nodes[head.idx()].extra = Extra::Unrolled(copies * 2);
+    true
 }
 
 /// The branch that partial peeling cuts a loop at: the first one that each iteration comes to, and

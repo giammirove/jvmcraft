@@ -70,6 +70,8 @@ pub(super) struct Counter {
 
 /// PhaseIdealLoop::build_and_optimize, as long as it finds something.
 pub(super) fn optimize(g: &mut Graph, vm: &Ci) -> Result<(), Bailout> {
+    // For x86-64 it isn't worth the code: as in HotSpot, only counted loops are unrolled.
+    let mut unrolls_others = cfg!(target_family = "wasm");
     for _ in 0..MOST_ROUNDS {
         merge_back_edges(g);
         let mut l = Loops::find(g);
@@ -99,6 +101,12 @@ pub(super) fn optimize(g: &mut Graph, vm: &Ci) -> Result<(), Bailout> {
                 is_stale = progress != Progress::None;
                 changed |= is_stale;
                 if progress == Progress::EndOfRound { break; }
+            }
+        }
+        // What doesn't count by now never will.
+        if !changed && std::mem::take(&mut unrolls_others) {
+            for head in l.loops.iter().map(|l| l.head).collect::<Vec<_>>() {
+                while unroll::unroll_uncounted(g, &l, head) { (l, changed) = (Loops::find(g), true); }
             }
         }
         if !changed { break; }
@@ -169,6 +177,15 @@ fn negated(g: &mut Graph, condition: NodeId) -> NodeId {
     }
     let zero = g.int(0);
     compare(g, Op::Cmp(Kind::Int), Test::Eq, condition, zero)
+}
+
+pub(super) fn remove_poll(g: &mut Graph, n: NodeId) {
+    let at = g.node(g.root).ins.iter().position(|&r| r == n).expect("a poll is kept by the root");
+    let (root, control) = (g.root, g.input(n, 0));
+    g.delete_input(root, at);
+    for user in g.outs(n).to_vec() {
+        for i in 0..g.node(user).ins.len() { if g.input(user, i) == n { rewire(g, user, i, control); } }
+    }
 }
 
 /// The trap that a way goes to, and the region before it if others go there
@@ -799,13 +816,7 @@ impl Loops {
         // Without polls (IdealLoopTree::remove_safepoints), as with HotSpot's serial collector.
         for i in 0..self.order.len() {
             let n = self.order[i];
-            if g.op(n) != Op::SafePoint || self.innermost[i] != Some(index) { continue; }
-            let at = g.node(g.root).ins.iter().position(|&r| r == n).expect("a poll is kept by the root");
-            let (root, control) = (g.root, g.input(n, 0));
-            g.delete_input(root, at);
-            for user in g.outs(n).to_vec() {
-                for i in 0..g.node(user).ins.len() { if g.input(user, i) == n { rewire(g, user, i, control); } }
-            }
+            if g.op(n) == Op::SafePoint && self.innermost[i] == Some(index) { remove_poll(g, n); }
         }
         // The new test.
         let limit = if correction == 0 { limit } else {

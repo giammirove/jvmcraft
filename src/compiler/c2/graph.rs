@@ -409,6 +409,8 @@ pub(super) enum Extra {
     Counted(CountedLoop),
     /// Of a Loop that partial peeling has done what it can for.
     Rotated,
+    /// Of a Loop that doesn't count, and does so many iterations in one.
+    Unrolled(u32),
     /// Of another Loop: so many invariant tests are decided before it.
     Unswitched(u8),
     /// Of a value that needs its control itself, not only the test there (LoadNode::Pinned).
