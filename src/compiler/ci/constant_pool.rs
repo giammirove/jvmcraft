@@ -4,6 +4,7 @@
 //! An entry that the interpreter hasn't resolved is looked up among the loaded
 //! classes.
 
+use crate::class_loader::dictionary::element_class;
 use crate::runtime::jvm::class_access::verify_class_access;
 use super::Unavailable::{self, Unresolved};
 use super::Ci;
@@ -61,7 +62,12 @@ impl<'a> ConstantPool<'a> {
 
     /// ciEnv::get_klass_by_index: one that the holder may not access is as if it weren't loaded.
     pub(crate) fn accessible_class(&self, name: &str) -> Result<&'a ClassFile, Unavailable> {
-        self.class_by_name(name).filter(|class| verify_class_access(self.holder, class).is_ok()).ok_or(Unresolved)
+        self.class_by_name(name).filter(|class| self.is_accessible(class)).ok_or(Unresolved)
+    }
+
+    /// ciEnv::check_klass_accessibility: of an array that of its elements counts, and primitive types always are.
+    fn is_accessible(&self, class: &ClassFile) -> bool {
+        element_class(class.get_name()).and_then(|name| self.vm.loaded_class(name)).is_none_or(|element| verify_class_access(self.holder, element).is_ok())
     }
 
     /// ciEnv::get_klass_by_name: the loaded class that the holder calls so. None also if its loader

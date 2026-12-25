@@ -232,6 +232,23 @@ fn test_c1_osr() {
     }
 }
 
+/// An array class isn't public and has no package: what counts is the class of its elements. One that
+/// seems inaccessible is a trap at each use.
+#[test]
+fn arrays_are_as_accessible_as_their_elements() {
+    use super::ci::{constant_pool::ConstantPool, Ci};
+    let mut jvm = JVM::mock("tests/classes/", vec![], true).unwrap();
+    let arrays = ["[I", "[[D", "[Ljava/lang/String;", "[Ljava/util/HashMap$Node;"];
+    for name in arrays.iter().chain(&["java/util/HashMap", "java/lang/Thread"]) { vm_mut!(jvm, class_loader).load_class(name).unwrap(); }
+    let vm = Ci::new(vm!(jvm, class_loader), vm!(jvm, erroneous_classes), std::sync::Arc::clone(&jvm.vm.world));
+    let is_accessible = |holder: &str, name: &str| {
+        let pool = ConstantPool { vm: &vm, holder: vm.loaded_class(holder).unwrap() };
+        pool.accessible_class(name).is_ok()
+    };
+    for name in arrays { assert!(is_accessible("java/util/HashMap", name), "{name}"); }
+    assert!(!is_accessible("java/lang/Thread", "[Ljava/util/HashMap$Node;"));
+}
+
 /// Node.sum calls Node.value directly, until Late, which overrides it, is initialized.
 #[test]
 fn a_class_loaded_later_invalidates_code() {
