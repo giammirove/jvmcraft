@@ -10,7 +10,9 @@ use crate::compiler::ci::intrinsics::{BitOp, Intrinsic, UnsafeAccess};
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::nmethod::Resume;
 #[cfg(target_arch = "x86_64")]
-use crate::compiler::runtime::simd_sort;
+use crate::compiler::runtime::simd_sort::{array_partition, array_sort};
+#[cfg(target_family = "wasm")]
+use crate::compiler::runtime::scalar_sort::{array_partition, array_sort};
 use crate::compiler::runtime::vm_calls::{TrapReason, VmCall};
 use crate::compiler::Bailout;
 use crate::runtime::types::ElemType;
@@ -453,8 +455,4 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn sort_function(elem: ElemType, is_partition: bool) -> Option<usize> { if is_partition { simd_sort::array_partition(elem) } else { simd_sort::array_sort(elem) } }
-/// WebAssembly has no vectors of the size that it needs.
-#[cfg(target_family = "wasm")]
-fn sort_function(_elem: ElemType, _is_partition: bool) -> Option<usize> { None }
+fn sort_function(elem: ElemType, is_partition: bool) -> Option<usize> { if is_partition { array_partition(elem) } else { array_sort(elem) } }

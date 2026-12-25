@@ -354,7 +354,7 @@ pub(super) enum Callee {
     ArraysEqual { log2_size: u8, can_be_null: bool },
     /// VectorizedHashCodeNode: of an array, an index, a count, and the hash of what is before it.
     ArrayHash(ElemType),
-    /// A function of `simd_sort`, for elements `offset` bytes behind the start of an array: that, the first
+    /// A function of `simd_sort` or `scalar_sort`, for elements `offset` bytes behind the start of an array: that, the first
     /// index and the one behind the last, and to partition an array for the result and the pivots.
     Sort { function: usize, elem: ElemType, offset: i32 },
     /// A C function without arguments.

@@ -11,6 +11,8 @@ pub(crate) mod fmod;
 pub(crate) mod frames;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod macro_assembler;
+#[cfg(target_family = "wasm")]
+pub(crate) mod scalar_sort;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod simd_sort;
 #[cfg_attr(target_arch = "x86_64", path = "stubs_x86_64.rs")]

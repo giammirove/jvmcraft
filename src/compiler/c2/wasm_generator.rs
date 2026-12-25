@@ -21,7 +21,7 @@ use crate::compiler::wasm::macro_assembler::*;
 use crate::compiler::Bailout;
 use crate::compiler::ci::call_site::CallTarget;
 use crate::runtime::arraycopy::{copy_references, generic_arraycopy};
-use crate::runtime::types::array_base_offset;
+use crate::runtime::types::{array_base_offset, ElemType};
 
 /// The scheduled code with a number for each instruction: that of its value, if it has one.
 struct Numbered<'a> {
@@ -795,9 +795,21 @@ impl<'a> C2Generator<'a> {
                 }
                 if result.is_none() { return self.c.f.op(Op::Drop); }
             }
-            Callee::ArraysEqual { .. } | Callee::ArrayHash(_) | Callee::Sort { .. } => unreachable!("{callee:?} isn't for WebAssembly"),
+            Callee::Sort { function, offset, .. } => return self.sort(function, offset, &args),
+            Callee::ArraysEqual { .. } | Callee::ArrayHash(_) => unreachable!("{callee:?} isn't for WebAssembly"),
         }
         match result { Some(v) => self.set(v), None => if !matches!(callee, Callee::Leaf(_) | Callee::GetAndUpdate(..)) { self.c.f.op(Op::Drop) } }
+    }
+    /// OptoRuntime::array_sort_Type and array_partition_Type
+    fn sort(&mut self, function: usize, offset: i32, args: &[V]) {
+        for (i, &v) in args.iter().enumerate() {
+            self.get_as(v, ValType::I32);
+            // The array, and that of the result.
+            let start = match i { 0 => offset, 3 => ElemType::Int.base_offset() as i32, _ => continue };
+            self.c.f.i32(start);
+            self.c.f.op(Op::I32Add);
+        }
+        self.c.call_rust(function, &[ValType::I32; 6][..args.len()], None);
     }
     /// The address of an object and an offset.
     fn sum(&mut self, parts: &[V]) {
