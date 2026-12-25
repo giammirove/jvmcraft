@@ -643,7 +643,7 @@ mod tests {
     jvm.push_frame_from_class("TestInteger", "istore", "()V", &[]).unwrap();
 
     // Allocate a long array of size 3
-    let arr_ref = vm!(jvm, heap).alloc_array("J", vec![], 3).unwrap();
+    let arr_ref = vm!(jvm, heap).alloc_array("long", vec![], 3).unwrap();
 
     // lastore: stack = [arrayref, index, long_value(2 slots)]
     // pops: 2 (long) + 1 (index) + 1 (arrayref) = 4 slots
@@ -673,7 +673,7 @@ mod tests {
 
     // Allocate a long array with a known value
     let arr_ref = vm!(jvm, heap).alloc_array(
-      "J",
+      "long",
       vec![types::Slot::long(111), types::Slot::long(222), types::Slot::long(333)],
       0,
     ).unwrap();
@@ -709,7 +709,7 @@ mod tests {
     jvm.push_frame_from_class("TestInteger", "istore", "()V", &[]).unwrap();
 
     // Allocate a double array of size 2
-    let arr_ref = vm!(jvm, heap).alloc_array("D", vec![], 2).unwrap();
+    let arr_ref = vm!(jvm, heap).alloc_array("double", vec![], 2).unwrap();
 
     // dastore: stack = [arrayref, index, double_value(2 slots)]
     jvm.push_stack(types::Slot::obj_ref(arr_ref)).unwrap();
@@ -733,7 +733,7 @@ mod tests {
     jvm.push_frame_from_class("TestInteger", "istore", "()V", &[]).unwrap();
 
     let arr_ref = vm!(jvm, heap).alloc_array(
-      "D",
+      "double",
       vec![types::Slot::double(1.1), types::Slot::double(2.2)],
       0,
     ).unwrap();

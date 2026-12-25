@@ -1814,19 +1814,17 @@ impl JavaThread {
         Ok(())
     }
 
+    /// call_initPhase2: the modules.
     fn init_phase_2(&mut self) -> Result<()> {
-        debug!("[-] Init Phase 2");
-
-        self.call_and_resolve_method(
-            "java/lang/System",
-            "initPhase2",
-            "(ZZ)I",
-            &[types::Slot::int(0), types::Slot::int(0)],
-        )?;
-
-        debug!("[-] Init Phase 2 Done");
-
+        let result = self.call_and_resolve_method("java/lang/System", "initPhase2", "(ZZ)I", &[types::Slot::int(0), types::Slot::int(0)])?;
+        // vm_exit_during_initialization. Java has printed why.
+        if result.as_int() != 0 { std::process::exit(1); }
         Ok(())
+    }
+
+    /// call_initPhase3: the class loader of the application.
+    fn init_phase_3(&mut self) -> Result<()> {
+        self.call_and_resolve_method("java/lang/System", "initPhase3", "()V", &[]).map(|_| ())
     }
 
     fn bootstrap_primitive_types(&mut self) -> Result<()> {
@@ -1912,7 +1910,7 @@ impl JavaThread {
             module_ref,
             module_name,
             true,
-            false,
+            module_name == "java.base",
             None,
             path.clone(),
             packages.clone(),
@@ -1921,23 +1919,6 @@ impl JavaThread {
         // setup primitive types since they are needed
         self.bootstrap_primitive_types()?;
 
-        Ok(())
-    }
-
-    /// Give the modules of the bootstrap their descriptors. This runs Java code that
-    /// needs `System.initPhase1` (HotSpot: ModuleBootstrap, in initPhase2).
-    fn describe_modules(&mut self) -> Result<()> {
-        for name in vm!(self, class_loader).modulemanager.names() {
-            let module = vm!(self, class_loader).modulemanager.get_by_name(&name)?;
-            let path = module.get_location().to_owned();
-            // One of the classpath is named by its entry.
-            let (name_in_descriptor, provides) = if name.starts_with("usermodule") || super::modulemanager::is_boot_append(&name) { (path, vec![]) }
-                else { (name.clone(), crate::utils::parse_module_provides(&path)) };
-            let descriptor = self.alloc_module_descriptor(&name_in_descriptor, "", "", vec![], provides)?;
-            // That may have moved the module.
-            let module = vm!(self, class_loader).modulemanager.get_by_name(&name)?.get_obj_ref();
-            vm!(self, heap).get_obj_view(module)?.put_field("descriptor", descriptor)?;
-        }
         Ok(())
     }
 
@@ -2004,118 +1985,12 @@ impl JavaThread {
             "StackOverflowError", "IllegalMonitorStateException", "IllegalArgumentException"] {
             self.init_class(&format!("java/lang/{name}"))?;
         }
-        self.describe_modules()?;
-
-        // Fix up module field on class mirrors created before defineModule0.
-        // Like HotSpot's _fixup_module_field_list: iterate all class mirrors
-        // and set their module based on which module owns their package.
-        let class_names: Vec<String> = vm!(self, heap).get_class_names_iter();
-        for cn in &class_names {
-            if let Ok(module) = vm!(self, class_loader).modulemanager.get_module_by_class(cn) {
-                let mod_ref = module.get_obj_ref();
-                if let Some(class_ref) = vm!(self, heap).get_class_ref(cn) {
-                    let _ = vm!(self, heap)
-                        .get_obj_view(class_ref)
-                        .and_then(|obj| obj.put_field("module", types::Slot::obj_ref(mod_ref)));
-                }
-            }
+        // Threads::initialize_jsr292_core_classes. The next phase uses lambdas.
+        for name in ["MethodHandle", "ResolvedMethodName", "MemberName", "MethodHandleNatives"] {
+            self.init_class(&format!("java/lang/invoke/{name}"))?;
         }
-
-        // initPhase2
-        // TODO: is it needed ?
         self.init_phase_2()?;
-        // initPhase3 does a lot of complex setup we don't fully support yet,
-        // but we need VM.initLevel >= 4 so VM.isBooted() returns true.
-        // Set it directly via the static field.
-        {
-            let vm_class = vm!(self, class_loader).get_mut("jdk/internal/misc/VM")?;
-            vm_class.put_static_field("initLevel", types::Slot::int(4))?;
-        }
-        // initPhase3 also resolves the `java.security.manager` system property and
-        // sets System.allowSecurityManager. With the property unset (our default),
-        // its switch `default:` branch stores NEVER (=1). We skip initPhase3, so
-        // replicate just that store — otherwise the field stays 0, allowSecurityManager()
-        // returns true, and System.setSecurityManager(sm) SUCCEEDS instead of throwing
-        // UnsupportedOperationException as it must on JDK 23 (JEP 411: the Security
-        // Manager is disabled by default and permanently disallowed here).
-        {
-            let sys = vm!(self, class_loader).get_mut("java/lang/System")?;
-            sys.put_static_field("allowSecurityManager", types::Slot::int(1))?; // NEVER
-        }
-        // Clear erroneous state for classes that failed during early boot
-        // but should work now that all init phases are complete.
-        vm!(self, erroneous_classes).clear();
-        // Initialize MethodHandleNatives to set VM.javaLangInvokeInited flag.
-        // In HotSpot this happens during initPhase1; we do it here after clearing
-        // erroneous classes so the <clinit> can succeed.
-        self.init_class("java/lang/invoke/MethodHandleNatives")?;
-
-        // Register all loaded modules with ServicesCatalog (like HotSpot's ModuleLayer.defineModules).
-        // Must happen after boot is complete so ServicesCatalog class can be loaded.
-        self.register_module_services()?;
-        // Clear erroneous classes that failed during registration due to ordering issues.
-        // Also reset init flag so classes re-run <clinit> with full catalog available.
-        let erroneous: Vec<String> = vm!(self, erroneous_classes).iter().map(|e| e.key().clone()).collect();
-        vm!(self, erroneous_classes).clear();
-        for name in &erroneous {
-            if let Ok(c) = vm!(self, class_loader).get_mut(name) {
-                c.uninit();
-            }
-        }
-
-        // initPhase3 normally initializes the system class loader.
-        // We call getBuiltinAppClassLoader() and set ClassLoader.scl directly.
-        let app_cl = self.call_and_resolve_method(
-            "java/lang/ClassLoader",
-            "getBuiltinAppClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?;
-        let app_cl_type = types::Slot::obj_ref(app_cl.as_ref());
-        {
-            let cl_class = vm!(self, class_loader).get_mut("java/lang/ClassLoader")?;
-            cl_class.put_static_field("scl", app_cl_type)?;
-        }
-
-        // Set contextClassLoader on main thread (like HotSpot does in initPhase3)
-        let thread_ref = self.thread_obj.as_ref();
-        vm!(self, heap)
-            .get_obj_view(thread_ref)?
-            .put_field("contextClassLoader", app_cl_type)?;
-
-        // Set default JAXP factories (like HotSpot's jaxp.properties defaults)
-        let prop_key = vm!(self, heap)
-            .alloc_string( vm_mut!(self, class_loader), "javax.xml.parsers.SAXParserFactory")?;
-        let prop_val = vm!(self, heap).alloc_string(
-      vm_mut!(self, class_loader),
-            "com.sun.org.apache.xerces.internal.jaxp.SAXParserFactoryImpl",
-        )?;
-        let _ = self.call_and_resolve_method(
-            "java/lang/System",
-            "setProperty",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[
-                types::Slot::obj_ref(prop_key),
-                types::Slot::obj_ref(prop_val),
-            ],
-        );
-        let prop_key2 = vm!(self, heap).alloc_string(
-      vm_mut!(self, class_loader),
-            "javax.xml.parsers.DocumentBuilderFactory",
-        )?;
-        let prop_val2 = vm!(self, heap).alloc_string(
-      vm_mut!(self, class_loader),
-            "com.sun.org.apache.xerces.internal.jaxp.DocumentBuilderFactoryImpl",
-        )?;
-        let _ = self.call_and_resolve_method(
-            "java/lang/System",
-            "setProperty",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[
-                types::Slot::obj_ref(prop_key2),
-                types::Slot::obj_ref(prop_val2),
-            ],
-        );
+        self.init_phase_3()?;
 
         // Bootstrap complete — spawn all deferred threads.
         // Like HotSpot: threads created during initPhase1-3 are started after VM is ready.
@@ -2145,7 +2020,6 @@ impl JavaThread {
         self.bootstrap_java_base()?;
 
         self.bootstrap_user_module("usermodule", user_dir)?;
-        self.describe_modules()?;
 
         Ok(())
     }
@@ -2221,255 +2095,6 @@ impl JavaThread {
         let tid = vm!(self, heap).get_obj_view(thread_obj)?.get_field("tid")?.as_long();
         vm!(self, next_thread_id).fetch_max(tid + 1, std::sync::atomic::Ordering::Relaxed);
         Ok(types::Slot::obj_ref(thread_obj))
-    }
-
-    fn alloc_set(&mut self, elements: Vec<types::Slot>) -> Result<types::Slot> {
-        // create the object
-        let set_ref = vm!(self, heap)
-            .alloc_obj( vm_mut!(self, class_loader), "java/util/HashSet")?;
-
-        // init
-        self.call_and_resolve_method(
-            "java/util/HashSet",
-            "<init>",
-            "(I)V",
-            &[
-                types::Slot::obj_ref(set_ref),
-                types::Slot::int(elements.len() as i32),
-            ],
-        )?;
-
-        // populate the set
-        for e in elements {
-            self.call_and_resolve_method(
-                "java/util/HashSet",
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[types::Slot::obj_ref(set_ref), e],
-            )?;
-        }
-
-        Ok(types::Slot::obj_ref(set_ref))
-    }
-
-    fn register_module_services(&mut self) -> Result<()> {
-        // (module oop, location) pairs straight from the name-keyed table — no
-        // oop-keyed lookup (Part C: the manager no longer supports get(oop)).
-        let module_info: Vec<(ju4, String)> =
-            vm!(self, class_loader).modulemanager.all_ref_and_location();
-
-        // Register with the boot loader's ServicesCatalog (used by BootLoader.getServicesCatalog())
-        let boot_catalog = self.call_and_resolve_method(
-            "jdk/internal/loader/BootLoader",
-            "getServicesCatalog",
-            "()Ljdk/internal/module/ServicesCatalog;",
-            &[],
-        )?;
-        {
-            let cat_ref = boot_catalog.as_ref();
-            // For each module, ensure its descriptor has provides populated from module-info.class
-            for (mod_ref, module_location) in &module_info {
-                let mod_ref = *mod_ref;
-                let module_location = module_location.clone();
-                if module_location.is_empty() {
-                    continue;
-                }
-                let provides_decls = crate::utils::parse_module_provides(&module_location);
-
-                if provides_decls.is_empty() {
-                    continue;
-                }
-
-                // Update the module's descriptor provides field
-                if let Ok(mod_inst) = vm!(self, heap).get_obj_view(mod_ref) {
-                    let desc_ref = mod_inst
-                        .get_field("descriptor")
-                        .map(|s| s.as_ref())
-                        .unwrap_or(0);
-                    if desc_ref != 0 {
-                        // Build provides Set
-                        let mut provides_entries = vec![];
-                        for (service, impls) in &provides_decls {
-                            let prov_ref = vm!(self, heap)
-                                .alloc_obj(
-      vm_mut!(self, class_loader),
-                                    "java/lang/module/ModuleDescriptor$Provides",
-                                )
-                                .ok();
-                            if let Some(prov_ref) = prov_ref {
-                                let svc_str = vm!(self, heap)
-                                    .alloc_string(
-      vm_mut!(self, class_loader),
-                                        &service.replace('/', "."),
-                                    )
-                                    .ok();
-                                let mut impl_strs = vec![];
-                                for imp in impls {
-                                    if let Ok(s) = vm!(self, heap).alloc_string(
-      vm_mut!(self, class_loader),
-                                        &imp.replace('/', "."),
-                                    ) {
-                                        impl_strs.push(types::Slot::obj_ref(s));
-                                    }
-                                }
-                                let providers_list = self.alloc_list(impl_strs).ok();
-                                if let (Some(svc), Some(plist)) = (svc_str, providers_list) {
-                                    let _ =
-                                        vm!(self, heap).get_obj_view(prov_ref).and_then(|p| {
-                                            p.put_field("service", types::Slot::obj_ref(svc))?;
-                                            p.put_field("providers", plist)?;
-                                            Ok(())
-                                        });
-                                    provides_entries.push(types::Slot::obj_ref(prov_ref));
-                                }
-                            }
-                        }
-                        if let Ok(provides_set) = self.alloc_set(provides_entries) {
-                            let _ = vm!(self, heap)
-                                .get_obj_view(desc_ref)
-                                .and_then(|d| d.put_field("provides", provides_set));
-                        }
-                    }
-                }
-
-                // Only register BOOT-loader modules in the boot catalog. Modules
-                // defined to the platform/app loader (e.g. jdk.localedata) already
-                // have their services in their own loader's catalog via the normal
-                // module wiring; re-registering them here makes ServiceLoader find
-                // every provider TWICE (boot-null iterator + platform iterator both
-                // yield it) → e.g. `Set.of(localeTags)` throws "duplicate element".
-                let mod_loader = vm!(self, heap).get_obj_view(mod_ref)
-                    .and_then(|m| m.get_field("loader"))
-                    .map(|s| s.as_ref())
-                    .unwrap_or(0);
-                if mod_loader != 0 {
-                    continue; // non-boot module: its catalog is already populated
-                }
-                let reg_result = self.call_and_resolve_method(
-                    "jdk/internal/module/ServicesCatalog",
-                    "register",
-                    "(Ljava/lang/Module;)V",
-                    &[types::Slot::obj_ref(cat_ref), types::Slot::obj_ref(mod_ref)],
-                );
-                let _ = reg_result;
-            }
-        }
-
-        let _platform_cl = self.call_and_resolve_method(
-            "java/lang/ClassLoader",
-            "getPlatformClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?;
-
-        Ok(())
-    }
-
-    fn alloc_list(&mut self, elements: Vec<types::Slot>) -> Result<types::Slot> {
-        let list_ref = vm!(self, heap)
-            .alloc_obj( vm_mut!(self, class_loader), "java/util/ArrayList")?;
-        self.call_and_resolve_method(
-            "java/util/ArrayList",
-            "<init>",
-            "()V",
-            &[types::Slot::obj_ref(list_ref)],
-        )?;
-        for e in elements {
-            self.call_and_resolve_method(
-                "java/util/ArrayList",
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[types::Slot::obj_ref(list_ref), e],
-            )?;
-        }
-        Ok(types::Slot::obj_ref(list_ref))
-    }
-
-    pub fn alloc_module_descriptor(
-        &mut self,
-        name: &str,
-        version: &str,
-        main_class: &str,
-        packages: Vec<String>,
-        provides_decls: Vec<(String, Vec<String>)>,
-    ) -> Result<types::Slot> {
-        let name_obj = vm!(self, heap)
-            .alloc_string( vm_mut!(self, class_loader), &class_to_dotclass(name))?;
-
-        let version_obj = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), version)?;
-
-        let main_class_obj = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), main_class)?;
-
-        let modifiers = self.alloc_set(vec![])?;
-
-        let requires = self.alloc_set(vec![])?;
-
-        let exports = self.alloc_set(vec![])?;
-
-        let opens = self.alloc_set(vec![])?;
-
-        let uses = self.alloc_set(vec![])?;
-
-        // Build provides set from module-info.class declarations
-        let mut provides_entries = vec![];
-        for (service, impls) in &provides_decls {
-            let provides_ref = vm!(self, heap).alloc_obj(
-      vm_mut!(self, class_loader),
-                "java/lang/module/ModuleDescriptor$Provides",
-            )?;
-            let service_str = vm!(self, heap)
-                .alloc_string( vm_mut!(self, class_loader), &service.replace('/', "."))?;
-            let mut impl_strs = vec![];
-            for imp in impls {
-                impl_strs.push(types::Slot::obj_ref(
-                    vm!(self, heap)
-                        .alloc_string( vm_mut!(self, class_loader), &imp.replace('/', "."))?,
-                ));
-            }
-            let providers_list = self.alloc_list(impl_strs)?;
-            let provides_obj = vm!(self, heap).get_obj_view(provides_ref)?;
-            provides_obj.put_field("service", types::Slot::obj_ref(service_str))?;
-            provides_obj.put_field("providers", providers_list)?;
-            provides_entries.push(types::Slot::obj_ref(provides_ref));
-        }
-        let provides = self.alloc_set(provides_entries)?;
-
-        let mut packages_vec = vec![];
-
-        for p in packages {
-            let p_ref = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &p)?;
-
-            packages_vec.push(types::Slot::obj_ref(p_ref));
-        }
-
-        let packages = self.alloc_set(packages_vec)?;
-
-        let descriptor_ref = vm!(self, heap)
-            .alloc_obj( vm_mut!(self, class_loader), "java/lang/module/ModuleDescriptor")?;
-
-        let descriptor = vm!(self, heap).get_obj_view(descriptor_ref)?;
-
-        descriptor.put_field("name", types::Slot::obj_ref(name_obj))?;
-
-        descriptor.put_field("rawVersionString", types::Slot::obj_ref(version_obj))?;
-
-        descriptor.put_field("modifiers", modifiers)?;
-
-        descriptor.put_field("requires", requires)?;
-
-        descriptor.put_field("exports", exports)?;
-
-        descriptor.put_field("opens", opens)?;
-
-        descriptor.put_field("uses", uses)?;
-
-        descriptor.put_field("provides", provides)?;
-
-        descriptor.put_field("packages", packages)?;
-
-        descriptor.put_field("mainClass", types::Slot::obj_ref(main_class_obj))?;
-
-        Ok(types::Slot::obj_ref(descriptor_ref))
     }
 
     pub(crate) fn get_current_thread_obj(&self) -> types::Slot {

@@ -226,6 +226,8 @@ pub(crate) struct Arguments {
   given: Vec<String>,
   /// -Xbootclasspath/a
   pub(crate) boot_class_path_append: String,
+  /// --patch-module: modules, and where their classes are looked for first.
+  patches: Vec<(String, String)>,
   /// -Xlog:gc
   pub(crate) log_gc: bool,
   /// -Xlog:all=LEVEL
@@ -236,7 +238,7 @@ impl Default for Arguments {
   fn default() -> Self {
     Arguments {
       flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
-      given: vec![], boot_class_path_append: String::new(),
+      given: vec![], boot_class_path_append: String::new(), patches: vec![],
       log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
     }
   }
@@ -327,7 +329,7 @@ impl Arguments {
         "--help" => task = Some(Task::Help { to_stderr: false }),
         "-server" => {}
         // IsModuleOption: the value may be the next word.
-        "--add-reads" | "--add-exports" | "--add-opens" | "--enable-native-access" => {
+        "--add-reads" | "--add-exports" | "--add-opens" | "--patch-module" | "--enable-native-access" => {
           let value = value("modules to be specified")?;
           arguments.add(&format!("{word}={value}"))?;
         }
@@ -373,6 +375,7 @@ impl Arguments {
                            ("--enable-native-access=", "enable.native.access")] {
       if let Some(value) = option.strip_prefix(prefix) { self.add_module_property(name, value); return Ok(()); }
     }
+    if let Some(value) = option.strip_prefix("--patch-module=") { return self.add_patch(value); }
     let heap_size = |text: &str, which: &str| parse_memory_size(text).filter(|&n| n > 0)
       .ok_or_else(|| Refusal::invalid(format!("Invalid {which} heap size: {option}")));
     match option {
@@ -403,6 +406,24 @@ impl Arguments {
     let prefix = format!("jdk.module.{name}.");
     let count = self.properties.iter().filter(|(k, _)| k.starts_with(&prefix)).count();
     self.properties.push((format!("{prefix}{count}"), value.to_owned()));
+  }
+
+  /// Arguments::process_patch_mod_option
+  fn add_patch(&mut self, value: &str) -> Result<(), Refusal> {
+    let Some((module, path)) = value.split_once('=') else {
+      return Err(Refusal { to_stdout: "Missing '=' in --patch-module specification".into(), to_stderr: JVM_ERROR.into() });
+    };
+    if module == "java.base" && self.patches.iter().any(|(m, _)| m == module) {
+      return Err(Refusal::initialization("Cannot specify java.base more than once to --patch-module"));
+    }
+    self.patches.push((module.to_owned(), path.to_owned()));
+    self.add_module_property("patch", value);
+    Ok(())
+  }
+
+  /// ClassLoader::_patch_mod_entries: where the classes of `module` are looked for first.
+  pub(crate) fn patches_of<'a>(&'a self, module: &'a str) -> impl Iterator<Item = &'a str> {
+    self.patches.iter().filter(move |(m, _)| m == module).flat_map(|(_, path)| path.split(':')).filter(|p| !p.is_empty())
   }
 
   fn set_mode(&mut self, mode: Mode) {
@@ -634,6 +655,13 @@ mod tests {
   fn modules_are_numbered() {
     let arguments = parse("--add-opens a/b=c --add-opens=d/e=f A").unwrap().0;
     assert_eq!(arguments.properties, [("jdk.module.addopens.0".into(), "a/b=c".into()), ("jdk.module.addopens.1".into(), "d/e=f".into())]);
+  }
+
+  #[test]
+  fn modules_are_patched() {
+    let arguments = parse("--patch-module java.base=a:b --patch-module=c=d A").unwrap().0;
+    assert_eq!(arguments.properties, [("jdk.module.patch.0".into(), "java.base=a:b".into()), ("jdk.module.patch.1".into(), "c=d".into())]);
+    assert_eq!(arguments.patches_of("java.base").collect::<Vec<_>>(), ["a", "b"]);
   }
 
   /// What java prints first.

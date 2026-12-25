@@ -160,14 +160,6 @@ impl ModuleManager {
     }
   }
 
-  pub(crate) fn get_by_name(&self, name: &str) -> Result<ModuleHandle> {
-    self.tables.read()
-      .modules
-      .get(name)
-      .map(ModuleHandle::of)
-      .ok_or_eyre(eyre!("module not found with name {}", name))
-  }
-
   /// Run `f` on the named module under the lock (addReads0/addExports0).
   pub(crate) fn with_module_mut<R>(&self, name: &str, f: impl FnOnce(&mut Module) -> R) -> Result<R> {
     let mut t = self.tables.write();
@@ -180,30 +172,12 @@ impl ModuleManager {
     for m in self.tables.write().modules.values_mut().filter(|m| is_boot_append(&m.name)) { m.obj_ref = module; }
   }
 
-  /// Of all modules, sorted.
-  pub(crate) fn names(&self) -> Vec<String> {
-    let mut names: Vec<_> = self.tables.read().modules.keys().cloned().collect();
-    names.sort();
-    names
-  }
-
   /// The class path at the end, in its order.
   pub(crate) fn get_all_locations(&self) -> Vec<String> {
     let t = self.tables.read();
     let mut modules: Vec<_> = t.modules.values().collect();
     modules.sort_by_key(|m| class_path_index(&m.name));
     modules.into_iter().map(|m| m.location.clone()).collect()
-  }
-
-  /// (module oop, location) for every registered module — for service registration
-  /// (register_module_services) which needs the oop (to update descriptor fields)
-  /// and the location (to parse `provides`). Avoids an oop-keyed lookup: the pair
-  /// comes straight from the name-keyed table.
-  pub(crate) fn all_ref_and_location(&self) -> Vec<(ju4, String)> {
-    self.tables.read().modules.values()
-      .filter(|m| m.obj_ref != 0)
-      .map(|m| (m.obj_ref, m.location.clone()))
-      .collect()
   }
 
   /// GC root collection: a mutable pointer to each module's `obj_ref` (its
@@ -335,7 +309,7 @@ mod tests {
       assert_eq!(t.rev_mapping.get("com/test").unwrap(), "test.mod");
     }
     // The module's oop is stored as its (rooted) obj_ref value.
-    assert_eq!(mm.get_by_name("test.mod").unwrap().get_obj_ref(), 42);
+    assert_eq!(mm.get_module_by_class("com/test/A").unwrap().get_obj_ref(), 42);
   }
 
   #[test]

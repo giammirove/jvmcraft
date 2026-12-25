@@ -245,8 +245,11 @@ impl ClassLoader {
             // JMODS subdir scan for not-yet-loaded modules (always directories).
             let mut parsed: Option<ClassFile> = None;
             if let Ok(module) = self.modulemanager.get_module_by_class(name) {
-                let loc = module.get_location().to_owned();
-                parsed = self.parse_class_at(&loc, name)?;
+                // ClassLoader::load_class: --patch-module comes first.
+                for location in crate::runtime::arguments::arguments().patches_of(module.get_name()).chain([module.get_location()]) {
+                    parsed = self.parse_class_at(location, name)?;
+                    if parsed.is_some() { break; }
+                }
             }
             if parsed.is_none() {
                 for loc in self.modulemanager.get_all_locations() {
