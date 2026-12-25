@@ -1,11 +1,22 @@
 name: Coverage
 
-# By hand: it runs all tests in a slow build, and downloads OpenJDK's, Mauve and Minecraft for them.
-on: workflow_dispatch
+# All tests again, in a slow build that notes which lines run. pages.yml publishes the report of main.
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   coverage:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
@@ -14,9 +25,17 @@ jobs:
         with:
           path: runtime
           key: jdk-${{ runner.os }}-${{ hashFiles('scripts/setup-jdk.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/jdk-tests
+            !target/jdk-tests/server-*.jar
+          key: jdk-tests-${{ hashFiles('scripts/setup-jdk-tests.sh') }}
       - run: scripts/setup-jdk.sh 25
-      - run: cargo install grcov
+      - run: cargo install --locked grcov
       - run: make coverage
+      - name: Summary
+        run: echo "Lines that the tests run - $(jq -r .message target/coverage/html/coverage.json)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: coverage

@@ -1,13 +1,18 @@
 name: Pages
 
-# The benchmark report as a website. Needs Settings > Pages > Source: GitHub Actions.
+# The benchmark report as a website, and the last coverage report of main in coverage/. Needs Settings > Pages > Source: GitHub Actions.
 on:
   push:
     branches: [main]
     paths: ["benchmarks/report/**", ".github/workflows/pages.yml"]
+  workflow_run:
+    workflows: [Coverage]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -16,17 +21,27 @@ concurrency: pages
 
 jobs:
   report:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: cp -r benchmarks/report site
+      - name: Coverage
+        run: |
+          run=$(gh run list --workflow coverage.yml --branch main --status success --limit 1 --json databaseId --jq '.[].databaseId')
+          if [ -n "$run" ]; then gh run download "$run" --name coverage --dir site/coverage; else echo "no report yet"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-pages-artifact@v3
         with:
           # A run that is started again still has the artifact of the first attempt.
           name: github-pages-${{ github.run_attempt }}
-          path: benchmarks/report
+          path: site
       - id: deploy
         uses: actions/deploy-pages@v4
         with:

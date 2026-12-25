@@ -2,8 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
+
+# Only the last push to a branch counts.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,7 +23,34 @@ jobs:
       - run: make lint
       - run: cargo check --no-default-features  # without the compilers, as on ARM
 
-  # What needs no tests of others: `make test` downloads OpenJDK's, Mauve and Minecraft.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: runtime
+          key: jdk-${{ runner.os }}-${{ hashFiles('scripts/setup-jdk.sh') }}
+      # OpenJDK's tests and Mauve. Minecraft comes from Mojang each time.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/jdk-tests
+            !target/jdk-tests/server-*.jar
+          key: jdk-tests-${{ hashFiles('scripts/setup-jdk-tests.sh') }}
+      - run: scripts/setup-jdk.sh 25
+      - run: make test JOBS=1  # one process for each of the test programs
+        env:
+          SHARD_TIMEOUT: 1800
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: /tmp/jctests/make
+
   check:
     runs-on: ubuntu-24.04
     steps:

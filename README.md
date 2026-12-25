@@ -1,6 +1,7 @@
 # JVMCraft
 
 [![CI](https://github.com/giammirove/jvmcraft/actions/workflows/ci.yml/badge.svg)](https://github.com/giammirove/jvmcraft/actions/workflows/ci.yml)
+[![Coverage](https://giammirove.github.io/jvmcraft/coverage/badges/flat.svg)](https://giammirove.github.io/jvmcraft/coverage/)
 
 A JVM in Rust whose only aim is to run **Minecraft**. Server and client of 26.4.1 work: you can
 create a world, join, dig and build. Other programs may run too, but what Minecraft doesn't need may be missing.
@@ -75,6 +76,8 @@ make test                     # downloads and compiles them the first time
 make test TEST=TestSlotLambda
 make check                    # slower checks, as the same output as HotSpot
 ```
+
+GitHub runs them at every push, and again to see [which lines they reach](https://giammirove.github.io/jvmcraft/coverage/).
 
 Many of them are the work of others. They aren't part of this repository: `make test` downloads them.
 
