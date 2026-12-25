@@ -315,7 +315,7 @@ impl Code {
       exception_table.push(excep);
     }
 
-    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp)?;
+    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp, Place::Code)?;
 
     index += attributes_size;
 
@@ -741,239 +741,49 @@ impl Exceptions {
   }
 }
 
+/// The types of the annotations (JVMS 4.7.16), which are what matters to the VM. Those after a damaged
+/// one are missing, as in ClassFileParser's parse_annotations: Java code complains about them.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub enum ElementValueEnum {
-  ConstValue {
-    const_value_index: u16,
-  },
-  EnumConstValue {
-    type_name_index: u16,
-    const_name_index: u16,
-  },
-  ClassInfo {
-    class_info_index: u16,
-  },
-  AnnotationValue(Annotation),
-  ArrayValue(Vec<ElementValue>),
-  NotRecognized,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ElementValue {
-  tag: ju1,
-  value: ElementValueEnum,
-}
-
-impl ElementValue {
-  fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(ElementValue, usize)> {
-    let tag = bytes[0];
-
-    let (value, bytes_read) = match tag {
-      b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' => {
-        let const_value_index = ju2_from_bytes(&bytes[1..3])?;
-
-        (ElementValueEnum::ConstValue { const_value_index }, 1 + 2)
-      }
-      b'e' => {
-        let type_name_index = ju2_from_bytes(&bytes[1..3])?;
-
-        let const_name_index = ju2_from_bytes(&bytes[3..5])?;
-
-        (
-          ElementValueEnum::EnumConstValue {
-            type_name_index,
-            const_name_index,
-          },
-          1 + 4,
-        )
-      }
-      b'c' => {
-        let class_info_index = ju2_from_bytes(&bytes[1..3])?;
-
-        (ElementValueEnum::ClassInfo { class_info_index }, 1 + 2)
-      }
-      b'@' => {
-        let (annotation, bytes_read) = Annotation::parse(&bytes[1..], cp)?;
-
-        (
-          ElementValueEnum::AnnotationValue(annotation),
-          1 + bytes_read,
-        )
-      }
-      b'[' => {
-        let num_values = ju2_from_bytes(&bytes[1..3])?;
-
-        let mut values: Vec<ElementValue> = vec![];
-
-        let mut index = 3;
-
-        for _ in 0..num_values {
-          let (element, bytes_read) = ElementValue::parse(&bytes[index..], cp)?;
-
-          index += bytes_read;
-
-          values.push(element);
-        }
-
-        (ElementValueEnum::ArrayValue(values), index)
-      }
-      _ => {
-        return Err(eyre!(
-          "tag not supported in element value: '{}'",
-          tag as char
-        ))
-      }
-    };
-
-    Ok((ElementValue { tag, value }, bytes_read))
-  }
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ElementValuePair {
-  element_name_index: ju2,
-  value: ElementValue,
-}
-
-impl ElementValuePair {
-  fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(ElementValuePair, usize)> {
-    let element_name_index = ju2_from_bytes(&bytes[0..2])?;
-
-    let (value, bytes_read) = ElementValue::parse(&bytes[2..], cp)?;
-
-    Ok((
-      ElementValuePair {
-        element_name_index,
-        value,
-      },
-      2 + bytes_read,
-    ))
-  }
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct Annotation {
-  annotation_type: String,
-  num_element_value_pairs: ju2,
-  element_value_pairs: Vec<ElementValuePair>,
-}
-
-impl Annotation {
-  fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Annotation, usize)> {
-    let type_index = ju2_from_bytes(&bytes[0..2])?;
-    let annotation_type = cp.resolve_name(type_index)?;
-
-    let num_element_value_pairs = ju2_from_bytes(&bytes[2..4])?;
-
-    let mut element_value_pairs: Vec<ElementValuePair> = vec![];
-
-    let mut index = 4;
-
-    for _ in 0..num_element_value_pairs {
-      let (element, bytes_read) = ElementValuePair::parse(&bytes[index..], cp)?;
-
-      index += bytes_read;
-
-      element_value_pairs.push(element);
-    }
-
-    Ok((
-      Annotation {
-        annotation_type,
-        num_element_value_pairs,
-        element_value_pairs,
-      },
-      index,
-    ))
-  }
-
-  pub(crate) fn get_annotation_type(&self) -> &str {
-    &self.annotation_type
-  }
-}
-
-// https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.16
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct RuntimeVisibleAnnotations {
-  num_annotations: ju2,
-  annotations: Vec<Annotation>,
+  types: Box<[Arc<str>]>,
 }
 
 impl RuntimeVisibleAnnotations {
-  fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(RuntimeVisibleAnnotations, usize)> {
-    let num_annotations = ju2_from_bytes(&bytes[0..2])?;
-
-    let mut annotations: Vec<Annotation> = vec![];
-
-    let mut index = 2;
-
-    for _ in 0..num_annotations {
-      let (annotation, bytes_read) = Annotation::parse(&bytes[index..], cp)?;
-
-      index += bytes_read;
-
-      annotations.push(annotation);
+  fn parse(bytes: &[u8], cp: &ConstantPool) -> Self {
+    let mut types = vec![];
+    let mut rest = bytes;
+    for _ in 0..take_u2(&mut rest).unwrap_or(0) {
+      let Some(name) = rest.first_chunk().and_then(|index| cp.name_at(ju2::from_be_bytes(*index)).ok()) else { break };
+      types.push(super::symbols::intern(name));
+      if skip_annotation(&mut rest).is_none() { break; }
     }
-
-    Ok((
-      RuntimeVisibleAnnotations {
-        num_annotations,
-        annotations,
-      },
-      index,
-    ))
+    RuntimeVisibleAnnotations { types: types.into() }
   }
 
-  pub(crate) fn has_polymorphic_signature(&self) -> bool {
-    for ann in &self.annotations {
-      if ann.get_annotation_type() == "Ljava/lang/invoke/MethodHandle$PolymorphicSignature;" {
-        return true;
-      }
-    }
-    false
-  }
+  pub(crate) fn has_polymorphic_signature(&self) -> bool { self.has_annotation("Ljava/lang/invoke/MethodHandle$PolymorphicSignature;") }
 
-  pub(crate) fn has_annotation(&self, descriptor: &str) -> bool {
-    self.annotations.iter().any(|a| a.get_annotation_type() == descriptor)
-  }
+  pub(crate) fn has_annotation(&self, descriptor: &str) -> bool { self.types.iter().any(|ty| **ty == *descriptor) }
 }
 
-// https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html#jvms-4.7.17
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct RuntimeInvisibleAnnotations {
-  num_annotations: ju2,
-  annotations: Vec<Annotation>,
+fn take_u2(bytes: &mut &[u8]) -> Option<ju2> { bytes.split_off(..2).map(|b| ju2::from_be_bytes([b[0], b[1]])) }
+
+/// None: the bytes end before the annotation does, or have an unknown tag.
+fn skip_annotation(bytes: &mut &[u8]) -> Option<()> {
+  let _type = take_u2(bytes)?;
+  for _ in 0..take_u2(bytes)? {
+    let _member = take_u2(bytes)?;
+    skip_annotation_value(bytes)?;
+  }
+  Some(())
 }
 
-impl RuntimeInvisibleAnnotations {
-  fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(RuntimeInvisibleAnnotations, usize)> {
-    let num_annotations = ju2_from_bytes(&bytes[0..2])?;
-
-    let mut annotations: Vec<Annotation> = vec![];
-
-    let mut index = 2;
-
-    for _ in 0..num_annotations {
-      let (annotation, bytes_read) = Annotation::parse(&bytes[index..], cp)?;
-
-      index += bytes_read;
-
-      annotations.push(annotation);
-    }
-
-    Ok((
-      RuntimeInvisibleAnnotations {
-        num_annotations,
-        annotations,
-      },
-      index,
-    ))
+fn skip_annotation_value(bytes: &mut &[u8]) -> Option<()> {
+  match *bytes.split_off_first()? {
+    b'B' | b'C' | b'I' | b'S' | b'Z' | b'D' | b'F' | b'J' | b'c' | b's' => bytes.split_off(..2).map(|_| ()),
+    b'e' => bytes.split_off(..4).map(|_| ()),
+    b'[' => (0..take_u2(bytes)?).try_for_each(|_| skip_annotation_value(bytes)),
+    b'@' => skip_annotation(bytes),
+    _ => None,
   }
 }
 
@@ -1450,7 +1260,7 @@ impl RecordComponent {
 
     let descriptor_index = ju2_from_bytes(&bytes[2..4])?;
 
-    let (attributes, attributes_size) = Attributes::parse(&bytes[4..], cp)?;
+    let (attributes, attributes_size) = Attributes::parse(&bytes[4..], cp, Place::RecordComponent)?;
 
     let index = 4 + attributes_size;
 
@@ -1531,11 +1341,6 @@ pub enum AttributeInfoInfoEnum {
   Deprecated,
   Ignored,
   RuntimeVisibleAnnotations(RuntimeVisibleAnnotations),
-  RuntimeInvisibleAnnotations(RuntimeInvisibleAnnotations),
-  RuntimeVisibleParameterAnnotations,
-  RuntimeInvisibleParameterAnnotations,
-  RuntimeVisibleTypeAnnotations,
-  RuntimeInvisibleTypeAnnotations,
   AnnotationDefault,
   MethodParameters(MethodParameters),
   Module,
@@ -1550,7 +1355,7 @@ pub struct AttributeInfo {
 }
 
 impl AttributeInfo {
-  pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(AttributeInfo, usize)> {
+  fn parse(bytes: &[u8], cp: &ConstantPool, place: Place) -> Result<(AttributeInfo, usize)> {
     let mut index = 0;
 
     let attribute_name_index: ju2 = ju2_from_bytes(get_slice_arr(bytes, index, 2))?;
@@ -1567,6 +1372,7 @@ impl AttributeInfo {
 
     //debug!("{:?}", attribute_name);
     let (info, bytes_read) = match attribute_name {
+      _ if !place.has(attribute_name, cp.major_version) => (AttributeInfoInfoEnum::Ignored, attribute_length as usize),
       "Code" => {
         let (code, bytes_read) = Code::parse(info_slice, cp)?;
 
@@ -1614,20 +1420,8 @@ impl AttributeInfo {
         (AttributeInfoInfoEnum::Exceptions(exceptions), bytes_read)
       }
       "RuntimeVisibleAnnotations" => {
-        let (annotations, bytes_read) = RuntimeVisibleAnnotations::parse(info_slice, cp)?;
-
-        (
-          AttributeInfoInfoEnum::RuntimeVisibleAnnotations(annotations),
-          bytes_read,
-        )
-      }
-      "RuntimeInvisibleAnnotations" => {
-        let (annotations, bytes_read) = RuntimeInvisibleAnnotations::parse(info_slice, cp)?;
-
-        (
-          AttributeInfoInfoEnum::RuntimeInvisibleAnnotations(annotations),
-          bytes_read,
-        )
+        let annotations = &info_slice[..attribute_length as usize];
+        (AttributeInfoInfoEnum::RuntimeVisibleAnnotations(RuntimeVisibleAnnotations::parse(annotations, cp)), annotations.len())
       }
       "StackMapTable" => {
         let length = attribute_length as usize;
@@ -1672,14 +1466,14 @@ impl AttributeInfo {
       _ => (AttributeInfoInfoEnum::Ignored, attribute_length as usize),
     };
 
-    //debug!("    Attribute: {:?}", attribute_name);
-    assert_eq!(attribute_length as usize, bytes_read);
+    // Only InnerClasses in old class files may have another length than it says.
+    debug_assert!(attribute_length as usize == bytes_read || attribute_name == "InnerClasses" && cp.major_version < 49);
 
     let attr = AttributeInfo {
       info,
     };
 
-    Ok((attr, 2 + 4 + bytes_read))
+    Ok((attr, 2 + 4 + attribute_length as usize))
   }
 
   pub fn get_info(&self) -> &AttributeInfoInfoEnum {
@@ -1695,6 +1489,32 @@ impl AttributeInfo {
     AttributeInfo {
       info: AttributeInfoInfoEnum::Code(Box::new(code)),
     }
+  }
+}
+
+/// What has the attributes.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Place { Class, Field, Method, Code, RecordComponent }
+
+impl Place {
+  /// Whether ClassFileParser reads the attribute here, in a class file of this version. It skips others.
+  fn has(self, attribute: &str, major_version: ju2) -> bool {
+    let (is_here, since) = match attribute {
+      "SourceFile" | "InnerClasses" => (self == Place::Class, 0),
+      "EnclosingMethod" => (self == Place::Class, 49),
+      "BootstrapMethods" => (self == Place::Class, 51),
+      "NestHost" | "NestMembers" => (self == Place::Class, 55),
+      "Record" => (self == Place::Class, 60),
+      "PermittedSubclasses" => (self == Place::Class, 61),
+      "ConstantValue" => (self == Place::Field, 0),
+      "Code" | "Exceptions" | "MethodParameters" => (self == Place::Method, 0),
+      "LineNumberTable" => (self == Place::Code, 0),
+      "StackMapTable" => (self == Place::Code, 50),
+      "RuntimeVisibleParameterAnnotations" | "AnnotationDefault" => (self == Place::Method, 49),
+      "Signature" | "RuntimeVisibleAnnotations" | "RuntimeVisibleTypeAnnotations" => (self != Place::Code, 49),
+      _ => (true, 0),
+    };
+    is_here && major_version >= since
   }
 }
 
@@ -1721,7 +1541,7 @@ impl Attributes {
     Attributes { attributes: attributes.into(), raw: None }
   }
 
-  pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Attributes, usize)> {
+  pub(crate) fn parse(bytes: &[u8], cp: &ConstantPool, place: Place) -> Result<(Attributes, usize)> {
     let mut attributes: Vec<AttributeInfo> = vec![];
     let mut raw: Option<Box<RawAnnotations>> = None;
 
@@ -1734,10 +1554,11 @@ impl Attributes {
     for _ in 0..attributes_count {
       let slice = &bytes[index..];
 
-      let (attribute, size) = AttributeInfo::parse(slice, cp)?;
+      let (attribute, size) = AttributeInfo::parse(slice, cp, place)?;
 
       let content = || Some(slice[6..size].into());
       match cp.name_at(ju2_from_bytes(&slice[0..2])?)? {
+        name if !place.has(name, cp.major_version) => {}
         "RuntimeVisibleAnnotations" => raw.get_or_insert_default().annotations = content(),
         "RuntimeVisibleParameterAnnotations" => raw.get_or_insert_default().parameter_annotations = content(),
         "RuntimeVisibleTypeAnnotations" => raw.get_or_insert_default().type_annotations = content(),
@@ -1792,6 +1613,10 @@ impl Attributes {
       }
     }
     None
+  }
+
+  pub(crate) fn remove_inner_classes(&mut self) {
+    for attribute in &mut self.attributes { if matches!(attribute.info, AttributeInfoInfoEnum::InnerClasses(_)) { attribute.info = AttributeInfoInfoEnum::Ignored; } }
   }
 
   pub fn get_inner_classes(&self) -> Option<&InnerClasses> {

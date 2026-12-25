@@ -98,7 +98,7 @@ impl MethodInfo {
 
     index += 2;
 
-    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp)?;
+    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp, super::attributes::Place::Method)?;
 
     // native methods dont have code attribute but they still have a method body
     let (has_code, code_index) = 'found: {

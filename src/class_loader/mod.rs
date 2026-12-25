@@ -4,6 +4,7 @@ pub mod class_space;
 pub mod constant_pool;
 pub(crate) mod dictionary;
 pub mod fields;
+pub(crate) mod format_check;
 pub mod interfaces;
 pub mod lambda_form_compiler;
 pub mod loader;

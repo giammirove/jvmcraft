@@ -8,10 +8,26 @@ use crate::{
   },
   utils::dotclass_to_class,
 };
+use crate::class_loader::format_check::{Definer, Origin};
 use crate::class_loader::class_space::ClassBox;
 use crate::class_loader::dictionary::namesake;
 use crate::class_loader::loader::log_class_load;
 use color_eyre::eyre::{eyre, Result};
+
+/// Defines a class of `loader`.
+struct LoaderDefiner<'a> { thread: &'a mut JavaThread, loader: GcRoot }
+
+impl Definer for LoaderDefiner<'_> {
+  fn is_identifier(&mut self, code: u32, is_first: bool) -> bool {
+    let method = if is_first { "isJavaIdentifierStart" } else { "isJavaIdentifierPart" };
+    let answer = self.thread.call_and_resolve_method("java/lang/Character", method, "(I)Z", &[types::Slot::int(code as i32)]);
+    self.thread.pending_exception.take().is_none() && answer.is_ok_and(|answer| answer.as_int() != 0)
+  }
+
+  fn load_interface(&mut self, class: &str, interface: &str) -> Result<()> {
+    self.thread.resolve_interface(class, interface, &self.loader)
+  }
+}
 
 impl JavaThread {
   /// Link-time native lookup (HotSpot NativeLookup): selects the handler
@@ -153,13 +169,13 @@ impl JavaThread {
 
     let name = dotclass_to_class(&vm!(self, heap).get_string(name_ref)?);
 
-    let byte_array = vm!(self, heap).get_array_view(_byte_array_ref)?;
-    let data = byte_array.bytes();
+    let data = vm!(self, heap).get_array_view(_byte_array_ref)?.bytes()[off..off + len].to_vec();
 
-    let mut new_class_file = ClassBox::new(ClassFile::parse_from_bytes(&data[off..(off + len)], Some(&name))?)?;
-
-    let (lookup, data) = (self.gc_root(lookup_ref), self.gc_root(class_data));
-    let class_loader_slot = self.link_to_loader(&mut new_class_file, types::Slot::obj_ref(loader))?;
+    const HIDDEN_CLASS: i32 = 0x2;
+    let (lookup, class_data, loader) = (self.gc_root(lookup_ref), self.gc_root(class_data), self.gc_root(loader));
+    let mut new_class_file = ClassBox::new(self.parse_class(&data, Some(&name), loader.get(), flags & HIDDEN_CLASS != 0)?)?;
+    let data = class_data;
+    let class_loader_slot = self.link_to_loader(&mut new_class_file, types::Slot::obj_ref(loader.get()))?;
     let (lookup_ref, class_data) = (lookup.get(), types::Slot::obj_ref(data.get()));
 
     // HIDDEN_CLASS (MethodHandleNatives / Lookup.ClassOption = 0x2): HotSpot
@@ -169,7 +185,6 @@ impl JavaThread {
     // under the bare name, so later same-named hidden classes' self-references
     // (this_class) resolved to that first class — JDK 25 StringConcatFactory
     // then ran another concat shape's helpers with mismatched arguments.
-    const HIDDEN_CLASS: i32 = 0x2;
     let name = if (flags & HIDDEN_CLASS) != 0 {
       let name = new_class_file.unique_name(&name);
       new_class_file.set_hidden_name(name.clone())?;
@@ -238,8 +253,8 @@ impl JavaThread {
     let address = vm!(self, heap).get_obj_view(buffer)?.get_field("address")?.as_long() as usize;
     let name = self.expected_name(args.params[1].as_ref())?;
     // SAFETY: the memory of the buffer, which the caller keeps.
-    let class_file = ClassFile::parse_from_bytes(unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) }, name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[5].as_ref(), args.params[6].as_ref())
+    let bytes = unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) };
+    self.define_class(args.params[0], name.as_deref(), bytes, args.params[5].as_ref(), args.params[6].as_ref())
   }
 
   // HotSpot: ClassLoader.c Java_java_lang_ClassLoader_defineClass1
@@ -249,13 +264,20 @@ impl JavaThread {
     let bytes = self.non_null_ref(args.params[2].as_ref())?;
     let (off, len) = (args.params[3].as_int() as usize, args.params[4].as_int() as usize);
     let name = self.expected_name(args.params[1].as_ref())?;
-    let class_file = ClassFile::parse_from_bytes(&vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len], name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[5].as_ref(), args.params[6].as_ref())
+    let bytes = vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len].to_vec();
+    self.define_class(args.params[0], name.as_deref(), &bytes, args.params[5].as_ref(), args.params[6].as_ref())
+  }
+
+  /// ClassFileParser, for a class of `loader`.
+  fn parse_class(&mut self, bytes: &[u8], name: Option<&str>, loader: ju4, is_hidden: bool) -> Result<ClassFile> {
+    let loader = self.gc_root(loader);
+    let needs_verify = loader.get() != 0;
+    ClassFile::parse_checked(bytes, Origin { name, is_hidden, needs_verify, definer: &mut LoaderDefiner { thread: self, loader } })
   }
 
   /// jvm_define_class_common and SystemDictionary::resolve_class_from_stream. `name`: what the
   /// caller expects, if not null. `source`: a string for the log, or null.
-  fn define_class(&mut self, loader: types::Slot, name: ju4, class_file: ClassFile, protection_domain: ju4, source: ju4) -> Result<types::Slot> {
+  fn define_class(&mut self, loader: types::Slot, name: Option<&str>, bytes: &[u8], protection_domain: ju4, source: ju4) -> Result<types::Slot> {
     use crate::runtime::unified_logging::{is_enabled, Level, CLASS_LOAD};
     let source = match source {
       _ if !is_enabled(Level::Info, CLASS_LOAD) => String::new(),
@@ -263,16 +285,10 @@ impl JavaThread {
       0 => String::new(),
       source => vm!(self, heap).get_string(source)?,
     };
-    let protection_domain = self.gc_root(protection_domain);
-    let mut class_file = ClassBox::new(class_file)?;
+    let (protection_domain, loader) = (self.gc_root(protection_domain), self.gc_root(loader.as_ref()));
+    let mut class_file = ClassBox::new(self.parse_class(bytes, name, loader.get(), false)?)?;
     let name_of_file = class_file.get_name().to_owned();
-    if name != 0 {
-      let name = dotclass_to_class(&vm!(self, heap).get_string(name)?);
-      if name != name_of_file {
-        return Err(self.alloc_exception_msg("java/lang/NoClassDefFoundError", &format!("{name} (wrong name: {name_of_file})")).into());
-      }
-    }
-    let loader = self.link_to_loader(&mut class_file, loader)?;
+    let loader = self.link_to_loader(&mut class_file, types::Slot::obj_ref(loader.get()))?;
     let dictionary = class_file.constant_pool.dictionary;
 
     // SystemDictionary::check_constraints

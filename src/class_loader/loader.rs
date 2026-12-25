@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use super::format_check::{Definer, Origin};
 use fxhash::{FxBuildHasher, FxHashMap as HashMap};
 use std::sync::Arc;
 
@@ -97,6 +98,14 @@ pub struct ClassLoader {
     load_lock: crate::runtime::sync::ReentrantMutex,
 }
 
+/// The names in classes of the boot loader aren't checked, and it loads their supertypes later.
+struct BootDefiner;
+
+impl Definer for BootDefiner {
+    fn is_identifier(&mut self, _: u32, _: bool) -> bool { true }
+    fn load_interface(&mut self, _: &str, _: &str) -> Result<()> { Ok(()) }
+}
+
 /// The first vtable slot of a name and descriptor, by the addresses of the interned strings.
 type VTableSlots = HashMap<(usize, usize), usize>;
 fn slot_key(name: &Arc<str>, desc: &Arc<str>) -> (usize, usize) { (name.as_ptr() as usize, desc.as_ptr() as usize) }
@@ -160,24 +169,24 @@ impl ClassLoader {
         location.ends_with(".jar")
     }
 
-    /// Parse `<location>/<name>.class` from either a directory (filesystem) or a
-    /// jar entry, whichever the location denotes. Returns None if not present in
-    /// that location so the caller can try the next one.
-    fn parse_class_at(&self, location: &str, name: &str) -> Result<Option<ClassFile>> {
+    /// `<location>/<name>.class`, from a directory or a jar. None: there is no such class.
+    fn read_class_at(&self, location: &str, name: &str) -> Result<Option<Vec<u8>>> {
         if Self::location_is_jar(location) {
-            let z = self.jar(location)?;
-            let entry = format!("{}.class", name);
-            let Some(entry) = z.runtime_entry(&entry) else { return Ok(None) };
-            let bytes = z.read(entry)?;
-            Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes, Some(name))?))
-        } else {
-            use std::io::ErrorKind;
-            match std::fs::read(format!("{}/{}.class", location, name)) {
-                Ok(bytes) => Ok(Some(class_file::ClassFile::parse_from_bytes(&bytes, Some(name))?)),
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-                Err(e) => Err(e.into()),
-            }
+            let jar = self.jar(location)?;
+            return jar.runtime_entry(&format!("{name}.class")).map(|entry| jar.read(entry)).transpose();
         }
+        use std::io::ErrorKind;
+        match std::fs::read(format!("{location}/{name}.class")) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A class that isn't the JDK's, for the boot loader.
+    fn parse_appended_class(&self, location: &str, name: &str) -> Result<Option<ClassFile>> {
+        let Some(bytes) = self.read_class_at(location, name)? else { return Ok(None) };
+        ClassFile::parse_checked(&bytes, Origin { name: Some(name), is_hidden: false, needs_verify: false, definer: &mut BootDefiner }).map(Some)
     }
 
     /// SystemDictionary::define_instance_class: other threads find the class from now on,
@@ -299,13 +308,15 @@ impl ClassLoader {
         };
         if let Some(module) = module {
             for patch in arguments().patches_of(module) {
-                if let Some(class) = self.parse_class_at(patch, name)? { return Ok(Some((class, patch.to_owned()))); }
+                if let Some(class) = self.parse_appended_class(patch, name)? { return Ok(Some((class, patch.to_owned()))); }
             }
-            if let Some(class) = self.parse_class_at(&format!("{}/{module}", modules()), name)? { return Ok(Some((class, format!("jrt:/{module}")))); }
+            if let Some(bytes) = self.read_class_at(&format!("{}/{module}", modules()), name)? {
+                return Ok(Some((ClassFile::parse_from_bytes(&bytes, Some(name))?, format!("jrt:/{module}"))));
+            }
         }
         // -Xbootclasspath/a
         for location in &self.boot_append {
-            if let Some(class) = self.parse_class_at(location, name)? {
+            if let Some(class) = self.parse_appended_class(location, name)? {
                 if let Some(package) = package_of(name) { self.append_locations.entry(package.to_owned()).or_insert_with(|| location.clone()); }
                 return Ok(Some((class, location.clone())));
             }

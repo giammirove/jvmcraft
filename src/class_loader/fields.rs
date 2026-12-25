@@ -45,7 +45,7 @@ impl FieldInfo {
 
     index += 2;
 
-    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp)?;
+    let (attributes, attributes_size) = Attributes::parse(&bytes[index..], cp, super::attributes::Place::Field)?;
 
     index += attributes_size;
 

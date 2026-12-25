@@ -331,7 +331,7 @@ pub(crate) fn decode_modified_utf8_u16(bytes: &[u8]) -> Vec<u16> {
   chars
 }
 
-fn decode_modified_utf8(bytes: &[u8]) -> String {
+pub(crate) fn decode_modified_utf8(bytes: &[u8]) -> String {
   String::from_utf16_lossy(&decode_modified_utf8_u16(bytes))
 }
 
@@ -615,6 +615,8 @@ pub struct ConstantPool {
   /// By index: the bits of a number, or what the class file has.
   pub(crate) values: Vec<ju8>,
   text: Text,
+  /// Of the class file
+  pub(crate) major_version: ju2,
   /// Of the loader that has defined the class. None: it isn't defined yet.
   pub(crate) dictionary: Option<&'static Dictionary>,
   /// A bit for each entry whose class is loaded, see `klass_at`.
@@ -697,7 +699,7 @@ impl ConstantPool {
 
   pub(crate) fn empty() -> ConstantPool {
     // There is no entry 0.
-    ConstantPool { tags: vec![0], values: vec![0], text: Text::default(), dictionary: None, resolved_classes: OnceLock::new(), linked_members: OnceLock::new() }
+    ConstantPool { tags: vec![0], values: vec![0], text: Text::default(), major_version: 0, dictionary: None, resolved_classes: OnceLock::new(), linked_members: OnceLock::new() }
   }
 
   fn push_entry(&mut self, info: CpInfoInfoEnum) -> ju2 {

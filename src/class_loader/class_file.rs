@@ -955,6 +955,16 @@ impl ClassFile {
   }
 
   /// ClassFileParser::parse_stream. `name`: of the class that is asked for, if there is one.
+  /// A class file that anyone can have written.
+  pub(crate) fn parse_checked(data: &[u8], origin: super::format_check::Origin) -> Result<Self> {
+    let name = origin.name;
+    let findings = super::format_check::check(data, origin)?;
+    let mut class = Self::parse_from_bytes(data, name)?;
+    if findings.has_circular_inner_classes { class.attributes.remove_inner_classes(); }
+    Ok(class)
+  }
+
+  /// One of the JDK's modules, or that is checked.
   pub(crate) fn parse_from_bytes(data: &[u8], name: Option<&str>) -> Result<Self> {
     let name = name.unwrap_or("<Unknown>");
     if data.len() < 10 { return Err(format_error("Truncated class file")); }
@@ -974,7 +984,8 @@ impl ClassFile {
 
     check_version(name, major_version, minor_version)?;
 
-    let (constant_pool, bytes_read) = constant_pool::ConstantPool::parse(&data[index..])?;
+    let (mut constant_pool, bytes_read) = constant_pool::ConstantPool::parse(&data[index..])?;
+    constant_pool.major_version = major_version;
 
     index += bytes_read;
 
@@ -1002,7 +1013,7 @@ impl ClassFile {
 
     index += bytes_read;
 
-    let (attributes, _) = attributes::Attributes::parse(&data[index..], &constant_pool)?;
+    let (attributes, _) = attributes::Attributes::parse(&data[index..], &constant_pool, attributes::Place::Class)?;
 
     // Pre-allocate with extra capacity for synthetic fields (injected by VM)
     let static_count = fields.get_fields().iter().filter(|f| f.is_static()).count();
@@ -1898,7 +1909,7 @@ pub(crate) fn format_error(message: impl Into<String>) -> color_eyre::Report {
 }
 
 /// ClassFileParser::verify_class_version
-fn check_version(name: &str, major: ju2, minor: ju2) -> Result<()> {
+pub(super) fn check_version(name: &str, major: ju2, minor: ju2) -> Result<()> {
   const MIN_SUPPORTED: ju2 = 45;
   const JAVA_12: ju2 = 56;
   const PREVIEW: ju2 = 65535;

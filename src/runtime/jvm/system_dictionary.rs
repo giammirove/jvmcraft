@@ -295,13 +295,20 @@ impl JavaThread {
         Ok(())
     }
 
+    /// ClassFileParser::parse_interfaces, for one that the class file of `class` names.
+    pub(crate) fn resolve_interface(&mut self, class: &str, interface: &str, loader: &GcRoot) -> Result<()> {
+        let dictionary = self.dictionary_of(loader.get())?;
+        self.loading_supers.push((dictionary, class.to_owned()));
+        let resolved = self.resolve_or_fail(loader.get(), interface).and_then(|interface| self.check_is_interface(class, &interface));
+        self.loading_supers.pop();
+        resolved
+    }
+
     fn resolve_super_names(&mut self, class: &ClassFile, loader: &GcRoot) -> Result<(String, Vec<String>)> {
-        // ClassFileParser::parse_interfaces comes before post_process_parsed_stream.
+        // `resolve_interface` has loaded them.
         let mut interfaces = vec![];
         for name in class.get_interfaces_arc().iter() {
-            let interface = self.resolve_or_fail(loader.get(), name)?;
-            self.check_is_interface(class, &interface)?;
-            interfaces.push(interface);
+            interfaces.push(self.resolve_or_fail(loader.get(), name)?);
         }
         let mut superclass = class.get_parent_name().to_owned();
         if class.has_parent() { superclass = self.resolve_or_fail(loader.get(), &superclass)?; }

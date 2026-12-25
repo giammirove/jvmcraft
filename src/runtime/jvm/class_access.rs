@@ -131,12 +131,12 @@ impl JavaThread {
     }
 
     /// What ClassFileParser::parse_interfaces checks of each interface.
-    pub(super) fn check_is_interface(&mut self, class: &ClassFile, interface: &str) -> Result<()> {
+    pub(super) fn check_is_interface(&mut self, class: &str, interface: &str) -> Result<()> {
         let Some(interface) = vm!(self, class_loader).find_loaded_class(interface) else { return Ok(()) };
         if interface.is_interface() { return Ok(()); }
         let loader = self.loader_of(interface)?;
         let message = format!("class {} can not implement {}, because it is not an interface ({})",
-            class.external_name(), interface.external_name(), self.class_in_module_of_loader(interface, loader, "is", false)?);
+            class_to_dotclass(class), interface.external_name(), self.class_in_module_of_loader(interface, loader, "is", false)?);
         Err(self.alloc_exception_msg(INCOMPATIBLE, &message).into())
     }
 
