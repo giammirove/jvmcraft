@@ -20,6 +20,7 @@ impl Bits {
     pub(crate) fn is_empty(&self) -> bool { self.0.iter().all(|&w| w == 0) }
     pub(crate) fn clear(&mut self) { self.0.fill(0); }
     /// The members of `other` instead of its own.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn assign(&mut self, other: &Bits) { self.0.copy_from_slice(&other.0); }
     /// Whether that added anything.
     pub(crate) fn union(&mut self, other: &Bits) -> bool {
@@ -39,6 +40,7 @@ impl Bits {
         }
         removed != 0
     }
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn subtract(&mut self, other: &Bits) {
         for (a, &b) in self.0.iter_mut().zip(&other.0) { *a &= !b; }
     }

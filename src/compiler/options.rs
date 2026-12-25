@@ -22,8 +22,11 @@ pub(crate) struct Options {
     pub(crate) print: bool,
     pub(crate) print_inlining: bool,
     pub(crate) print_eliminate_allocations: bool,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) print_lir: bool,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) print_assembly: bool,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) perf_map: bool,
 }
 

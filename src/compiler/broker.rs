@@ -97,6 +97,7 @@ impl CompileBroker {
     }
 
     pub(crate) fn find_nmethod(&self, pc: usize) -> Option<&Nmethod> { self.0.cache.find(pc) }
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn code_cache(&self) -> &CodeCache { &self.0.cache }
     pub(crate) fn dependents(&self) -> &Dependents { &self.0.dependents }
     pub(crate) fn adapters(&self) -> &AdapterLibrary { &self.0.adapters }

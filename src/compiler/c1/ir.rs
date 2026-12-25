@@ -57,6 +57,7 @@ impl Const {
         match self { Const::Int(v) => Some(v as i64), Const::Long(v) => Some(v), Const::Null => Some(0), _ => None }
     }
     /// For an instruction to hold, sign-extended if it is a long.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn as_immediate(self) -> Option<i32> { self.as_integer().and_then(|v| i32::try_from(v).ok()) }
 }
 

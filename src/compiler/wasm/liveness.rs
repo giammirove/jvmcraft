@@ -34,6 +34,9 @@ pub(crate) trait Method {
     fn can_collect(&self, instr: usize) -> bool;
     /// Whether a method is called each time.
     fn calls_method(&self, instr: usize) -> bool;
+    /// Whether the instruction before it, a call, sets its value. What the interpreter would need of that
+    /// call is read later than that.
+    fn is_set_by_call(&self, _instr: usize) -> bool { false }
 }
 
 /// During which a collection can happen, and the method goes on afterwards.
@@ -95,7 +98,7 @@ impl Liveness {
             for phi in m.phis(b) { mark(phi, at); }
             for i in m.instrs(b) {
                 at += 2;
-                mark(i, at);
+                mark(i, if m.is_set_by_call(i) { at - 2 } else { at });
                 for u in m.operands(i).into_iter().chain(m.state(i)) { mark(u, at + 1); }
             }
             at += 2;

@@ -1744,12 +1744,7 @@ impl JVM {
     /// without it.
     #[cfg(jit)]
     pub(crate) fn start_compiler(&mut self) -> Result<()> {
-        #[cfg(target_arch = "x86_64")]
-        let optimizing = crate::compiler::c2::C2;
-        // Nothing is compiled at its level there.
-        #[cfg(target_family = "wasm")]
-        let optimizing = crate::compiler::c1::C1;
-        self.start_compilers([Box::new(crate::compiler::c1::C1), Box::new(optimizing)])
+        self.start_compilers([Box::new(crate::compiler::c1::C1), Box::new(crate::compiler::c2::C2)])
     }
     #[cfg(jit)]
     pub(crate) fn start_compilers(&mut self, compilers: [Box<dyn crate::compiler::Compiler>; 2]) -> Result<()> {

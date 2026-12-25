@@ -159,6 +159,7 @@ pub(super) enum Inst {
     ConvertVector { from: Kind, to: Kind, signed: bool },
     /// vzeroupper: the instructions for single floating-point values are slow while there is
     /// something in the upper halves of the registers.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     ZeroUpper,
 
     Load(Cell, Address),
@@ -170,6 +171,7 @@ pub(super) enum Inst {
     IsInstance(Option<*const ClassFile>),
     MemBar(Bar),
     /// The nth word of the arguments on the stack, for the call behind it.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     StoreArgument(usize),
     Call(Callee),
     /// What the call before has left in the register for its result.
@@ -193,6 +195,7 @@ pub(super) enum Inst {
 
 impl Inst {
     /// What reads or writes an object first of all.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(super) fn is_access(self) -> bool { matches!(self, Inst::Load(..) | Inst::Store(..) | Inst::WithMemory(..) | Inst::IsInstance(_)) }
     pub(super) fn is_end(self) -> bool { matches!(self, Inst::Branch(..) | Inst::NullCheck { .. } | Inst::Jump | Inst::Return | Inst::Trap(_) | Inst::Catch { .. }) }
     /// What stays where it is among its like.
@@ -332,6 +335,7 @@ pub(super) struct Scope {
 pub(super) enum Operand {
     Value(V),
     /// The nth word of the spill area.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     Slot(u32),
 }
 

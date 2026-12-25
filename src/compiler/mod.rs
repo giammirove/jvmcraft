@@ -1,7 +1,5 @@
 //! Compilers and what they share.
 
-#![cfg_attr(target_family = "wasm", allow(dead_code))]
-
 pub(crate) mod asm;
 pub(crate) mod bit_set;
 pub(crate) mod broker;

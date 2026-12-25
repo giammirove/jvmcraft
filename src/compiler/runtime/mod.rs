@@ -28,6 +28,7 @@ pub(crate) struct Environment {
     /// Allocate in the TLAB without a call (HotSpot's UseFastNewInstance and
     /// others). Off for -XX:+ScavengeCompiledALot, so that every allocation can collect.
     pub(crate) fast_allocation: bool,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     stubs: stubs::Stubs,
 }
 

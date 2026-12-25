@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 /// What calls to the methods with a signature need (AdapterHandlerEntry).
 pub(crate) struct AdapterEntry {
     pub(super) signature: Signature,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(super) machine: Adapter,
 }
 

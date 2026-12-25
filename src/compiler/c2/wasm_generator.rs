@@ -101,6 +101,7 @@ impl liveness::Method for Numbered<'_> {
     }
     fn can_collect(&self, instr: usize) -> bool { let m = self.machine(instr); m.has_debug_info() }
     fn calls_method(&self, instr: usize) -> bool { matches!(self.machine(instr).inst, Inst::Call(Callee::Java(_))) }
+    fn is_set_by_call(&self, instr: usize) -> bool { matches!(self.machine(instr).inst, Inst::CallResult(_)) }
 }
 
 /// An address outside of the heap has 64 bits here, as in the graph.
@@ -798,15 +799,11 @@ impl<'a> C2Generator<'a> {
             g.c.f.i32(array_base_offset(scale as usize) as i32);
             g.c.f.op(Op::I32Add);
         };
-        if cell == Cell::Narrow {
-            element(self, args[0], args[1]);
-            element(self, args[2], args[3]);
-            self.get_as(args[4], ValType::I32);
-            return self.c.call_rust(copy_references as usize, &[ValType::I32; 3], None);
-        }
+        // The destination first, for both.
         element(self, args[2], args[3]);
         element(self, args[0], args[1]);
         self.get_as(args[4], ValType::I32);
+        if cell == Cell::Narrow { return self.c.call_rust(copy_references as usize, &[ValType::I32; 3], None); }
         if scale > 0 { self.c.f.i32(scale as i32); self.c.f.op(Op::I32Shl); }
         self.c.f.copy_memory();
     }
