@@ -215,15 +215,22 @@ impl Shared {
         let start = std::time::Instant::now();
         let installed = self.compile_and_install(&*station.compiler, method, level, osr_bci);
         COMPILATION_NANOS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let failure = installed.err();
         if Options::get().print {
             // SAFETY: the holder outlives its method.
             let class = unsafe { method.holder().as_ref() }.map_or("?", |c| c.get_name());
             let size = method.get_code().map_or(0, |c| c.get_code_vec().len());
-            let result = installed.err().map_or(String::new(), |reason| format!("   COMPILE SKIPPED: {reason}"));
+            let result = failure.map_or(String::new(), |reason| format!("   COMPILE SKIPPED: {reason}"));
             let (mark, loop_at) = osr_bci.map_or((' ', String::new()), |bci| ('%', format!(" @ {bci}")));
             eprintln!("    {} {mark} {}::{}{loop_at} ({} bytes){}", level as u8, class.replace('/', "."), method.get_name(), size, result);
         }
-        if installed.is_err() { state.set_not_compilable(level, osr_bci.is_some()); }
+        if let Some(reason) = failure {
+            state.set_not_compilable(level, osr_bci.is_some());
+            if crate::runtime::arguments::flags().AbortVMOnCompilationFailure {
+                eprintln!("Not compilable at tier {}: {reason}", level as u8);
+                std::process::abort();
+            }
+        }
         Self::finish(station, method);
     }
 

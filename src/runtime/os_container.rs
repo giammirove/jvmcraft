@@ -18,6 +18,9 @@ pub(crate) fn memory_limit() -> Option<usize> { CONTAINER.memory_limit }
 
 /// os::active_processor_count
 pub(crate) fn active_processor_count() -> usize {
+    // User has overridden the number of active processors
+    let given = crate::runtime::arguments::flags().ActiveProcessorCount;
+    if given > 0 { return given as usize; }
     let host = processors_of_host();
     CONTAINER.processors.map_or(host, |limit| limit.min(host))
 }

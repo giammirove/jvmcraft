@@ -29,7 +29,6 @@ pub(crate) const fn notify_mask_in_code(level: CompLevel, is_backedge: bool, is_
 const fn notify_mask(freq_log: u32) -> u32 { ((1 << freq_log) - 1) * InvocationCounter::INCREMENT }
 const TIER3_INVOCATION_THRESHOLD: f64 = 200.0;
 const TIER3_MIN_INVOCATION_THRESHOLD: f64 = 100.0;
-const TIER3_COMPILE_THRESHOLD: f64 = 2000.0;
 const TIER3_LOAD_FEEDBACK: f64 = 5.0;
 /// Tier3DelayOn and Tier3DelayOff: methods that wait for each thread of C2.
 const TIER3_DELAY_ON: usize = 5;
@@ -290,7 +289,7 @@ impl Predicate {
         let (i, b) = (i as f64, b as f64);
         let calls = |calls: f64, least: f64, sum: f64| i >= calls * scale || (i >= least * scale && i + b >= sum * scale);
         match (self, level) {
-            (Predicate::Call, CompLevel::None | CompLevel::LimitedProfile) => calls(TIER3_INVOCATION_THRESHOLD, TIER3_MIN_INVOCATION_THRESHOLD, TIER3_COMPILE_THRESHOLD),
+            (Predicate::Call, CompLevel::None | CompLevel::LimitedProfile) => calls(TIER3_INVOCATION_THRESHOLD, TIER3_MIN_INVOCATION_THRESHOLD, crate::runtime::arguments::flags().Tier3CompileThreshold.into()),
             (Predicate::Call, CompLevel::FullProfile) => calls(TIER4_INVOCATION_THRESHOLD, TIER4_MIN_INVOCATION_THRESHOLD, TIER4_COMPILE_THRESHOLD),
             (Predicate::Loop, CompLevel::None | CompLevel::LimitedProfile) => b >= Options::get().backedge_threshold as f64 * scale,
             (Predicate::Loop, CompLevel::FullProfile) => b >= TIER4_BACKEDGE_THRESHOLD.min(Options::get().backedge_threshold as f64) * scale,

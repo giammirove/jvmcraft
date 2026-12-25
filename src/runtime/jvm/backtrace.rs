@@ -65,6 +65,7 @@ impl JavaThread {
         // - 0 or more <init> methods for the exception class (skipped)
         // - rest of the stack
         let (mut past_fill, mut past_init) = (false, false);
+        let shows_hidden = crate::runtime::arguments::flags().ShowHiddenFrames;
         // SAFETY: filling in the trace allocates but runs no Java code, so the
         // thread's activations stay as they are.
         let vframes = unsafe { &*(self as *const Self) }.vframes();
@@ -83,7 +84,7 @@ impl JavaThread {
                 if m.get_name() == "<init>" && is_a(m.holder()) { continue; }
                 past_init = true;
             }
-            if m.is_hidden() || m.holder().is_null() { continue; }
+            if (m.is_hidden() && !shows_hidden) || m.holder().is_null() { continue; }
 
             if chunk.len == TRACE_CHUNK_SIZE {
                 last = self.push_backtrace_chunk(&mut chunk, last)?;
@@ -264,6 +265,7 @@ impl JavaThread {
     pub(crate) fn java_stack(&mut self, with_hidden: bool) -> Vec<(*const MethodInfo, usize)> {
         // Stopped at a poll, it is before the instruction at its pc, and not in it.
         let next = self.is_at_poll.then(|| self.frames.last().map(|f| f as *const frame::Frame)).flatten();
+        let with_hidden = with_hidden || crate::runtime::arguments::flags().ShowHiddenFrames;
         // SAFETY: nothing here changes the frames.
         let vframes = unsafe { &*(self as *const Self) }.vframes();
         vframes.map(|vframe| match vframe {

@@ -42,7 +42,7 @@ const TARGET_SURVIVOR_RATIO: usize = 50;
 /// and after how many collections it can grow (-XX:AdaptiveSizePolicyReadyThreshold).
 const MIN_SURVIVOR_RATIO: usize = 3;
 const READY_THRESHOLD: u32 = 5;
-pub const MAX_TENURING_THRESHOLD: u32 = 15;
+fn max_tenuring_threshold() -> u32 { crate::runtime::arguments::flags().MaxTenuringThreshold }
 /// -XX:GCTimeRatio as of G1, which HotSpot takes by default: the time of the program for each that
 /// collections take. YoungGenerationSizeIncrement and AdaptiveTimeWeight, in percent.
 const GC_TIME_RATIO: f64 = 12.0;
@@ -358,7 +358,7 @@ impl GenHeap {
     pub fn new() -> Self {
         cardtable::init();
         let max = crate::runtime::gc::gc_threshold();
-        let young_max = max / (NEW_RATIO + 1);
+        let young_max = young_sizes(max).1;
         // Eden needs far less than the reservation of a heap, so the largest survivor spaces
         // are a part of it.
         let survivor_max = align_up(young_max / MIN_SURVIVOR_RATIO, COMMIT_GRANULE);
@@ -376,7 +376,7 @@ impl GenHeap {
             new_size: 0, max_new_size: 0, old_size: 0, max_old_size: 0,
             eden_capacity: 0, survivor_capacity: 0, young_capacity: 0,
             young_for_throughput: 0, gc_cost: 0.0, end_of_last_collection: Instant::now(),
-            tenuring_threshold: MAX_TENURING_THRESHOLD,
+            tenuring_threshold: max_tenuring_threshold(),
             avg_promoted: PaddedAverage::default(),
             avg_survived: PaddedAverage::default(),
             old_used_at_prologue: 0,
@@ -391,15 +391,11 @@ impl GenHeap {
         h
     }
 
-    /// GenArguments::initialize_size_info: split the heap between the
-    /// generations by NewRatio.
     pub fn set_max(&mut self, max: usize) {
         if max == self.max { return; }
         self.max = max;
         let initial = crate::runtime::gc::initial_heap_size(max);
-        let scale = |n: usize| align_down(n / (NEW_RATIO + 1), GEN_GRAIN).max(3 * GEN_GRAIN);
-        self.new_size = scale(initial);
-        self.max_new_size = scale(max);
+        (self.new_size, self.max_new_size) = young_sizes(max);
         self.old_size = initial.saturating_sub(self.new_size);
         self.max_old_size = max.saturating_sub(self.max_new_size);
         self.old.capacity = self.old_size.max(self.old.space.used());
@@ -678,6 +674,23 @@ unsafe fn klass_name(obj: usize) -> String {
     unsafe { (*(obj as *const Oop)).klass.get().map(|c| c.get_name().to_string()).unwrap_or_else(|| "?".into()) }
 }
 
+/// GenArguments::initialize_size_info: the size of the young generation at first and at most, by
+/// NewRatio unless it is given.
+fn young_sizes(max: usize) -> (usize, usize) {
+    let initial = crate::runtime::gc::initial_heap_size(max);
+    let flags = crate::runtime::arguments::flags();
+    // There is room for an old generation.
+    let bounded = |size: usize, heap: usize| align_down(size.min(heap.saturating_sub(GEN_GRAIN)), GEN_GRAIN).max(3 * GEN_GRAIN);
+    let scale = |heap: usize| bounded(heap / (NEW_RATIO + 1), heap);
+    let given = flags.NewSize.map(|size| bounded(size, initial));
+    let max_young = flags.MaxNewSize.map_or_else(|| scale(max), |size| bounded(size, max)).max(given.unwrap_or(0));
+    if max == initial {
+        let size = given.unwrap_or(max_young);
+        return (size, size);
+    }
+    (given.unwrap_or_else(|| scale(initial).min(max_young)), max_young)
+}
+
 /// AgeTable::compute_tenuring_threshold.
 fn compute_tenuring_threshold(ages: &[usize; AGE_TABLE_SIZE], desired_survivor_slots: usize) -> u32 {
     let mut total = 0;
@@ -687,7 +700,7 @@ fn compute_tenuring_threshold(ages: &[usize; AGE_TABLE_SIZE], desired_survivor_s
         if total > desired_survivor_slots { break; }
         age += 1;
     }
-    (age as u32).min(MAX_TENURING_THRESHOLD)
+    (age as u32).min(max_tenuring_threshold())
 }
 
 #[cfg(test)]
@@ -697,7 +710,7 @@ mod tests {
     #[test]
     fn test_tenuring_threshold() {
         let mut ages = [0usize; AGE_TABLE_SIZE];
-        assert_eq!(compute_tenuring_threshold(&ages, 100), MAX_TENURING_THRESHOLD);
+        assert_eq!(compute_tenuring_threshold(&ages, 100), max_tenuring_threshold());
         ages[1] = 60;
         ages[2] = 60;
         assert_eq!(compute_tenuring_threshold(&ages, 100), 2);

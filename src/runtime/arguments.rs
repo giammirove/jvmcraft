@@ -31,12 +31,13 @@ impl Refusal {
 
 /// What a flag is set to, by its type in HotSpot.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum FlagValue { Bool(bool), Intx(u32), Size(usize), Double(f64), Text(Option<String>), List(Vec<String>) }
+pub(crate) enum FlagValue { Bool(bool), Int(i32), Intx(u32), Size(usize), Double(f64), Text(Option<String>), List(Vec<String>) }
 
 impl FlagValue {
   fn kind(&self) -> &'static str {
     match self {
       FlagValue::Bool(_) => "bool",
+      FlagValue::Int(_) => "int",
       FlagValue::Intx(_) => "intx",
       FlagValue::Size(_) => "size_t",
       FlagValue::Double(_) => "double",
@@ -50,6 +51,7 @@ impl std::fmt::Display for FlagValue {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match self {
       FlagValue::Bool(value) => write!(f, "{value}"),
+      FlagValue::Int(value) => write!(f, "{value}"),
       FlagValue::Intx(value) => write!(f, "{value}"),
       FlagValue::Size(value) => write!(f, "{value}"),
       FlagValue::Double(value) => write!(f, "{value:.6}"),
@@ -80,6 +82,16 @@ impl Value for u32 {
   fn get(&self) -> FlagValue { FlagValue::Intx(*self) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
     *self = parse_memory_size(text).and_then(|n| u32::try_from(n).ok()).ok_or_else(String::new)?;
+    Ok(())
+  }
+}
+
+impl Value for i32 {
+  fn get(&self) -> FlagValue { FlagValue::Int(*self) }
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    let (is_negative, size) = text.strip_prefix('-').map_or((false, text), |size| (true, size));
+    let value = parse_memory_size(size).and_then(|n| i32::try_from(n).ok()).ok_or_else(String::new)?;
+    *self = if is_negative { -value } else { value };
     Ok(())
   }
 }
@@ -171,13 +183,19 @@ flags! {
   TieredStopAtLevel: u32 = 4, 0..=4;
   /// How often a method branches back in the interpreter before a loop is replaced by compiled code.
   Tier3BackEdgeThreshold: u32 = 60000;
+  /// So many calls and jumps back together make a method hot.
+  Tier3CompileThreshold: u32 = 2000;
   /// How many calls and jumps back make a method hot, relative to the usual; 0: as -Xint.
   CompileThresholdScaling: f64 = 1.0, 0.0..=1.7976931348623157e308;
   /// The memory for compiled code: 240 MB with both compilers, else 48 MB.
   ReservedCodeCacheSize: Option<usize> = None;
   Inline: bool = true;
   UseC1Optimizations: bool = true;
-  /// Of the commands there are `exclude` and `compileonly`.
+  /// Math.fma with the instruction for it. Without: as its Java code says, with BigDecimal.
+  UseFMA: bool = true;
+  /// A method that can't be compiled ends the VM.
+  AbortVMOnCompilationFailure: bool = false;
+  /// Of the commands there are `exclude`, `compileonly` and `dontinline`.
   CompileCommand: Vec<String> = vec![];
   CompileOnly: Vec<String> = vec![];
   /// At every nth call from compiled code to the VM, all frames of the thread go back to the
@@ -205,6 +223,25 @@ flags! {
   /// The maximum where there is little memory.
   MinRAMPercentage: f64 = 50.0, 0.0..=100.0;
   InitialRAMPercentage: f64 = 1.5625, 0.0..=100.0;
+  /// The size of the young generation at first and at most; -Xmn sets both.
+  NewSize: Option<usize> = None;
+  MaxNewSize: Option<usize> = None;
+  /// After so many young collections an object goes to the old generation, or before.
+  MaxTenuringThreshold: u32 = 15, 0..=16;
+  /// So many milliseconds a soft reference stays unused, for each MB that is free.
+  SoftRefLRUPolicyMSPerMB: u32 = 1000;
+  /// System.gc() does nothing.
+  DisableExplicitGC: bool = false;
+  /// For concurrent collectors: there is none.
+  ExplicitGCInvokesConcurrent: bool = false;
+  /// For the parallel collector.
+  UseGCOverheadLimit: bool = true;
+  /// -Xnoclassgc turns it off. Classes aren't unloaded yet.
+  ClassUnloading: bool = true;
+  /// The most that direct buffers can have.
+  MaxDirectMemorySize: Option<usize> = None;
+  /// So many CPUs there are for the VM and the program; -1: as many as it finds.
+  ActiveProcessorCount: i32 = -1;
   /// A young collection at every safepoint poll.
   ScavengeALot: bool = false;
   /// A full one.
@@ -242,6 +279,12 @@ flags! {
   UseSerialGC: bool = true;
   /// The limits of the container are those of the computer. Only on Linux.
   UseContainerSupport: bool = true;
+  /// How monitors work inside: 2 is the lightweight locking that there is. It makes no difference for programs.
+  LockingMode: i32 = 2, 0..=2;
+  /// Stack traces have the frames of method handles, too.
+  ShowHiddenFrames: bool = false;
+  /// GetIntField and so on have only one version.
+  UseFastJNIAccessors: bool = true;
   /// Virtual threads that give their carrier back: there are none, so each has a thread of its own.
   VMContinuations: bool = false;
   /// The natives of jdk.test.whitebox.WhiteBox, for tests of the VM.
@@ -251,6 +294,7 @@ flags! {
   PrintFlagsFinal: bool = false;
   /// Where that goes: to stdout, to `LogFile`, or both.
   DisplayVMOutput: bool = true;
+  DisplayVMOutputToStderr: bool = false;
   LogVMOutput: bool = false;
   LogFile: Option<String> = None;
 
@@ -336,7 +380,7 @@ pub(crate) fn print_final_flags() -> std::io::Result<()> {
   names.sort_unstable();
   let lines: String = names.into_iter().map(|name| describe_flag(name, &flags.get(name).expect("it is a flag"), is_given(name))).collect();
   let text = format!("[Global flags]\n{lines}");
-  if flags.DisplayVMOutput { print!("{text}"); }
+  if flags.DisplayVMOutput { if flags.DisplayVMOutputToStderr { eprint!("{text}") } else { print!("{text}") } }
   if !flags.LogVMOutput { return Ok(()); }
   // defaultStream::init_log
   let process = std::process::id();
@@ -442,6 +486,11 @@ impl Arguments {
       "-Xmixed" => self.set_mode(Mode::Mixed),
       "-Xcomp" => self.set_mode(Mode::Compiled),
       "-Xrs" => self.flags.ReduceSignalUsage = true,
+      "-Xnoclassgc" => self.flags.ClassUnloading = false,
+      // There is no archive of classes.
+      "-Xshare:off" | "-Xshare:auto" => {}
+      // As a HotSpot without INCLUDE_JNI_CHECK.
+      "-Xcheck:jni" => warning("JNI CHECKING is not supported in this VM"),
       "-Xdebug" => warning("Option -Xdebug was deprecated in JDK 22 and will likely be removed in a future release."),
       "--enable-preview" => self.enable_preview = true,
       "--finalization=enabled" => self.finalization = true,
@@ -459,6 +508,11 @@ impl Arguments {
         self.set_max_heap(heap_size(size, "maximum")?)?;
       } else if let Some(size) = option.strip_prefix("-Xms") {
         self.flags.InitialHeapSize = Some(heap_size(size, "initial")?);
+      } else if let Some(size) = option.strip_prefix("-Xmn") {
+        let size = parse_memory_size(size).filter(|&n| n > 0)
+          .ok_or_else(|| Refusal::invalid(format!("Invalid initial young generation size: {option}")))?;
+        (self.flags.NewSize, self.flags.MaxNewSize) = (Some(size), Some(size));
+        self.given.extend(["NewSize", "MaxNewSize"].map(str::to_owned));
       } else if let Some(size) = option.strip_prefix("-Xss") {
         self.flags.ThreadStackSize = Self::thread_stack_size(option, size)?;
         self.given.push("ThreadStackSize".to_owned());
@@ -553,11 +607,17 @@ impl Arguments {
     let sign = text.chars().next().filter(|c| matches!(c, '+' | '-'));
     let argument = if sign.is_some() { &text[1..] } else { text };
     let (name, value) = argument.split_once('=').map_or((argument, None), |(name, value)| (name, Some(value)));
+    // GCConfig::fail_if_non_included_gc_is_selected
+    if sign == Some('+') && matches!(name, "UseG1GC" | "UseParallelGC" | "UseZGC" | "UseShenandoahGC" | "UseEpsilonGC") {
+      return Err(Refusal::initialization(&format!("Option -XX:+{name} not supported")));
+    }
     let Some(is_bool) = Flags::is_bool(name) else {
       if self.flags.IgnoreUnrecognizedVMOptions { return Ok(()); }
       return Err(Refusal::invalid(format!("Unrecognized VM option '{argument}'")));
     };
     self.given.push(name.to_owned());
+    // Arguments::handle_aliases_and_deprecation
+    if name == "LockingMode" { warning("Option LockingMode was deprecated in version 24.0 and will likely be removed in a future release."); }
     let improper = |why: String| Refusal::invalid(format!("{why}Improperly specified VM option '{argument}'"));
     match (is_bool, sign, value) {
       (true, None, _) => Err(Refusal::invalid(format!("Missing +/- setting for VM option '{argument}'"))),
@@ -580,7 +640,7 @@ impl Arguments {
   fn check_methods(&self, name: &str, value: &str) -> Result<(), Refusal> {
     let why = match name {
       "CompileCommand" => match value.split([',', ' ']).next() {
-        Some("exclude" | "compileonly" | "quiet") => return Ok(()),
+        Some("exclude" | "compileonly" | "dontinline" | "quiet") => return Ok(()),
         command => format!("Unrecognized option '{}'", command.unwrap_or_default()),
       },
       _ => return Ok(()),

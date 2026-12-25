@@ -81,7 +81,7 @@ impl<'a> MethodScope<'a> {
         let Some(code) = callee.get_code() else { return false };
         // SAFETY: the holder outlives its method.
         let Some(holder) = (unsafe { callee.holder().as_ref() }) else { return false };
-        if !self.pool.vm.is_initialized(holder) || callee.is_dont_inline()
+        if !self.pool.vm.is_initialized(holder) || Options::get().forbids_inlining(holder.get_name(), callee)
             || Options::get().excludes(holder.get_name(), callee.get_name()) { return false; }
         // A static one locks its class object, which is made when it is first needed.
         if callee.is_synchronized() && callee.is_static() && holder.java_mirror.load(std::sync::atomic::Ordering::Acquire) == 0 { return false; }

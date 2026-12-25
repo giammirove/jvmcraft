@@ -92,7 +92,7 @@ impl JavaThread {
     for frame in vframes.skip(self.vframes().count() - stream.remaining) {
       let (method, bci) = self.method_and_bci(&frame);
       // SAFETY: methods stay as long as the VM.
-      if let Some(m) = unsafe { method.as_ref() }.filter(|m| !m.is_hidden() || mode & SHOW_HIDDEN_FRAMES != 0) {
+      if let Some(m) = unsafe { method.as_ref() }.filter(|m| !m.is_hidden() || mode & SHOW_HIDDEN_FRAMES != 0 || crate::runtime::arguments::flags().ShowHiddenFrames) {
         found.push((m, bci));
         if start_index + found.len() >= buffer_size { break; }
       }

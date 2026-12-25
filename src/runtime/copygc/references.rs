@@ -32,14 +32,11 @@ pub enum SoftReferencePolicy {
     NotUsedFor { max_interval: i64, clock: i64 },
 }
 
-/// -XX:SoftRefLRUPolicyMSPerMB
-const MS_PER_FREE_MB: i64 = 1000;
-
 impl SoftReferencePolicy {
     /// LRUMaxHeapPolicy::setup. `clock`: SoftReference.clock.
     pub fn lru_max_heap(max_heap: usize, used_at_last_gc: usize, clock: i64) -> Self {
         let free_mb = max_heap.saturating_sub(used_at_last_gc) / (1024 * 1024);
-        SoftReferencePolicy::NotUsedFor { max_interval: free_mb as i64 * MS_PER_FREE_MB, clock }
+        SoftReferencePolicy::NotUsedFor { max_interval: (free_mb as i64).saturating_mul(crate::runtime::arguments::flags().SoftRefLRUPolicyMSPerMB.into()), clock }
     }
     fn should_clear(self, timestamp: i64) -> bool {
         match self {

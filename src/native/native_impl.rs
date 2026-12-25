@@ -123,8 +123,11 @@ impl JavaThread {
     // JVM_GetProperties
     let compiler = (cfg!(jit) && crate::runtime::arguments::flags().UseCompiler).then_some(("sun.management.compiler", "HotSpot 64-Bit Tiered Compilers"));
     // Those of the command line last: they replace the others.
-    let command_line = arguments().properties.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-    for (k, v) in kv.into_iter().chain(compiler).chain(command_line) {
+    const MAX_DIRECT_MEMORY: &str = "sun.nio.MaxDirectMemorySize";
+    let command_line = arguments().properties.iter().map(|(k, v)| (k.as_str(), v.as_str())).filter(|(k, _)| *k != MAX_DIRECT_MEMORY);
+    let max_direct_memory = crate::runtime::arguments::flags().MaxDirectMemorySize.map(|size| size.to_string());
+    let max_direct_memory = max_direct_memory.as_deref().map(|size| (MAX_DIRECT_MEMORY, size));
+    for (k, v) in kv.into_iter().chain(compiler).chain(command_line).chain(max_direct_memory) {
       let key = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), k)?;
 
       let value = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), v)?;

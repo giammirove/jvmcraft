@@ -1,6 +1,7 @@
 //! What the compilers make of the command line's flags.
 
 use super::CompLevel;
+use crate::class_loader::methods::MethodInfo;
 use crate::runtime::arguments::{self, Mode};
 use std::sync::OnceLock;
 
@@ -23,6 +24,7 @@ pub(crate) struct Options {
     pub(crate) trace_deoptimization: bool,
     only: Vec<MethodPattern>,
     exclude: Vec<MethodPattern>,
+    dont_inline: Vec<MethodPattern>,
     pub(crate) print: bool,
     pub(crate) print_inlining: bool,
     pub(crate) print_eliminate_allocations: bool,
@@ -46,10 +48,11 @@ impl Options {
         OPTIONS.get_or_init(|| {
             let flags = arguments::flags();
             let mut only: Vec<_> = flags.CompileOnly.iter().flat_map(|list| list.split([',', ' ', '\n'])).map(MethodPattern::new).collect();
-            let mut exclude = vec![];
+            let (mut exclude, mut dont_inline) = (vec![], vec![]);
             for command in &flags.CompileCommand {
                 match command.split_once([',', ' ']) {
                     Some(("exclude", method)) => exclude.push(MethodPattern::new(method)),
+                    Some(("dontinline", method)) => dont_inline.push(MethodPattern::new(method)),
                     Some(("compileonly", method)) => only.push(MethodPattern::new(method)),
                     _ => {}
                 }
@@ -78,6 +81,7 @@ impl Options {
                 trace_deoptimization: flags.TraceDeoptimization,
                 only,
                 exclude,
+                dont_inline,
                 print: flags.PrintCompilation,
                 print_inlining: flags.PrintInlining,
                 print_eliminate_allocations: flags.PrintEliminateAllocations,
@@ -86,6 +90,11 @@ impl Options {
                 perf_map: flags.DumpPerfMapAtExit,
             }
         })
+    }
+
+    /// ciMethod::dont_inline and CompilerOracle::should_not_inline
+    pub(crate) fn forbids_inlining(&self, class: &str, method: &MethodInfo) -> bool {
+        method.is_dont_inline() || self.dont_inline.iter().any(|p| p.matches(class, method.get_name()))
     }
 
     /// CompilerOracle::should_exclude

@@ -62,6 +62,7 @@ impl JavaThread {
     fn new_flag(&mut self, name: &str, value: FlagValue) -> Result<Slot> {
         let value = match value {
             FlagValue::Bool(value) => self.box_value(Slot::int(value as i32), ElemType::Boolean)?,
+            FlagValue::Int(value) => self.box_long(value.into())?,
             FlagValue::Intx(value) => self.box_long(value.into())?,
             FlagValue::Size(value) => self.box_long(value as i64)?,
             FlagValue::Double(value) => self.box_double(value)?,

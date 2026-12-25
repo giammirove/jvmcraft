@@ -278,7 +278,7 @@ impl<'a> Parser<'a> {
         // SAFETY: methods stay as long as the VM.
         let callee = unsafe { &*method };
         let (Some(code), Some(holder)) = (callee.get_code(), holder_of(callee)) else { return Err("no bytecodes") };
-        if !Options::get().inline || callee.is_scoped() || !self.vm.is_initialized(holder) || callee.is_dont_inline()
+        if !Options::get().inline || callee.is_scoped() || !self.vm.is_initialized(holder) || Options::get().forbids_inlining(holder.get_name(), callee)
             || Options::get().excludes(holder.get_name(), callee.get_name()) { return Err("not inlineable"); }
         // A static one locks its class object, which is made when it is first needed.
         if callee.is_synchronized() && callee.is_static() && holder.java_mirror.load(Ordering::Acquire) == 0 { return Err("static synchronized, without a mirror"); }

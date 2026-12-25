@@ -1087,10 +1087,8 @@ impl JavaThread {
   /// `("java/lang/Runtime", "gc", "()V")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_runtime_gc(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _recv = args.recv().as_ref();
-    {
-      let jvm_ptr = self as *mut Self;
-      unsafe { (*jvm_ptr).do_gc_stw(crate::runtime::gc::Collection::Full, crate::runtime::gc::Cause::SystemGc); }
+    if !crate::runtime::arguments::flags().DisableExplicitGC {
+      self.do_gc_stw(crate::runtime::gc::Collection::Full, crate::runtime::gc::Cause::SystemGc);
     }
     Ok(types::Slot::NONE)
   }
