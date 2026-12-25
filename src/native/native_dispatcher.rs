@@ -735,6 +735,7 @@ impl JavaThread {
       ("sun/nio/fs/LinuxNativeDispatcher", "endmntent", "(J)V") => Self::nat_linux_native_dispatcher_endmntent,
       #[cfg(any(target_os = "linux", target_os = "emscripten"))]
       ("sun/nio/fs/LinuxNativeDispatcher", "directCopy0", "(IIJ)I") => Self::nat_linux_native_dispatcher_direct_copy0,
+      ("sun/nio/fs/UnixFileSystem", "bufferedCopy0", "(IIJIJ)V") => Self::nat_unix_file_system_buffered_copy0,
       #[cfg(any(target_os = "linux", target_os = "emscripten"))]
       ("sun/nio/fs/LinuxNativeDispatcher", "posix_fadvise", "(IJJI)I") => Self::nat_linux_native_dispatcher_posix_fadvise,
       // UnixNativeDispatcher.c rewind/getlinelen (declared on the Unix base
@@ -847,7 +848,7 @@ impl JavaThread {
       // HotSpot: RandomAccessFile.c Java_java_io_RandomAccessFile_open0
       ("java/io/RandomAccessFile", "open0", "(Ljava/lang/String;I)V") => Self::nat_random_access_file_open0,
       ("java/io/RandomAccessFile", "initIDs", "()V") => Self::nat_random_access_file_init_i_ds,
-      ("java/io/RandomAccessFile", "length0", "()J") => Self::nat_random_access_file_length0,
+      ("java/io/RandomAccessFile", "length0", "()J") => Self::nat_fileinputstream_length0,
       ("java/io/RandomAccessFile", "setLength0", "(J)V") => Self::nat_random_access_file_set_length0,
       ("java/io/RandomAccessFile", "getFilePointer", "()J") => Self::nat_random_access_file_get_file_pointer,
       ("java/io/RandomAccessFile", "seek0", "(J)V") => Self::nat_random_access_file_seek0,
@@ -3244,23 +3245,6 @@ impl JavaThread {
   fn nat_random_access_file_init_i_ds(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     // no-op
     Ok(types::Slot::NONE)
-  }
-
-  /// `("java/io/RandomAccessFile", "length0", "()J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_random_access_file_length0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let this_ref = args.recv().as_ref();
-    let this_obj = vm!(self, heap).get_obj_view(this_ref)?;
-    let fd_ref = this_obj.get_field("fd")?.as_ref();
-    let fd_obj = vm!(self, heap).get_obj_view(fd_ref)?;
-    let fd = fd_obj.get_field("fd")?.as_int();
-    let len = unsafe {
-      let cur = libc::lseek(fd, 0, libc::SEEK_CUR);
-      let end = libc::lseek(fd, 0, libc::SEEK_END);
-      libc::lseek(fd, cur, libc::SEEK_SET);
-      end
-    };
-    Ok(types::Slot::long(len))
   }
 
   /// `("java/io/RandomAccessFile", "setLength0", "(J)V")`

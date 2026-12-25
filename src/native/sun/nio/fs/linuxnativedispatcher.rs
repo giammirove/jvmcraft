@@ -7,13 +7,12 @@ use color_eyre::eyre::Result;
 #[cfg(target_os = "linux")]
 use libc::{endmntent, getmntent_r, mntent, setmntent};
 
+use crate::native::java::io::io_util::restartable;
 use crate::native::native_args::NativeArgs;
 use crate::native::sun::nio::ch::{IOS_UNAVAILABLE, IOS_UNSUPPORTED_CASE};
 use crate::runtime::jvm::{vm, JavaThread};
 use crate::runtime::types::Slot;
 use crate::utils::{errno, errno_for_java};
-#[cfg(target_os = "linux")]
-use crate::native::java::io::io_util::restartable;
 #[cfg(target_os = "emscripten")]
 use crate::utils::set_errno;
 
@@ -114,6 +113,27 @@ impl JavaThread {
                 },
                 _ if is_cancelled() => return self.throw_unix(libc::ECANCELED),
                 _ => {}
+            }
+        }
+    }
+
+    /// `UnixFileSystem.bufferedCopy0(IIJIJ)V`: for what directCopy0 can't copy.
+    pub(crate) fn nat_unix_file_system_buffered_copy0(&mut self, args: &NativeArgs, _: &str, _: &str, _: &str) -> Result<Slot> {
+        let (dst, src, buffer) = (args.params[0].as_int(), args.params[1].as_int(), args.params[2].as_long() as *mut u8);
+        let (size, cancel) = (args.params[3].as_int() as usize, args.params[4].as_long() as *const i32);
+        loop {
+            // SAFETY: the class library keeps the buffer of this size until this returns.
+            let read = self.blocking_native(true, || restartable(|| unsafe { libc::read(src, buffer.cast(), size) }));
+            if read < 0 { return self.throw_unix(errno()); }
+            if read == 0 { return Ok(Slot::NONE); }
+            // SAFETY: as in directCopy0.
+            if !cancel.is_null() && unsafe { cancel.read_volatile() } != 0 { return self.throw_unix(libc::ECANCELED); }
+            let (mut position, end) = (0, read as usize);
+            while position < end {
+                // SAFETY: what was read.
+                let written = self.blocking_native(true, || restartable(|| unsafe { libc::write(dst, buffer.add(position).cast(), end - position) }));
+                if written == -1 { return self.throw_unix(errno()); }
+                position += written as usize;
             }
         }
     }

@@ -15,6 +15,9 @@ impl JavaThread {
       ("readBytes", "([BII)I") => Self::nat_fileinputstream_read_bytes,
       ("skip0", "(J)J") => Self::nat_fileinputstream_skip0,
       ("available0", "()I") => Self::nat_fileinputstream_available0,
+      ("length0", "()J") => Self::nat_fileinputstream_length0,
+      ("position0", "()J") => Self::nat_fileinputstream_position0,
+      ("isRegularFile0", "(Ljava/io/FileDescriptor;)Z") => Self::nat_fileinputstream_is_regular_file0,
       _ => Self::nat_fileinputstream,
     }
   }
@@ -53,6 +56,56 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_fileinputstream_available0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     self.exec_native_java_io_fileinputstream_available0(args)
+  }
+
+  /// getFD of io_util_md.c, for each class with a field `fd`; -1 if it was closed.
+  fn file_descriptor_of(&mut self, stream: u64) -> Result<i32> {
+    let fd_ref = vm!(self, heap).get_obj_view(stream)?.get_field("fd")?.as_ref();
+    if fd_ref == 0 { return Ok(-1); }
+    Ok(vm!(self, heap).get_obj_view(fd_ref)?.get_field("fd")?.as_int())
+  }
+
+  fn throw_io(&mut self, message: &str) -> Result<types::Slot> {
+    self.pending_exception = Some(self.alloc_exception_msg("java/io/IOException", message).0);
+    Ok(types::Slot::NONE)
+  }
+
+  fn throw_last_io_error(&mut self) -> Result<types::Slot> {
+    let message = crate::utils::error_string(crate::utils::errno());
+    self.throw_io(&message)
+  }
+
+  /// `("length0", "()J")`, which RandomAccessFile has too.
+  pub(crate) fn nat_fileinputstream_length0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, _name: &str, _type_str: &str) -> Result<types::Slot> {
+    let fd = self.file_descriptor_of(args.recv().as_ref())?;
+    if fd == -1 { return self.throw_io("Stream Closed"); }
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut status) } < 0 { return self.throw_last_io_error(); }
+    // A block device says how large it is by the position of its end.
+    if status.st_mode & libc::S_IFMT == libc::S_IFBLK {
+      let (current, end) = unsafe { (libc::lseek(fd, 0, libc::SEEK_CUR), libc::lseek(fd, 0, libc::SEEK_END)) };
+      if end == -1 || unsafe { libc::lseek(fd, current, libc::SEEK_SET) } == -1 { return self.throw_last_io_error(); }
+      return Ok(types::Slot::long(end));
+    }
+    Ok(types::Slot::long(status.st_size))
+  }
+
+  /// `("position0", "()J")`
+  fn nat_fileinputstream_position0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, _name: &str, _type_str: &str) -> Result<types::Slot> {
+    let fd = self.file_descriptor_of(args.recv().as_ref())?;
+    if fd == -1 { return self.throw_io("Stream Closed"); }
+    match unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } {
+      -1 => self.throw_last_io_error(),
+      position => Ok(types::Slot::long(position)),
+    }
+  }
+
+  /// `("isRegularFile0", "(Ljava/io/FileDescriptor;)Z")`
+  fn nat_fileinputstream_is_regular_file0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, _name: &str, _type_str: &str) -> Result<types::Slot> {
+    let fd = self.file_descriptor_of(args.recv().as_ref())?;
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut status) } == -1 { return self.throw_last_io_error(); }
+    Ok(types::Slot::int((status.st_mode & libc::S_IFMT == libc::S_IFREG) as i32))
   }
 
   /// `_`

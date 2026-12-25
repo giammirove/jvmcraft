@@ -57,7 +57,7 @@ programs! { print, prints_the_same, PROGRAMS:
     LocaleTest LockTest Log4jFactoryTest LogInitTest LogMgrTest LogTest LogTest2 LogTest4
     LogTest5 LogTest6 LongArgTest MHAsTypeSetterTest MHTypeTest MappedFileTest ParametersTest MemoizerTest MethodRefTest
     NestedIndyTest NullInvokeTest OffsetTest PkgPrivateCtorTest PluginDatTest PrivTest
-    PrivateLambdaTest ProviderTest ProxyInheritTest ProxyMethodTest ProxyTest
+    PrivateLambdaTest StreamPositions ProviderTest ProxyInheritTest ProxyMethodTest ProxyTest
     ReflectConstructorTest ReflectInvokeTest ReflectTest2 ResourceBundleTest ResourceTest
     ServiceTest SimpleReflect SimpleTest SpeedTest2 StaticLoggerTest StreamLambdaTest
     StringConcatTest TLTest TLTest2 ThreadTest UdpTest UnsafeFieldTest VmEntryTest XmlDomTest
