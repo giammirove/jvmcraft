@@ -515,7 +515,7 @@ impl<'a> C1Generator<'a> {
                 self.c.store(elem, offset, false);
             }
             Node::NewInstance(klass) => { self.new_instance(klass, &info); self.set(v); }
-            Node::NewArray { klass, length } => { self.new_array(klass, length, &info); self.set(v); }
+            Node::NewArray { klass, length } => { self.new_array(klass, length, true, &info); self.set(v); }
             Node::NewMultiArray { klass, ref lengths } => {
                 let arguments: Vec<_> = [Argument::Number(klass as usize), Argument::Number(lengths.len())].into_iter().chain(lengths.iter().map(|&l| Argument::Value(l))).collect();
                 self.call_vm_with_more(VmCall::NewMultiArray, &arguments, &info);

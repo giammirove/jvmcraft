@@ -22,7 +22,6 @@ use crate::class_loader::{class_file::ClassFile, methods::MethodInfo};
 use crate::compiler::asm::wasm::{link, module_of_methods};
 use crate::compiler::ci::signature::{BasicType, Signature};
 use crate::compiler::{code::cache::CodeCache, code::nmethod::Nmethod, options::Options, policy, Bailout};
-use crate::runtime::arena::{MAX_TLAB_SLOTS, OBJ_HEADER_SLOTS};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock, types::{Oop, Slot}};
 use crate::utils::ju4;
 use crate::vm;
@@ -351,25 +350,6 @@ pub(crate) unsafe extern "C" fn leave_frame(thread: *mut JavaThread, last_sp: *m
 /// Bytes from a frame to the result of the call that returned to it, once it is deoptimized.
 pub(crate) const RESULT_OFFSET: i32 = -16;
 pub(super) fn result_offset(_result: BasicType, _in_vm_result: bool) -> i32 { RESULT_OFFSET }
-
-/// C1_MacroAssembler::allocate_array. 0: the TLAB has no room.
-pub(crate) unsafe extern "C" fn allocate_array(thread: *mut JavaThread, klass: *const ClassFile, length: i32) -> u32 {
-    // SAFETY: called by compiled code. Classes stay.
-    unsafe {
-        let (elem, tlab) = ((*klass).array_elem, &mut (*thread).tlab);
-        // Negative ones are above it as well.
-        if length as u32 as usize > (MAX_TLAB_SLOTS - OBJ_HEADER_SLOTS) * size_of::<Slot>() >> elem.log2_size() { return 0; }
-        let slots = (elem.base_offset() + ((length as usize) << elem.log2_size())).div_ceil(size_of::<Slot>());
-        let array = tlab.top;
-        if slots > tlab.end.offset_from(array) as usize { return 0; }
-        tlab.top = array.add(slots);
-        // Behind the first word of the header.
-        std::ptr::write_bytes(array.add(1), 0, slots - 1);
-        *array = Slot(klass as usize as u64);
-        (*(array as *mut Oop)).len = length as u32;
-        array as usize as u32
-    }
-}
 
 /// CompilationPolicy::event for a call of `method`, which is inlined in the compiled method with the address
 /// `code` or is that itself. It neither waits nor collects.

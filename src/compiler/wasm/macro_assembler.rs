@@ -14,7 +14,7 @@ use crate::compiler::runtime::stubs::{self, argument_words, MachineState, RESULT
 use crate::compiler::runtime::vm_calls::VmCall;
 use crate::compiler::runtime::Environment;
 use crate::compiler::{Bailout, FROM_COMPILED_ENTRY_OFFSET};
-use crate::runtime::arena::{Tlab, INSTANCE_HEADER_SLOTS};
+use crate::runtime::arena::{Tlab, INSTANCE_HEADER_SLOTS, MAX_TLAB_SLOTS, OBJ_HEADER_SLOTS};
 use crate::runtime::cardtable::{byte_map_base, CARD_SHIFT, DIRTY};
 use crate::runtime::{compressed_oops, jvm::JavaThread, sync::LockStack};
 use crate::runtime::types::{ElemType, FieldRef, Oop, Slot};
@@ -41,6 +41,9 @@ const STACK_LIMIT: u32 = (MACHINE_STATE + offset_of!(MachineState, stack_limit))
 const INSTANCE_HEADER_BYTES: u32 = (INSTANCE_HEADER_SLOTS * size_of::<Slot>()) as u32;
 /// Clear up to this many bytes one word at a time.
 const UNROLLED_CLEAR: u32 = 96;
+
+/// Clear an array of up to this many bytes in a loop.
+const LOOPED_CLEAR: i32 = 256;
 
 /// The local `frame` is this many bytes below the frame, where the return address of its calls is in
 /// the second half.
@@ -760,25 +763,97 @@ pub(crate) trait Generator<'a> {
         self.code().f.get(temp);
     }
     /// Gives it on the stack.
-    fn new_array(&mut self, klass: *const ClassFile, length: Self::Value, info: &Self::Site) {
+    fn new_array(&mut self, klass: *const ClassFile, length: Self::Value, is_zeroed: bool, info: &Self::Site) {
         let temp = self.code().temps[0];
+        self.code().f.block();
         if self.code().env.fast_allocation {
-            self.code().f.get(THREAD);
-            self.code().f.address(klass as usize);
-            self.get(length);
-            self.code().call_rust(stubs::allocate_array as usize, &[ValType::I32; 3], Some(ValType::I32));
-            self.code().f.tee(temp);
-            self.code().f.op(Op::I32Eqz);
-        } else {
-            self.code().f.i32(1);
+            self.code().f.block();
+            self.allocate_array(klass, length, is_zeroed);
+            self.code().f.br(1);
+            self.code().f.op(Op::End);
         }
-        self.code().f.if_rarely();
         self.call_vm(VmCall::NewArray, [Argument::Number(klass as usize), Argument::Value(length)], info);
         self.code().get_result();
         self.code().f.op(Op::I32WrapI64);
         self.code().f.set(temp);
         self.code().f.op(Op::End);
         self.code().f.get(temp);
+    }
+
+    /// C1_MacroAssembler::allocate_array: in `temps[0]`. Leaves the block around it if the TLAB has no room.
+    fn allocate_array(&mut self, klass: *const ClassFile, length: Self::Value, is_zeroed: bool) {
+        // SAFETY: classes stay.
+        let elem = unsafe { &*klass }.array_elem;
+        let [array, size, at] = self.code().temps;
+        self.get(length);
+        self.get(length);
+        let f = &mut self.code().f;
+        // Negative ones are above it as well.
+        f.i32((((MAX_TLAB_SLOTS - OBJ_HEADER_SLOTS) * size_of::<Slot>()) >> elem.log2_size()) as i32);
+        f.op(Op::I32GtU);
+        f.hint(false);
+        f.br_if(0);
+        if elem.log2_size() > 0 { f.i32(elem.log2_size() as i32); f.op(Op::I32Shl); }
+        f.i32(elem.base_offset() as i32 + 7);
+        f.op(Op::I32Add);
+        f.i32(-8);
+        f.op(Op::I32And);
+        f.set(size);
+        f.get(THREAD);
+        f.access(Access::I32Load, TLAB_END);
+        f.get(THREAD);
+        f.access(Access::I32Load, TLAB_TOP);
+        f.tee(array);
+        f.op(Op::I32Sub);
+        f.get(size);
+        f.op(Op::I32LtU);
+        f.hint(false);
+        f.br_if(0);
+        f.get(THREAD);
+        f.get(array);
+        f.get(size);
+        f.op(Op::I32Add);
+        f.access(Access::I32Store, TLAB_TOP);
+        if is_zeroed {
+            f.get(size);
+            f.i32(LOOPED_CLEAR);
+            f.op(Op::I32GtU);
+            f.if_();
+            f.get(array);
+            f.i32(0);
+            f.get(size);
+            f.fill_memory();
+            f.op(Op::Else);
+            // 16 bytes at a time from the start, and the last 8.
+            f.get(array);
+            f.tee(at);
+            f.get(size);
+            f.op(Op::I32Add);
+            f.i32(8);
+            f.op(Op::I32Sub);
+            f.tee(size);
+            f.i64(0);
+            f.access(Access::I64Store, 0);
+            f.loop_();
+            f.get(at);
+            f.v128([0; 16]);
+            f.store_vector(16, 0);
+            f.get(at);
+            f.i32(16);
+            f.op(Op::I32Add);
+            f.tee(at);
+            f.get(size);
+            f.op(Op::I32LtU);
+            f.br_if(0);
+            f.ops(&[Op::End, Op::End]);
+        }
+        // The class, and Oop::PROTOTYPE in the half after it.
+        f.get(array);
+        f.i64(klass as usize as i64);
+        f.access(Access::I64Store, KLASS);
+        f.get(array);
+        self.get(length);
+        self.code().f.access(Access::I32Store, ARRAY_LENGTH);
     }
 
     /// MacroAssembler::check_klass_subtype_fast_path

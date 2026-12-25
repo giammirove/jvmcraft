@@ -756,7 +756,7 @@ impl<'a> C2Generator<'a> {
                 from_bits(&mut self.c.f, ty);
             }
             Callee::NewInstance(class) => self.new_instance(class, site),
-            Callee::NewArray { class, .. } => self.new_array(class, args[0], site),
+            Callee::NewArray { class, is_zeroed } => self.new_array(class, args[0], is_zeroed, site),
             Callee::MonitorEnter | Callee::MonitorExit => {
                 let locks = callee == Callee::MonitorEnter;
                 let call = if locks { VmCall::MonitorEnter } else { VmCall::MonitorExit };
