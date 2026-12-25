@@ -1,13 +1,13 @@
 //! From scheduled machine nodes to WebAssembly. There are no registers to allocate: that is up to the
 //! browser.
 
-use super::graph::{Bar, Callee, Cell, Test};
+use super::graph::{Bar, Callee, Cell, Test, VectorOp};
 use super::machine::*;
 use super::new_objects;
-use super::types::{Kind, Type};
+use super::types::{Kind, Lane, Type};
 use crate::class_loader::methods::MethodInfo;
 use crate::compiler::asm::operations::{Alu, CountBits, ShiftKind, Sse};
-use crate::compiler::asm::wasm::{Access, Atomic, Function, Local, Op, Truncate, ValType};
+use crate::compiler::asm::wasm::{Access, Atomic, Function, Local, Op, Simd, Truncate, ValType};
 use crate::compiler::bit_set::BitSet;
 use crate::compiler::ci::intrinsics::{Rounding, Update};
 use crate::compiler::ci::signature::{BasicType, Signature};
@@ -111,7 +111,7 @@ fn local_type(kind: Kind) -> ValType {
         Kind::Long | Kind::Raw => ValType::I64,
         Kind::Float => ValType::F32,
         Kind::Double => ValType::F64,
-        Kind::Vector(..) => unreachable!("no vectors are made for WebAssembly"),
+        Kind::Vector(..) => ValType::V128,
     }
 }
 
@@ -279,6 +279,7 @@ impl<'a> C2Generator<'a> {
             ValType::I64 => self.c.f.i64(bits as i64),
             ValType::F32 => self.c.f.f32(f32::from_bits(bits as u32)),
             ValType::F64 => self.c.f.f64(f64::from_bits(bits)),
+            ValType::V128 => unreachable!("a vector as a constant"),
         }
     }
     /// With 32 bits, or 64.
@@ -588,6 +589,23 @@ impl<'a> C2Generator<'a> {
                 if let Bar::Fence { .. } = bar { self.c.f.fence(); }
                 return;
             }
+            Inst::Vector(op, kind) => self.vector(op, kind, m),
+            Inst::ConvertVector { from, to, signed } => {
+                self.get(using(0));
+                let (Kind::Vector(from, _), Kind::Vector(to, _)) = (from, to) else { unreachable!("not of vectors") };
+                match (from, to) {
+                    (Lane::Byte, Lane::Int) => {
+                        self.c.f.simd(if signed { Simd::I16x8ExtendLowI8x16S } else { Simd::I16x8ExtendLowI8x16U });
+                        self.c.f.simd(if signed { Simd::I32x4ExtendLowI16x8S } else { Simd::I32x4ExtendLowI16x8U });
+                    }
+                    (Lane::Short, Lane::Int) => self.c.f.simd(if signed { Simd::I32x4ExtendLowI16x8S } else { Simd::I32x4ExtendLowI16x8U }),
+                    (Lane::Int, Lane::Long) => self.c.f.simd(if signed { Simd::I64x2ExtendLowI32x4S } else { Simd::I64x2ExtendLowI32x4U }),
+                    (Lane::Int, Lane::Double) => self.c.f.simd(Simd::F64x2ConvertLowI32x4S),
+                    (Lane::Int, Lane::Float) => self.c.f.simd(Simd::F32x4ConvertI32x4S),
+                    (Lane::Float, Lane::Double) => self.c.f.simd(Simd::F64x2PromoteLowF32x4),
+                    _ => unreachable!("{from:?} to {to:?}"),
+                }
+            }
             inst => unreachable!("{inst:?} isn't for WebAssembly"),
         }
         self.set(def.expect("a value"));
@@ -647,6 +665,7 @@ impl<'a> C2Generator<'a> {
         0
     }
     fn load(&mut self, cell: Cell, offset: u32, ty: ValType) {
+        if let Cell::Vector(..) = cell { return self.c.f.load_vector(1 << cell.log2_size(), offset); }
         let (access, loaded) = match cell {
             Cell::Bool | Cell::UByte => (Access::I32Load8U, ValType::I32),
             Cell::Byte => (Access::I32Load8S, ValType::I32),
@@ -656,7 +675,7 @@ impl<'a> C2Generator<'a> {
             Cell::Long => (Access::I64Load, ValType::I64),
             Cell::Float => (Access::F32Load, ValType::F32),
             Cell::Double => (Access::F64Load, ValType::F64),
-            Cell::Vector(..) => unreachable!("no vectors are made for WebAssembly"),
+            Cell::Vector(..) => unreachable!("done above"),
         };
         if self.is_volatile { self.c.f.atomic_load(access, offset); } else { self.c.f.access(access, offset); }
         if cell == Cell::Narrow { self.c.decompress(); }
@@ -667,6 +686,10 @@ impl<'a> C2Generator<'a> {
         let marks = cell == Cell::Narrow && imm.is_none() && needs_card;
         let to = self.c.temps[0];
         if marks { self.c.f.tee(to); }
+        if let Cell::Vector(..) = cell {
+            self.get(uses[at.operands()].value().expect("a value"));
+            return self.c.f.store_vector(1 << cell.log2_size(), offset);
+        }
         let (access, stored) = match cell {
             Cell::Bool | Cell::Byte | Cell::UByte => (Access::I32Store8, ValType::I32),
             Cell::Char | Cell::Short => (Access::I32Store16, ValType::I32),
@@ -675,7 +698,7 @@ impl<'a> C2Generator<'a> {
             Cell::Long | Cell::Wide | Cell::Raw => (Access::I64Store, ValType::I64),
             Cell::Float => (Access::F32Store, ValType::F32),
             Cell::Double => (Access::F64Store, ValType::F64),
-            Cell::Vector(..) => unreachable!("no vectors are made for WebAssembly"),
+            Cell::Vector(..) => unreachable!("done above"),
         };
         match imm {
             Some(imm) => self.immediate(imm, stored),
@@ -788,6 +811,62 @@ impl<'a> C2Generator<'a> {
         self.c.f.op(if is_long { Op::I64Eq } else { Op::I32Eq });
         if cell == Cell::Narrow { self.c.f.get(temp); self.c.mark_card(0); }
     }
+    fn vector(&mut self, op: VectorOp, kind: Kind, m: &Machine) {
+        let Kind::Vector(lane, _) = kind else { unreachable!("{kind:?} isn't of vectors") };
+        let using = |i: usize| m.uses[i].value().expect("a value");
+        let is_float = lane.kind().is_float();
+        // Of bytes, shorts, ints, longs.
+        let by_lane = |of: [Option<Simd>; 4]| of[lane.log2_size() as usize].expect("an instruction for these elements");
+        let float = |single, double| if lane == Lane::Float { single } else { double };
+        if op == VectorOp::Blend {
+            for i in [2, 1, 0] { self.get(using(i)); }
+            return self.c.f.simd(Simd::Bitselect);
+        }
+        for i in 0..m.operands { self.get(using(i)); }
+        let simd = match op {
+            VectorOp::First => return self.c.f.first_lane(local_type(lane.kind())),
+            VectorOp::Replicate | VectorOp::Index(_) => {
+                self.c.f.simd(match lane {
+                    Lane::Byte => Simd::I8x16Splat, Lane::Short => Simd::I16x8Splat, Lane::Int => Simd::I32x4Splat,
+                    Lane::Long => Simd::I64x2Splat, Lane::Float => Simd::F32x4Splat, Lane::Double => Simd::F64x2Splat,
+                });
+                let VectorOp::Index(by) = op else { return };
+                self.c.f.v128(std::array::from_fn(|i| ((i / 4) as i32 * by as i32).to_le_bytes()[i % 4]));
+                Simd::I32x4Add
+            }
+            VectorOp::Shl(by) | VectorOp::Shr(by) | VectorOp::Ushr(by) => {
+                self.c.f.i32(by as i32);
+                match op {
+                    VectorOp::Shl(_) => by_lane([None, Some(Simd::I16x8Shl), Some(Simd::I32x4Shl), Some(Simd::I64x2Shl)]),
+                    VectorOp::Shr(_) => by_lane([None, Some(Simd::I16x8ShrS), Some(Simd::I32x4ShrS), None]),
+                    _ => by_lane([None, Some(Simd::I16x8ShrU), Some(Simd::I32x4ShrU), Some(Simd::I64x2ShrU)]),
+                }
+            }
+            VectorOp::Shuffle(order) => {
+                self.get(using(0));
+                return self.c.f.shuffle(std::array::from_fn(|i| 4 * (order >> (2 * (i / 4)) & 3) + (i % 4) as u8));
+            }
+            VectorOp::Sqrt => float(Simd::F32x4Sqrt, Simd::F64x2Sqrt),
+            VectorOp::Equal => by_lane([Some(Simd::I8x16Eq), Some(Simd::I16x8Eq), Some(Simd::I32x4Eq), Some(Simd::I64x2Eq)]),
+            VectorOp::Greater => by_lane([Some(Simd::I8x16GtS), Some(Simd::I16x8GtS), Some(Simd::I32x4GtS), Some(Simd::I64x2GtS)]),
+            VectorOp::Add if is_float => float(Simd::F32x4Add, Simd::F64x2Add),
+            VectorOp::Sub if is_float => float(Simd::F32x4Sub, Simd::F64x2Sub),
+            VectorOp::Mul if is_float => float(Simd::F32x4Mul, Simd::F64x2Mul),
+            VectorOp::Div => float(Simd::F32x4Div, Simd::F64x2Div),
+            VectorOp::Add => by_lane([Some(Simd::I8x16Add), Some(Simd::I16x8Add), Some(Simd::I32x4Add), Some(Simd::I64x2Add)]),
+            VectorOp::Sub => by_lane([Some(Simd::I8x16Sub), Some(Simd::I16x8Sub), Some(Simd::I32x4Sub), Some(Simd::I64x2Sub)]),
+            VectorOp::Mul => by_lane([None, Some(Simd::I16x8Mul), Some(Simd::I32x4Mul), Some(Simd::I64x2Mul)]),
+            VectorOp::And => Simd::And,
+            VectorOp::Or => Simd::Or,
+            VectorOp::Xor => Simd::Xor,
+            VectorOp::Min => Simd::I32x4MinS,
+            VectorOp::Max => Simd::I32x4MaxS,
+            VectorOp::Upper => unreachable!("a vector has 16 bytes"),
+            VectorOp::Convert { .. } | VectorOp::Blend => unreachable!("another instruction"),
+        };
+        self.c.f.simd(simd);
+    }
+
     /// Of a call of the arraycopy stubs: the addresses, and how much.
     fn copy_elements(&mut self, cell: Cell, args: &[V]) {
         let scale = cell.log2_size();
@@ -852,5 +931,6 @@ fn comparison(test: Test, ty: ValType, is_unsigned: bool) -> &'static [Op] {
         // Not a number is less.
         (ValType::F32, _) => match test { Test::Eq => &[Op::F32Eq], Test::Ne => &[Op::F32Ne], Test::Lt => &[Op::F32Ge, Op::I32Eqz], Test::Ge => &[Op::F32Ge], Test::Gt => &[Op::F32Gt], Test::Le => &[Op::F32Gt, Op::I32Eqz] },
         (ValType::F64, _) => match test { Test::Eq => &[Op::F64Eq], Test::Ne => &[Op::F64Ne], Test::Lt => &[Op::F64Ge, Op::I32Eqz], Test::Ge => &[Op::F64Ge], Test::Gt => &[Op::F64Gt], Test::Le => &[Op::F64Gt, Op::I32Eqz] },
+        (ValType::V128, _) => unreachable!("a comparison of vectors"),
     }
 }

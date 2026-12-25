@@ -32,7 +32,7 @@ fn make_caller(types: &[u8]) -> Caller {
     let params: Vec<_> = args.iter().map(|&a| val_type(a).expect("the type of an argument")).collect();
     for (i, param) in params.iter().enumerate() {
         f.get(1);
-        f.access(match param { ValType::I32 => Access::I32Load, ValType::I64 => Access::I64Load, ValType::F32 => Access::F32Load, ValType::F64 => Access::F64Load }, 8 * i as u32);
+        f.access(match param { ValType::I32 => Access::I32Load, ValType::I64 => Access::I64Load, ValType::F32 => Access::F32Load, ValType::F64 => Access::F64Load, ValType::V128 => unreachable!("Java has no such values") }, 8 * i as u32);
     }
     f.get(0);
     let result = val_type(result);
@@ -43,6 +43,7 @@ fn make_caller(types: &[u8]) -> Caller {
         Some(ValType::I64) => {}
         Some(ValType::F32) => f.ops(&[Op::I32ReinterpretF32, Op::I64ExtendI32U]),
         Some(ValType::F64) => f.op(Op::I64ReinterpretF64),
+        Some(ValType::V128) => unreachable!("Java has no such values"),
     }
     let name = format!("call_{}", String::from_utf8_lossy(types));
     // SAFETY: a function of this type.

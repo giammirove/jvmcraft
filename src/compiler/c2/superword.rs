@@ -20,8 +20,8 @@ use fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 const NONE: NodeId = NodeId::NONE;
 
-/// MaxVectorSize, with AVX2.
-const VECTOR_BYTES: u32 = 32;
+/// MaxVectorSize, with AVX2 or in WebAssembly.
+const VECTOR_BYTES: u32 = if cfg!(target_family = "wasm") { 16 } else { 32 };
 
 /// How the elements of a value are made.
 #[derive(Copy, Clone, Debug)]
@@ -336,7 +336,7 @@ impl Finder<'_> {
 
 /// None: something in the loop has to be done one by one.
 pub(super) fn plan(g: &Graph, l: &Loops, body: &Body, c: &Counter, vm: &Ci) -> Option<Plan> {
-    if c.stride <= 0 || !processor_has!("avx2") { return None; }
+    if c.stride <= 0 || !(cfg!(target_family = "wasm") || processor_has!("avx2")) { return None; }
     let end = g.input(g.input(body.head, BACK), 0);
     let diamonds = diamonds(g, body, body.head, end)?;
     let branches: Vec<_> = diamonds.values().map(|d| d.0).collect();
@@ -379,6 +379,9 @@ pub(super) fn plan(g: &Graph, l: &Loops, body: &Body, c: &Counter, vm: &Ci) -> O
     if stores.is_empty() && reductions.is_empty() { return None; }
     let widest = f.steps.keys().map(|&(_, lane)| lane).chain(stores.iter().map(|s| s.1)).map(Lane::log2_size).max()?;
     let count = VECTOR_BYTES >> widest;
+    // No vector has less than 4 bytes.
+    let narrowest = f.steps.keys().map(|&(_, lane)| lane).chain(stores.iter().map(|s| s.1)).map(Lane::log2_size).min()?;
+    if count << narrowest < 4 { return None; }
 
     // VLoopDependencyGraph: an access that comes before another one in the loop's body does so now for
     // all elements of the vector. So it must not be of what the other one does in an iteration

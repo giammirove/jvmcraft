@@ -1,6 +1,7 @@
 //! C2, the server compiler: a port of HotSpot's share/opto (compile.cpp).
 
-/// Whether there are these instructions. WebAssembly has all but those for vectors, which aren't used.
+/// Whether there are these instructions. WebAssembly has something for all but those of AVX2, which the
+/// stubs for arrays need.
 #[cfg(target_family = "wasm")]
 macro_rules! processor_has { ($name:tt) => { !matches!($name.as_bytes(), b"avx2") } }
 #[cfg(target_arch = "x86_64")]

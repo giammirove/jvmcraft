@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub(crate) enum ValType { I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c }
+pub(crate) enum ValType { I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FuncType { pub(crate) params: Vec<ValType>, pub(crate) result: Option<ValType> }
@@ -47,6 +47,22 @@ pub(crate) enum Truncate { I32F32 = 0, I32F64 = 2, I64F32 = 4, I64F64 = 6 }
 pub(crate) enum Access {
     I32Load = 0x28, I64Load, F32Load, F64Load, I32Load8S, I32Load8U, I32Load16S, I32Load16U,
     I32Store = 0x36, I64Store, F32Store, F64Store, I32Store8, I32Store16,
+}
+
+/// Instructions for vectors without immediate operands, behind the prefix 0xfd.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Simd {
+    I32x4Splat = 0x11, I64x2Splat, F32x4Splat, F64x2Splat, I8x16Splat = 0x0f, I16x8Splat,
+    I8x16Eq = 0x23, I8x16GtS = 0x27, I16x8Eq = 0x2d, I16x8GtS = 0x31, I32x4Eq = 0x37, I32x4GtS = 0x3b, I64x2Eq = 0xd6, I64x2GtS = 0xd9,
+    And = 0x4e, Or = 0x50, Xor = 0x51, Bitselect = 0x52,
+    F64x2PromoteLowF32x4 = 0x5f, F32x4ConvertI32x4S = 0xfa, F64x2ConvertLowI32x4S = 0xfe,
+    I8x16Add = 0x6e, I8x16Sub = 0x71,
+    I16x8ExtendLowI8x16S = 0x87, I16x8ExtendLowI8x16U = 0x89, I16x8Shl = 0x8b, I16x8ShrS, I16x8ShrU, I16x8Add = 0x8e, I16x8Sub = 0x91, I16x8Mul = 0x95,
+    I32x4ExtendLowI16x8S = 0xa7, I32x4ExtendLowI16x8U = 0xa9, I32x4Shl = 0xab, I32x4ShrS, I32x4ShrU, I32x4Add = 0xae, I32x4Sub = 0xb1, I32x4Mul = 0xb5,
+    I32x4MinS = 0xb6, I32x4MaxS = 0xb8,
+    I64x2ExtendLowI32x4S = 0xc7, I64x2ExtendLowI32x4U = 0xc9, I64x2Shl = 0xcb, I64x2ShrU = 0xcd, I64x2Add = 0xce, I64x2Sub = 0xd1, I64x2Mul = 0xd5,
+    F32x4Sqrt = 0xe3, F32x4Add, F32x4Sub, F32x4Mul, F32x4Div, F64x2Sqrt = 0xef, F64x2Add, F64x2Sub, F64x2Mul, F64x2Div,
 }
 
 /// Those that are atomic, and sequentially consistent.
@@ -185,6 +201,38 @@ impl Function {
     pub(crate) fn access(&mut self, access: Access, offset: u32) {
         self.code.extend([access as u8, 0]);
         unsigned(&mut self.code, offset);
+    }
+    fn vector(&mut self, opcode: u32) {
+        self.code.push(0xfd);
+        unsigned(&mut self.code, opcode);
+    }
+    pub(crate) fn simd(&mut self, op: Simd) { self.vector(op as u32); }
+    /// So many bytes, of 4, 8 and 16. The others are 0.
+    pub(crate) fn load_vector(&mut self, bytes: u32, offset: u32) {
+        self.vector(match bytes { 4 => 0x5c, 8 => 0x5d, 16 => 0, _ => unreachable!("a vector of {bytes} bytes") });
+        self.code.push(0);
+        unsigned(&mut self.code, offset);
+    }
+    /// The first ones.
+    pub(crate) fn store_vector(&mut self, bytes: u32, offset: u32) {
+        self.vector(match bytes { 4 => 0x5a, 8 => 0x5b, 16 => 0x0b, _ => unreachable!("a vector of {bytes} bytes") });
+        self.code.push(0);
+        unsigned(&mut self.code, offset);
+        if bytes < 16 { self.code.push(0); }
+    }
+    pub(crate) fn v128(&mut self, bytes: [u8; 16]) {
+        self.vector(0x0c);
+        self.code.extend(bytes);
+    }
+    /// By byte: which one of the two vectors goes there.
+    pub(crate) fn shuffle(&mut self, bytes: [u8; 16]) {
+        self.vector(0x0d);
+        self.code.extend(bytes);
+    }
+    /// The first element, of ints, longs, floats or doubles.
+    pub(crate) fn first_lane(&mut self, ty: ValType) {
+        self.vector(match ty { ValType::I32 => 0x1b, ValType::I64 => 0x1d, ValType::F32 => 0x1f, ValType::F64 => 0x21, ValType::V128 => unreachable!("not an element") });
+        self.code.push(0);
     }
     pub(crate) fn atomic(&mut self, access: Atomic, offset: u32) {
         self.code.extend([0xfe, access as u8, access.align() as u8]);
