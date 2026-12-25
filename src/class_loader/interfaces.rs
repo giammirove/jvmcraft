@@ -11,6 +11,8 @@ pub struct Interfaces {
 }
 
 impl Interfaces {
+  pub(crate) fn of(names: Vec<String>) -> Interfaces { Interfaces { interfaces: Arc::new(names) } }
+
   pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Interfaces, usize)> {
     debug!("[-] Parsing Interfaces");
 

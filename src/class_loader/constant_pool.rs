@@ -1,8 +1,11 @@
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use color_eyre::eyre::{eyre, Result};
 use log::debug;
 
+use crate::class_loader::dictionary::Dictionary;
 use crate::{notimpl, utils::*};
 
 /// A loadable ConstantValue (JVMS §4.7.2) resolved from the constant pool.
@@ -202,12 +205,6 @@ pub(crate) struct PackageInfo {
 #[derive(Debug, Clone)]
 pub(crate) struct ClassInfo {
   name_index: ju2,
-}
-
-impl ClassInfo {
-  pub(crate) fn get_name_index(&self) -> ju2 {
-    self.name_index
-  }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -607,13 +604,17 @@ impl CpInfo {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ConstantPool {
   /// JVM_CONSTANT_*, by index. 0: no entry (JVMS 4.4), as the second half of a long.
   pub(crate) tags: Vec<ju1>,
   /// By index: the bits of a number, or what the class file has.
   pub(crate) values: Vec<ju8>,
   text: Text,
+  /// Of the loader that has defined the class. None: it isn't defined yet.
+  pub(crate) dictionary: Option<&'static Dictionary>,
+  /// A bit for each entry whose class is loaded, see `klass_at`.
+  resolved_classes: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl fmt::Display for ConstantPool {
@@ -690,7 +691,7 @@ impl ConstantPool {
 
   pub(crate) fn empty() -> ConstantPool {
     // There is no entry 0.
-    ConstantPool { tags: vec![0], values: vec![0], text: Text::default() }
+    ConstantPool { tags: vec![0], values: vec![0], text: Text::default(), dictionary: None, resolved_classes: OnceLock::new() }
   }
 
   fn push_entry(&mut self, info: CpInfoInfoEnum) -> ju2 {
@@ -818,7 +819,7 @@ impl ConstantPool {
     }
   }
 
-  // given an index it returns the class associated with it
+  /// What the VM calls the class of an entry; the name in the class file if it isn't loaded.
   pub(crate) fn resolve_class_name(&self, index: ju2) -> Result<String> {
     if index == 0 {
       return Ok("".to_string());
@@ -832,7 +833,8 @@ impl ConstantPool {
           return Ok("".to_string());
         }
 
-        self.resolve_name(info.name_index)
+        let name = self.resolve_name(info.name_index)?;
+        Ok(match self.dictionary { Some(dictionary) => dictionary.vm_name(name), None => name })
       }
       _ => Err(eyre!("[!] Index {:?} is not Class but {:?}", index, class)),
     }
@@ -857,6 +859,27 @@ impl ConstantPool {
         name_and_type
       )),
     }
+  }
+
+  /// ConstantPool::klass_ref_index_at: the entry of the class that an entry is, or that has its field or method.
+  pub(crate) fn class_index_of(&self, index: ju2) -> Option<ju2> {
+    match &self.resolve_index(index).ok()?.info {
+      CpInfoInfoEnum::Class(_) => Some(index),
+      CpInfoInfoEnum::Fieldref(info) => Some(info.get_class_index()),
+      CpInfoInfoEnum::Methodref(info) | CpInfoInfoEnum::Interfaceref(info) => Some(info.get_class_index()),
+      CpInfoInfoEnum::MethodHandle(info) => self.class_index_of(info.get_reference_index()),
+      _ => None,
+    }
+  }
+
+  #[inline]
+  pub(crate) fn is_class_resolved(&self, index: ju2) -> bool {
+    self.resolved_classes.get().and_then(|bits| bits.get(index as usize / 64))
+      .is_some_and(|word| word.load(Ordering::Acquire) >> (index % 64) & 1 != 0)
+  }
+  pub(crate) fn set_class_resolved(&self, index: ju2) {
+    let bits = self.resolved_classes.get_or_init(|| (0..self.size().div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+    if let Some(word) = bits.get(index as usize / 64) { word.fetch_or(1 << (index % 64), Ordering::Release); }
   }
 
   pub(crate) fn resolve_class(&self, index: ju2) -> Result<ju2> {

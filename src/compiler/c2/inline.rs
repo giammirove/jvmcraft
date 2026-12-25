@@ -219,7 +219,11 @@ impl<'a> Parser<'a> {
         if let CallTarget::Method(m) = target {
             // SAFETY: methods stay as long as the VM.
             let method = unsafe { &*m };
-            if result == BasicType::Object && Signature::of(method).result == result { ty = method.get_descriptor().rsplit(')').next().map(|d| self.declared_type(d)); }
+            if result == BasicType::Object && Signature::of(method).result == result {
+                // SAFETY: the holder outlives its method.
+                let pool = crate::compiler::ci::constant_pool::ConstantPool { vm: self.vm, holder: unsafe { &*method.holder() } };
+                ty = method.get_descriptor().rsplit(')').next().map(|d| self.declared_type_in(&pool, d));
+            }
         }
         self.call_java(target, args, ty, Resume::After { result, in_vm_result: false })
     }

@@ -707,7 +707,7 @@ impl Heap {
                 .ok_or_else(|| eyre!("something went wrong in alloc string"))?);
         }
 
-        let all_latin1 = value.chars().all(|c| (c as u32) <= 0xFF);
+        let all_latin1 = super::arguments::flags().CompactStrings && value.chars().all(|c| (c as u32) <= 0xFF);
 
         let (arr, coder): (Vec<u8>, i32) = if all_latin1 {
             (value.chars().map(|c| c as u8).collect(), 0)
@@ -730,7 +730,7 @@ impl Heap {
 
     /// java_lang_String::create_from_unicode: a new String, which isn't interned.
     pub(crate) fn new_string(&mut self, loader: &mut ClassLoader, units: &[u16]) -> Result<ju4> {
-        let is_latin1 = units.iter().all(|&u| u <= 0xFF);
+        let is_latin1 = super::arguments::flags().CompactStrings && units.iter().all(|&u| u <= 0xFF);
         let bytes: Vec<u8> = if is_latin1 { units.iter().map(|&u| u as u8).collect() } else { units.iter().flat_map(|u| u.to_le_bytes()).collect() };
         let value = self.alloc_byte_array(&bytes);
         let string = self.alloc_obj(loader, "java/lang/String")?;
@@ -768,7 +768,7 @@ impl Heap {
             }
         }
 
-        let all_latin1 = units.iter().all(|&u| u <= 0xFF);
+        let all_latin1 = super::arguments::flags().CompactStrings && units.iter().all(|&u| u <= 0xFF);
         let (arr, coder): (Vec<u8>, i32) = if all_latin1 {
             (units.iter().map(|&u| u as u8).collect(), 0)
         } else {
@@ -911,6 +911,7 @@ impl Heap {
             component = Some(comp_ref);
         }
 
+        let name_of_file = crate::class_loader::dictionary::symbolic_name(classname);
         let is_hidden = loader.find_loaded_class(classname).is_some_and(|c| c.is_hidden_class);
 
         let display_name = if is_hidden {
@@ -924,7 +925,7 @@ impl Heap {
             let slash_pos = classname.rfind('/').unwrap_or(0);
             format!("{}{}", class_to_dotclass(&classname[..slash_pos]), &classname[slash_pos..])
         } else {
-            class_to_dotclass(classname)
+            class_to_dotclass(&name_of_file)
         };
         // The name of an array class has that of its elements.
         let component_name = component.map(|c| self.get_string(self.get_obj_view(c)?.get_field("name")?.as_ref())).transpose()?;
@@ -953,20 +954,20 @@ impl Heap {
             && !types::is_primitive(classname)
             && loader
                 .modulemanager
-                .get_module_by_class(classname)
+                .get_module_by_class(&name_of_file)
                 .map(|m| crate::runtime::modulemanager::is_classpath_module(m.get_name()))
                 .unwrap_or(false);
         if is_user_class && app_cl.is_some() {
             obj_mod.put_field("classLoader", app_cl.unwrap())?;
         } else {
             // The loader that its module is defined to.
-            let module = loader.modulemanager.get_module_by_class(classname).map_or(0, |m| m.get_obj_ref());
+            let module = loader.modulemanager.get_module_by_class(&name_of_file).map_or(0, |m| m.get_obj_ref());
             let of_module = if module == 0 || is_hidden || types::is_primitive(classname) { types::Slot::NULL } else { self.get_obj_view(module)?.get_field("loader")? };
             obj_mod.put_field("classLoader", of_module)?;
         }
 
         if !is_hidden && !types::is_primitive(classname) && !classname.starts_with("[") {
-            if let Ok(module) = loader.modulemanager.get_module_by_class(classname) {
+            if let Ok(module) = loader.modulemanager.get_module_by_class(&name_of_file) {
                 // On the classpath: the unnamed module of the application's loader.
                 let module = match app_cl { Some(cl) if is_user_class && !cl.is_null() => self.get_obj_view(cl.as_ref())?.get_field("unnamedModule")?, _ => types::Slot::obj_ref(module.get_obj_ref()) };
                 obj_mod.put_field("module", module)?;
@@ -1192,9 +1193,10 @@ impl Heap {
 
         let class_ref = self.get_class_instance(loader, classname)?.get_ref();
         let name_ref = self.alloc_string(loader, &class_to_dotclass(field.get_name()))?;
-        let type_class_ref = self
-            .get_class_instance(loader, &descriptor_to_classname(field.get_descriptor()))?
-            .get_ref();
+        // The caller has resolved it.
+        let ty = descriptor_to_classname(field.get_descriptor());
+        let ty = loader.get(classname)?.known_class(&ty).ok_or_else(|| eyre!("{ty} isn't resolved"))?.into_owned();
+        let type_class_ref = self.get_class_instance(loader, &ty)?.get_ref();
         let obj = self.get_obj_view(obj_ref)?;
 
         obj.put_field("clazz", types::Slot::obj_ref(class_ref))?;
@@ -1587,41 +1589,15 @@ impl Heap {
             types::Slot::NULL
         };
 
-        let ret_type = get_return_type_classname(param_types);
+        // The caller has resolved them (`resolve_methods_for_reflection`).
+        let holder = loader.get(declaring_classname)?;
+        let vm_name = |name: String| holder.known_class(&name).map(|n| n.into_owned()).ok_or_else(|| eyre!("{name} isn't resolved"));
+        let ret_type = vm_name(get_return_type_classname(param_types))?;
+        let param_types = get_argument_classnames(param_types).into_iter().map(vm_name).collect::<Result<Vec<_>>>()?;
 
-        if !self.has_class_instance(&ret_type) {
-            debug!("ALLOC {}", ret_type);
-            if self.alloc_class_obj(loader, &ret_type).is_err() && !self.has_class_instance("java/lang/Object") {
-                self.alloc_class_obj(loader, "java/lang/Object")?;
-            }
-        }
-
-        let ret_class_obj_ref = if self.has_class_instance(&ret_type) {
-            self.get_class_instance(loader, &ret_type)?.get_ref()
-        } else {
-            self.get_class_instance(loader, "java/lang/Object")?
-                .get_ref()
-        };
-
-        let param_types = get_argument_classnames(param_types);
-
+        let ret_class_obj_ref = self.get_class_instance(loader, &ret_type)?.get_ref();
         let mut param_types_args: Vec<types::Slot> = vec![];
-
-        for p in param_types {
-            let p = &p;
-
-            if !self.has_class_instance(p) && self.alloc_class_obj(loader, p).is_err() {
-                if !self.has_class_instance("java/lang/Object") {
-                    self.alloc_class_obj(loader, "java/lang/Object")?;
-                }
-                let class = self.get_class_instance(loader, "java/lang/Object")?;
-                param_types_args.push(types::Slot::obj_ref(class.get_ref()));
-                continue;
-            }
-
-            let class = self.get_class_instance(loader, p)?;
-            param_types_args.push(types::Slot::obj_ref(class.get_ref()));
-        }
+        for p in &param_types { param_types_args.push(types::Slot::obj_ref(self.get_class_instance(loader, p)?.get_ref())); }
 
         let param_types_args_len = param_types_args.len();
 
@@ -1640,9 +1616,7 @@ impl Heap {
         // Non-null array required: Method.toString() iterates it for `throws`.
         let mut exc_args = vec![];
         for exc_name in method.get_thrown_exceptions() {
-            if let Ok(c) = self.get_class_instance(loader, &exc_name) {
-                exc_args.push(types::Slot::obj_ref(c.get_ref()));
-            }
+            exc_args.push(types::Slot::obj_ref(self.get_class_instance(loader, &exc_name)?.get_ref()));
         }
         let exc_len = exc_args.len();
         let exception_types_ref = self.alloc_array("Ljava/lang/Class;", exc_args, exc_len)?;

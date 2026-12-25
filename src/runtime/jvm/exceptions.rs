@@ -129,7 +129,7 @@ impl JavaThread {
             let code = if method.is_null() { None } else { unsafe { &*method }.get_code() };
             while let (Some(code), true) = (code, bci > 0) {
                 // SAFETY: ClassFiles are Box-pinned for the VM's lifetime.
-                match code.exception_handler_for(vm_mut!(self, class_loader), bci - 1, unsafe { &*ex_klass }) {
+                match self.exception_handler_for(unsafe { &*method }, code, bci - 1, unsafe { &*ex_klass }, &mut exc) {
                     Ok(Some(handler_pc)) => {
                         // JVMS §6.5 (athrow): the handler's operand stack holds
                         // only the exception.
@@ -153,6 +153,23 @@ impl JavaThread {
             self.pop_frame();
         }
         Ok(None)
+    }
+
+    /// `Code::exception_handler_for` in a method that has thrown `exception`. Loading a catch type runs
+    /// Java code, which can move that.
+    pub(crate) fn exception_handler_for(
+        &mut self, method: &crate::class_loader::methods::MethodInfo, code: &crate::class_loader::attributes::Code, bci: ju2,
+        class: &crate::class_loader::class_file::ClassFile, exception: &mut ju4,
+    ) -> std::result::Result<Option<ju2>, (ju2, color_eyre::Report)> {
+        let root = self.gc_root(*exception);
+        // SAFETY: the holder outlives its method.
+        let holder = unsafe { &*method.holder() };
+        let found = code.exception_handler_for(&mut |name| {
+            let name = self.resolve_class_for(holder, name)?;
+            Ok(vm!(self, class_loader).get(&name)? as *const _)
+        }, bci, class);
+        *exception = root.get();
+        found
     }
 
     /// The class of `obj_ref`, its supers built for is_subtype_of.

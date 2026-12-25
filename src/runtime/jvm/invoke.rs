@@ -3,6 +3,7 @@ use super::*;
 impl JavaThread {
     // https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html#jvms-6.5.invokestatic
     pub(crate) fn exec_invokestatic(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut().unwrap().read_ju2() {
             Ok(v) => v,
             Err(e) => {
@@ -262,6 +263,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_invokevirtual(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut().unwrap().read_ju2() {
             Ok(v) => v,
             Err(e) => {
@@ -533,6 +535,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_invokespecial(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut().unwrap().read_ju2() {
             Ok(v) => v,
             Err(e) => {
@@ -685,6 +688,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_invokeinterface(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut().unwrap().read_ju2() {
             Ok(v) => v,
             Err(e) => {
@@ -929,6 +933,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_getfield(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         if let Err(e) = self.getfield() {
             let exc = self.report_to_exception(&e);
             self.pending_exception = Some(exc.0);
@@ -965,6 +970,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_putfield(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         if let Err(e) = self.putfield() {
             let exc = self.report_to_exception(&e);
             self.pending_exception = Some(exc.0);

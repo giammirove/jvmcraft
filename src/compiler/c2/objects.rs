@@ -44,17 +44,20 @@ pub(super) fn type_of_known(vm: &Ci, value: &FieldValue, cell: Cell) -> Type {
 impl<'a> Parser<'a> {
     /// What a field, a parameter or a result with this descriptor can be. The verifier doesn't
     /// check interfaces, so they tell nothing.
-    pub(super) fn declared_type(&self, descriptor: &str) -> Type {
+    pub(super) fn declared_type(&self, descriptor: &str) -> Type { self.declared_type_in(&self.scope.pool, descriptor) }
+
+    /// The same for a descriptor in another class.
+    pub(super) fn declared_type_in(&self, pool: &crate::compiler::ci::constant_pool::ConstantPool<'a>, descriptor: &str) -> Type {
         let any = Type::any(Kind::Ref);
         let element = descriptor.trim_start_matches('[');
         let is_primitive = !element.starts_with('L');
         if !is_primitive {
             let name = element.trim_start_matches('L').trim_end_matches(';');
-            if self.vm.loaded_class(name).is_none_or(|c| c.is_interface()) { return any; }
+            if pool.class_by_name(name).is_none_or(|c| c.is_interface()) { return any; }
         }
         let name = if descriptor.starts_with('[') { descriptor } else { &element[1..element.len() - 1] };
         // Arrays of numbers have no subclasses.
-        self.vm.loaded_class(name).map_or(any, |c| Type::Ref(instance_of(c, is_primitive && !descriptor.starts_with("[["))))
+        pool.class_by_name(name).map_or(any, |c| Type::Ref(instance_of(c, is_primitive && !descriptor.starts_with("[["))))
     }
 
     fn object_type(&self, address: usize) -> Type { object_type(self.vm, address) }
@@ -578,7 +581,7 @@ impl<'a> Parser<'a> {
         let mut found = vec![];
         for (depth, scope) in std::iter::once(&self.scope).chain(self.callers.iter().rev().map(|c| &c.scope)).enumerate() {
             for (bci, catch_type) in scope.handlers.covering_with_types(scope.bci) {
-                let class = match catch_type { None => None, Some(name) => Some(self.vm.loaded_class(name)?) };
+                let class = match catch_type { None => None, Some(name) => Some(scope.pool.class_by_name(name)?) };
                 match class.map_or(Some(true), |c| is_subtype(thrown.class()?, thrown.is_exact, c)) {
                     Some(true) => { found.push((depth, bci, None)); return Some(found); }
                     Some(false) => {}

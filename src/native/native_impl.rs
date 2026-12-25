@@ -1074,34 +1074,34 @@ impl JavaThread {
     let mut class = internal_name.clone();
     if let Some(element) = element {
       if loader.is_null() {
-        // With the VM's names.
         if !vm!(self, class_loader).modulemanager.is_boot_class(element) { return Err(not_found(self, &internal_name)); }
-        if let Err(e) = vm!(self, class_loader).load_class(element) {
-          return Err(if e.to_string().starts_with("ClassNotFoundException: ") { not_found(self, &internal_name) } else { e });
+        match self.resolve_or_null(0, &internal_name) {
+          Ok(found) => class = found.expect("an error otherwise"),
+          Err(e) => return Err(if e.to_string().starts_with("ClassNotFoundException: ") { not_found(self, &internal_name) } else { e }),
         }
       } else {
-        let java_name = element.replace('/', ".");
-        let mirror = match self.find_loaded_class(loader.as_ref(), element)? {
-          Some(mirror) => types::Slot::obj_ref(mirror),
-          None => {
-            // SystemDictionary::load_instance_class_impl: the loader is asked in Java.
-            let kind = vm!(self, heap).get_obj_view(loader.as_ref())?.get_classname().to_owned();
-            let loader = self.gc_root(loader.as_ref());
-            let name = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &java_name)?;
-            let mirror = self.call_and_resolve_method(&kind, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[types::Slot::obj_ref(loader.get()), types::Slot::obj_ref(name)])?;
-            if self.has_pending() { return Ok(types::Slot::NONE); }
-            mirror
-          }
-        };
-        if mirror.is_null() { return Err(not_found(self, &java_name)); }
-        // By the VM's name, which is another one if two loaders have a class of this name.
-        let found = vm!(self, heap).mirror_name(mirror.as_ref())?.to_string();
-        class = if element.len() == internal_name.len() { found } else { internal_name.replace(element, &found) };
+        match self.resolve_or_null(loader.as_ref(), &internal_name)? {
+          Some(found) => class = found,
+          None => return Err(not_found(self, &element.replace('/', "."))),
+        }
       }
     }
     vm!(self, class_loader).load_class(&class)?;
     if initialize { self.init_class(&class)?; }
     Ok(types::Slot::obj_ref(vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &class)?.get_ref()))
+  }
+
+  /// Reflection::new_method and new_constructor resolve the types of the method and what it throws.
+  /// That runs Java code: the result is where the mirror is afterwards.
+  pub(crate) fn resolve_methods_for_reflection(&mut self, mirror: crate::utils::ju4, is_wanted: impl Fn(&crate::class_loader::methods::MethodInfo) -> bool) -> Result<crate::utils::ju4> {
+    let root = self.gc_root(mirror);
+    // SAFETY: classes stay as long as the VM.
+    let class = unsafe { &*vm!(self, heap).mirror_klass(mirror)? };
+    for method in class.get_methods().iter().filter(|m| is_wanted(m)) {
+      self.resolve_types_for(class, method.get_descriptor())?;
+      for thrown in method.get_thrown_exceptions() { self.resolve_class_for(class, &thrown)?; }
+    }
+    Ok(root.get())
   }
 
   pub(crate) fn exec_native_get_declared_methods0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
@@ -1117,7 +1117,7 @@ impl JavaThread {
       return Ok(types::Slot::obj_ref(array_ref));
     }
 
-    // Get the internal name of the class from the Class object
+    let class_ref = self.resolve_methods_for_reflection(class_ref, |m| !m.get_name().starts_with('<') && (!public_only || m.is_public()))?;
     let class_name = vm!(self, heap).mirror_name(class_ref)?;
 
     let class_info = vm!(self, class_loader).get(class_name)?;
@@ -1349,7 +1349,7 @@ impl JavaThread {
       return Ok(types::Slot::obj_ref(array));
     }
 
-    // Resolve the class object
+    let class_ref = self.resolve_methods_for_reflection(class_ref, |m| m.get_name() == "<init>" && (!public_only || m.is_public()))?;
     let class_name = vm!(self, heap).mirror_name(class_ref)?.to_string();
 
     let mut constructors = vec![];
@@ -1381,6 +1381,7 @@ impl JavaThread {
       let mut param_types_args = vec![];
 
       for p in param_types {
+        let p = vm!(self, class_loader).get(&class_name)?.known_class(&p).ok_or_else(|| eyre!("{p} isn't resolved"))?.into_owned();
         let class = vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &p)?;
 
         param_types_args.push(types::Slot::obj_ref(class.get_ref()));
@@ -1820,6 +1821,13 @@ impl JavaThread {
       return Ok(types::Slot::obj_ref(array_ref));
     }
 
+    // Reflection::new_field resolves the type.
+    let mirror = self.gc_root(class_obj);
+    // SAFETY: classes stay as long as the VM.
+    let class = unsafe { &*vm!(self, heap).mirror_klass(class_obj)? };
+    for field in class.get_fields().iter().filter(|f| !public_only || f.is_public()) { self.resolve_types_for(class, field.get_descriptor())?; }
+    let class_obj = mirror.get();
+
     let class = vm!(self, heap)
       .get_class_from_class_obj( vm_mut!(self, class_loader), class_obj)?;
 
@@ -1927,7 +1935,7 @@ impl JavaThread {
     }
     if !self.check_multiarray_lengths(dims.iter().map(|&d| d as i32)) { return Ok(types::Slot::NONE); }
 
-    let comp_desc = crate::utils::classname_to_descriptor(comp_classname);
+    let comp_desc = crate::utils::array_element_name(comp_classname);
     let mut array_classname = String::with_capacity(ndims + comp_desc.len());
     for _ in 0..ndims { array_classname.push('['); }
     array_classname.push_str(&comp_desc);

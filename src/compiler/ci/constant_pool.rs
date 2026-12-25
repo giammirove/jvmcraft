@@ -55,7 +55,15 @@ impl<'a> ConstantPool<'a> {
         // SAFETY: classes stay as long as the VM.
         if let Some(k) = self.holder.resolved_klass(index) { return Ok(unsafe { &*k }); }
         let name = self.holder.resolve_class_name(index as u16).map_err(|_| Unresolved)?;
-        self.vm.loaded_class(&name).ok_or(Unresolved)
+        self.class_by_name(&name).ok_or(Unresolved)
+    }
+
+    /// ciEnv::get_klass_by_name: the loaded class that the holder calls so. None also if its loader
+    /// hasn't been asked for it.
+    pub(crate) fn class_by_name(&self, name: &str) -> Option<&'a ClassFile> {
+        let class = self.vm.loaded_class(&self.holder.known_class(name)?)?;
+        // The VM hasn't read that of a built-in loader yet if another one's has the name.
+        (self.holder.is_of_java_loader() || !class.is_of_java_loader()).then_some(class)
     }
 
     /// The array class with elements of `element`.
@@ -75,7 +83,7 @@ impl<'a> ConstantPool<'a> {
     }
     pub(crate) fn field_entry(&self, index: usize) -> Result<&'a FieldEntry, Unavailable> {
         let (class, name, desc) = self.holder.resolve_field_ref(index as u16).map_err(|_| Unresolved)?;
-        let layout = self.vm.loaded_class(&class).ok_or(Unresolved)?.field_layout_if_built().ok_or(Unresolved)?;
+        let layout = self.class_by_name(&class).ok_or(Unresolved)?.field_layout_if_built().ok_or(Unresolved)?;
         // Of fields with the same name that of the most derived class comes last.
         layout.entries.iter().rev().find(|e| *e.name == *name && *e.descriptor == *desc).ok_or(Unresolved)
     }
@@ -118,7 +126,8 @@ impl<'a> ConstantPool<'a> {
 
     /// JVMS 5.4.3.2: in the class, its interfaces, its superclass.
     fn find_static_field(&self, class: &str, name: &str, desc: &str) -> Result<(&'a ClassFile, bool), Unavailable> {
-        self.search_static_field(class, name, desc)?.ok_or(Unresolved)
+        let class = self.class_by_name(class).ok_or(Unresolved)?;
+        self.search_static_field(class.get_name(), name, desc)?.ok_or(Unresolved)
     }
     fn search_static_field(&self, class: &str, name: &str, desc: &str) -> Result<Option<(&'a ClassFile, bool)>, Unavailable> {
         let class = self.vm.loaded_class(class).ok_or(Unresolved)?;

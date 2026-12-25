@@ -201,3 +201,9 @@ fn classes_named_like_primitive_types() { common::prints_the_same("TestOneLetter
 
 #[test]
 fn casts_and_array_setters() { common::prints_the_same("TestCastsAndArraySetters", &[]) }
+
+#[test]
+fn classes_through_their_loaders() { common::prints_the_same("TestLoaderResolution", &[]) }
+
+#[test]
+fn missing_classes() { common::prints_the_same("TestMissingClasses", &[]) }

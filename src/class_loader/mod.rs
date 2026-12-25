@@ -2,6 +2,7 @@ pub mod attributes;
 pub mod class_file;
 pub mod class_space;
 pub mod constant_pool;
+pub(crate) mod dictionary;
 pub mod fields;
 pub mod interfaces;
 pub mod lambda_form_compiler;

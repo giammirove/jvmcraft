@@ -292,7 +292,16 @@ pub(crate) fn get_array_element_class_name(array: &str) -> String {
   descriptor_to_classname(array.strip_prefix('[').expect("an array class"))
 }
 
+/// The descriptor of a class, in which there are no names of the VM's own.
 pub(crate) fn classname_to_descriptor(classname: &str) -> String {
+  match crate::class_loader::dictionary::symbolic_name(&array_element_name(classname)) {
+    std::borrow::Cow::Borrowed(descriptor) => descriptor.to_owned(),
+    std::borrow::Cow::Owned(descriptor) => descriptor,
+  }
+}
+
+/// What the name of an array class has behind its first `[`.
+pub(crate) fn array_element_name(classname: &str) -> String {
   if classname.starts_with("[") {
     return classname.to_owned();
   }

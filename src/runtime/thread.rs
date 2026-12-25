@@ -42,6 +42,7 @@ impl JavaThread {
             is_at_poll: false,
             tlab: super::arena::Tlab::empty(),
             scratch_roots: Vec::new(),
+            loading_supers: Vec::new(),
             jni_handles: Default::default(),
             lock_stack: super::sync::LockStack::new(),
             heap_access: std::cell::Cell::new(None),

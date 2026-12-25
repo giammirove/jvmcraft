@@ -20,6 +20,7 @@ pub(crate) mod jni_handles;
 pub(crate) mod thread;
 pub mod nativememory;
 pub mod oopmap;
+pub(crate) mod java_assertions;
 pub mod oopstorage;
 pub(crate) mod pending_references;
 pub mod ops;

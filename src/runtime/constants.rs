@@ -56,20 +56,3 @@ pub enum ConstantInfo {
     bootstrap_args: Vec<String>,
   },
 }
-
-#[derive(Debug)]
-pub(crate) struct Constants {}
-
-impl Constants {
-  pub(crate) fn is_method(flags: i32) -> bool {
-    flags & MN_IS_METHOD != 0
-  }
-
-  pub(crate) fn is_field(flags: i32) -> bool {
-    flags & MN_IS_FIELD != 0
-  }
-
-  pub(crate) fn is_constructor(flags: i32) -> bool {
-    flags & MN_IS_CONSTRUCTOR != 0
-  }
-}

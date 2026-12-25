@@ -19,6 +19,11 @@ impl JavaThread {
       .get(classname)?
       .resolve_index(index)?
       .clone();
+    if matches!(cpinfo.get_info(), CpInfoInfoEnum::MethodHandle(_) | CpInfoInfoEnum::Class(_)) {
+      // SAFETY: classes stay as long as the VM.
+      let holder = unsafe { &*(vm!(self, class_loader).get(classname)? as *const crate::class_loader::class_file::ClassFile) };
+      self.klass_at(holder, index)?;
+    }
     match cpinfo.get_info() {
       CpInfoInfoEnum::MethodHandle(_) => {
         if let Some(&known) = vm!(self, class_loader).get(classname)?.resolved_references.get(index as usize).and_then(|c| c.get()) { return Ok(types::Slot::obj_ref(known)); }
@@ -30,7 +35,7 @@ impl JavaThread {
       }
       CpInfoInfoEnum::MethodType(_) => {
         let method_type_resolved = vm!(self, class_loader).resolve_method_type(classname, index)?;
-        self.create_method_type(&method_type_resolved)
+        self.create_method_type(classname, &method_type_resolved)
       }
       CpInfoInfoEnum::String(info) => {
         let string = vm!(self, class_loader)
@@ -57,8 +62,8 @@ impl JavaThread {
         vm!(self, heap).get_obj_view(obj_ref)?.put_field("value", types::Slot::double(f64::from_bits(info.value())))?;
         Ok(types::Slot::obj_ref(obj_ref))
       }
-      CpInfoInfoEnum::Class(info) => {
-        let class_name = vm!(self, class_loader).get(classname)?.resolve_name(info.get_name_index())?;
+      CpInfoInfoEnum::Class(_) => {
+        let class_name = vm!(self, class_loader).get(classname)?.resolve_class_name(index)?;
         let r = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &class_name)?;
         Ok(types::Slot::obj_ref(r))
       }
@@ -89,9 +94,9 @@ impl JavaThread {
     let name = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), name)?;
     let name = self.gc_root(name);
     let ty = if descriptor.starts_with('(') {
-      self.create_method_type(descriptor)?.as_ref()
+      self.create_method_type(classname, descriptor)?.as_ref()
     } else {
-      vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &crate::utils::descriptor_to_classname(descriptor))?.get_ref()
+      self.type_mirror(classname, descriptor)?
     };
     let ty = self.gc_root(ty);
     let mut resolved = Vec::with_capacity(static_arguments.len());

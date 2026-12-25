@@ -9,7 +9,7 @@
 use super::frames::{CompiledFrame, JavaFrameAnchor};
 use crate::class_loader::class_file::ClassFile;
 use crate::runtime::jvm::JavaThread;
-use crate::{vm, vm_mut};
+use crate::vm;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Run VM code for the compiled method whose stack pointer was `last_sp` before the
@@ -91,7 +91,8 @@ impl JavaThread {
         let mut positions = frame.info.positions().enumerate();
         let (mut depth, (mut method, mut bci)) = positions.next()?;
         loop {
-            let klass = match self.klass_with_supers(self.pending_exception?) {
+            let mut exception = self.pending_exception?;
+            let klass = match self.klass_with_supers(exception) {
                 Ok(klass) => klass,
                 Err(e) => {
                     *recursive_exception = true;
@@ -100,8 +101,12 @@ impl JavaThread {
                 }
             };
             // SAFETY: a method outlives its code, and classes stay as long as the VM.
-            let (code, klass) = unsafe { ((*method).get_code()?, &*klass) };
-            match code.exception_handler_for(vm_mut!(self, class_loader), bci as u16, klass) {
+            let (method_there, klass) = unsafe { (&*method, &*klass) };
+            // None is pending while a catch type is loaded.
+            self.pending_exception = None;
+            let found = self.exception_handler_for(method_there, method_there.get_code()?, bci as u16, klass, &mut exception);
+            self.pending_exception = Some(exception);
+            match found {
                 Ok(Some(handler)) => match frame.nmethod.handler_entry(frame.info, depth, handler as usize) {
                     Some(pc) => return Some((depth, pc)),
                     // Unlocking the method's own lock isn't covered by its handlers.

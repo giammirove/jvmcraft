@@ -4,6 +4,7 @@ use crate::class_loader::class_file::ResolvedStaticEntry;
 impl JavaThread {
     // https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html#jvms-6.5.ldc
     pub(crate) fn exec_ldc(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_ldc().is_break() { return None; }
         let value: types::Slot = {
             let index = match self.get_current_frame_mut() {
                 Ok(f) => match f.read_ju1() {
@@ -102,9 +103,9 @@ impl JavaThread {
                     self.pending_exception = Some(exc.0);
                     return None;
                 }
-                constant_pool::CpInfoInfoEnum::Class(cl) => {
+                constant_pool::CpInfoInfoEnum::Class(_) => {
                     let class_name = match self.get_current_class() {
-                        Ok(c) => match c.resolve_name(cl.get_name_index()) {
+                        Ok(c) => match c.resolve_class_name(index) {
                             Ok(v) => v,
                             Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                         },
@@ -182,6 +183,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_ldcw(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut() {
             Ok(f) => match f.read_ju2() {
                 Ok(v) => v,
@@ -245,9 +247,9 @@ impl JavaThread {
                     self.pending_exception = Some(exc.0);
                     return None;
                 }
-                constant_pool::CpInfoInfoEnum::Class(cl) => {
+                constant_pool::CpInfoInfoEnum::Class(_) => {
                     let class_name = match self.get_current_class() {
-                        Ok(c) => match c.resolve_name(cl.get_name_index()) {
+                        Ok(c) => match c.resolve_class_name(index) {
                             Ok(v) => v,
                             Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                         },
@@ -321,6 +323,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_getstatic(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         if let Err(e) = self.getstatic() {
             let exc = self.report_to_exception(&e);
             self.pending_exception = Some(exc.0);
@@ -344,6 +347,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_putstatic(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         if let Err(e) = self.putstatic() {
             let exc = self.report_to_exception(&e);
             self.pending_exception = Some(exc.0);
@@ -382,6 +386,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_new(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let index = match self.get_current_frame_mut() {
             Ok(f) => match f.read_ju2() {
                 Ok(v) => v,
@@ -543,6 +548,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_anewarray(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let (index, info) = {
             let index = match self.get_current_frame_mut() {
                 Ok(f) => match f.read_ju2() {
@@ -598,8 +604,8 @@ impl JavaThread {
         }
 
         let class_name = match info {
-            CpInfoInfoEnum::Class(cl) => match self.get_current_class() {
-                Ok(c) => match c.resolve_name(cl.get_name_index()) {
+            CpInfoInfoEnum::Class(_) => match self.get_current_class() {
+                Ok(c) => match c.resolve_class_name(index) {
                     Ok(v) => v.clone(),
                     Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                 },
@@ -674,7 +680,8 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_multianewarray(&mut self) -> Option<types::Slot> {
-        let info = {
+        if self.resolve_class_of_instruction().is_break() { return None; }
+        let (index, info) = {
             let index = match self.get_current_frame_mut() {
                 Ok(f) => match f.read_ju2() {
                     Ok(v) => v,
@@ -693,7 +700,7 @@ impl JavaThread {
                 Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
             };
 
-            item.get_info().clone()
+            (index, item.get_info().clone())
         };
 
         let num_dimensions = match self.get_current_frame_mut() {
@@ -705,8 +712,8 @@ impl JavaThread {
         };
 
         let class_name = match info {
-            CpInfoInfoEnum::Class(cl) => match self.get_current_class() {
-                Ok(c) => match c.resolve_name(cl.get_name_index()) {
+            CpInfoInfoEnum::Class(_) => match self.get_current_class() {
+                Ok(c) => match c.resolve_class_name(index) {
                     Ok(v) => v.clone(),
                     Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                 },
@@ -782,6 +789,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_checkcast(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let obj_ref = match self.pop_stack() {
             Ok(v) => v,
             Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
@@ -895,9 +903,9 @@ impl JavaThread {
         };
 
         match info {
-            CpInfoInfoEnum::Class(class_info) => {
+            CpInfoInfoEnum::Class(_) => {
                 let class_name = match self.get_current_class() {
-                    Ok(c) => match c.resolve_name(class_info.get_name_index()) {
+                    Ok(c) => match c.resolve_class_name(index) {
                         Ok(v) => v,
                         Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                     },
@@ -982,6 +990,7 @@ impl JavaThread {
     }
 
     pub(crate) fn exec_instanceof(&mut self) -> Option<types::Slot> {
+        if self.resolve_class_of_instruction().is_break() { return None; }
         let obj_ref = match self.pop_stack() {
             Ok(v) => v,
             Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
@@ -1018,8 +1027,8 @@ impl JavaThread {
             };
 
             match &item.get_info() {
-                CpInfoInfoEnum::Class(cl_index) => {
-                    let class_name = match class.resolve_name(cl_index.get_name_index()) {
+                CpInfoInfoEnum::Class(_) => {
+                    let class_name = match class.resolve_class_name(index) {
                         Ok(v) => v,
                         Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; }
                     };

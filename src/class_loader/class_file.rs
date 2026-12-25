@@ -1520,9 +1520,7 @@ impl ClassFile {
   }
 
   pub fn resolve_class_name(&self, index: ju2) -> Result<String> {
-    let class_index = self.constant_pool.resolve_class(index)?;
-
-    self.constant_pool.resolve_name(class_index)
+    self.constant_pool.resolve_class_name(index)
   }
 
   pub fn resolve_field_ref(&self, index: ju2) -> Result<(String, String, String)> {
@@ -1822,6 +1820,12 @@ impl ClassFile {
   pub fn super_depth_if_built(&self) -> Option<u8> {
     let d = self.super_depth.load(std::sync::atomic::Ordering::Acquire);
     if (d as usize) <= PRIMARY_SUPER_LIMIT { Some(d) } else { None }
+  }
+
+  /// Before the class is there for anybody.
+  pub(crate) fn set_supers(&mut self, superclass: String, interfaces: Vec<String>) {
+    self.super_class_name = superclass;
+    self.interfaces = interfaces::Interfaces::of(interfaces);
   }
 
   pub fn get_parent_name(&self) -> &str {

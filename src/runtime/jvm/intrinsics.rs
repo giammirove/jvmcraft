@@ -524,12 +524,8 @@ impl JavaThread {
                 // alloc_string (which interns via self.strings) would mean
                 // `Integer.toString(42) == Integer.toString(42)` returns true
                 // in our impl but false in HotSpot — a behavioral divergence.
-                let str_arr_ref = vm!(self, heap).alloc_byte_array(s.as_bytes());
-                let str_ref = vm!(self, heap)
-                    .alloc_obj(vm_mut!(self, class_loader), "java/lang/String")?;
-                let str_obj = vm!(self, heap).get_obj_view(str_ref)?;
-                str_obj.new_field("value", types::Slot::obj_ref(str_arr_ref))?;
-                str_obj.new_field("coder", types::Slot::int(0))?; // LATIN1
+                let units: Vec<u16> = s.bytes().map(u16::from).collect();
+                let str_ref = vm!(self, heap).new_string(vm_mut!(self, class_loader), &units)?;
                 self.push_stack(types::Slot::obj_ref(str_ref))?;
                 Ok(Some(()))
             }

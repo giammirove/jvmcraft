@@ -8,7 +8,7 @@ use crate::{
   },
   utils::{
     classname_to_descriptor, descriptor_to_classname,
-    get_parameters_type_descriptor, get_return_type_classname, ju1, ju2, ju4,
+    get_parameters_type_descriptor, ju1, ju2, ju4,
     parse_parameter_types,
   },
 };
@@ -197,9 +197,9 @@ impl JavaThread {
     let (ref_kind, descriptor) = (constant.get_ref_kind(), constant.get_method_type());
     // Making the type runs Java code, which can move other objects.
     let ty = if descriptor.starts_with('(') {
-      self.create_method_type(descriptor)?.as_ref()
+      self.create_method_type(caller, descriptor)?.as_ref()
     } else {
-      vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &descriptor_to_classname(descriptor))?.get_ref()
+      self.type_mirror(caller, descriptor)?
     };
     let ty = self.gc_root(ty);
     let name = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), constant.get_method_name())?;
@@ -221,26 +221,33 @@ impl JavaThread {
     )
   }
 
-  pub(crate) fn create_method_type(&mut self, method_type: &str) -> Result<types::Slot> {
+  /// The mirror of the type with this descriptor in the class `caller`.
+  pub(crate) fn type_mirror(&mut self, caller: &str, descriptor: &str) -> Result<crate::utils::ju4> {
+    // SAFETY: classes stay as long as the VM.
+    let holder = unsafe { &*(vm!(self, class_loader).get(caller)? as *const crate::class_loader::class_file::ClassFile) };
+    self.resolve_types_for(holder, descriptor)?;
+    let name = descriptor_to_classname(descriptor);
+    let name = holder.known_class(&name).ok_or_else(|| eyre!("{name} isn't resolved"))?;
+    Ok(vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &name)?.get_ref())
+  }
+
+  /// SystemDictionary::find_method_handle_type, for the class `caller`.
+  pub(crate) fn create_method_type(&mut self, caller: &str, method_type: &str) -> Result<types::Slot> {
     debug!("Creating method type");
 
-    let return_type_str = get_return_type_classname(method_type);
+    let return_type = &method_type[method_type.find(')').map_or(0, |end| end + 1)..];
     let parameter_type_str = get_parameters_type_descriptor(method_type);
     let parameter_types_str = parse_parameter_types(parameter_type_str);
 
-    debug!("MethodType Rtype {}", return_type_str);
-
-    let return_type_class_ref = vm!(self, heap)
-      .get_class_instance( vm_mut!(self, class_loader), &return_type_str)?
-      .get_ref();
+    // That can run Java code, so all of them come before the first mirror.
+    // SAFETY: classes stay as long as the VM.
+    let holder = unsafe { &*(vm!(self, class_loader).get(caller)? as *const crate::class_loader::class_file::ClassFile) };
+    self.resolve_types_for(holder, method_type)?;
+    let return_type_class_ref = self.type_mirror(caller, return_type)?;
 
     let mut parameter_type_class_refs: Vec<types::Slot> = vec![];
     for pt in parameter_types_str {
-      parameter_type_class_refs.push(types::Slot::obj_ref(
-        vm!(self, heap)
-          .get_class_instance( vm_mut!(self, class_loader), &descriptor_to_classname(pt))?
-          .get_ref(),
-      ));
+      parameter_type_class_refs.push(types::Slot::obj_ref(self.type_mirror(caller, pt)?));
     }
 
     let method_parameters_array_ref =

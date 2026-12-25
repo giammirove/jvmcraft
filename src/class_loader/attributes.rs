@@ -2,7 +2,6 @@ use std::sync::Arc;
 use crate::{class_loader::constant_pool::*, utils::*};
 use color_eyre::eyre::{eyre, Result};
 
-use super::loader::ClassLoader;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -100,12 +99,12 @@ impl ExceptionTableEntry {
     self.start_pc <= bci && bci < self.end_pc
   }
 
-  /// The resolved catch type; loads the class the first time.
-  fn catch_klass(&self, loader: &mut ClassLoader) -> Result<&crate::class_loader::class_file::ClassFile> {
+  /// The resolved catch type; `resolve` loads the class the first time.
+  fn catch_klass(&self, resolve: &mut dyn FnMut(&str) -> Result<*const crate::class_loader::class_file::ClassFile>) -> Result<&crate::class_loader::class_file::ClassFile> {
     use std::sync::atomic::Ordering;
     let mut k = self.catch_klass.load(Ordering::Acquire) as *const crate::class_loader::class_file::ClassFile;
     if k.is_null() {
-      k = loader.get(&self.catch_type)?;
+      k = resolve(&self.catch_type)?;
       self.catch_klass.store(k as *mut _, Ordering::Release);
     }
     // SAFETY: ClassFiles are Box-pinned for the VM's lifetime.
@@ -400,13 +399,13 @@ impl Code {
   /// a catch type fails, the error comes with that entry's handler bci.
   pub(crate) fn exception_handler_for(
     &self,
-    loader: &mut ClassLoader,
+    resolve: &mut dyn FnMut(&str) -> Result<*const crate::class_loader::class_file::ClassFile>,
     bci: ju2,
     ex_klass: &crate::class_loader::class_file::ClassFile,
   ) -> std::result::Result<Option<ju2>, (ju2, color_eyre::Report)> {
     for entry in self.exception_table.iter().filter(|e| e.covers(bci)) {
       if entry.is_catch_all() { return Ok(Some(entry.handler_pc)); }
-      let k = entry.catch_klass(loader).map_err(|e| (entry.handler_pc, e))?;
+      let k = entry.catch_klass(resolve).map_err(|e| (entry.handler_pc, e))?;
       // Every superclass of a class with built supers has them built too.
       if k.super_depth_if_built().is_some_and(|d| ex_klass.is_subtype_of(k, d)) {
         return Ok(Some(entry.handler_pc));
@@ -1382,7 +1381,7 @@ impl EnclosingMethod {
   }
 
   pub(crate) fn define_in_method(&self) -> bool {
-    self.method_name.is_empty()
+    !self.method_name.is_empty()
   }
 
   pub(crate) fn get_method_name(&self) -> &str {

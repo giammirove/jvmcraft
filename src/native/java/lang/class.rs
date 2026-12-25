@@ -1,3 +1,4 @@
+use crate::class_loader::dictionary::symbolic_name;
 use color_eyre::eyre::{eyre, Result};
 use core::panic;
 
@@ -99,8 +100,11 @@ impl JavaThread {
   /// `("desiredAssertionStatus0", "(Ljava/lang/Class;)Z")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_class_desired_assertion_status0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let ret_value = types::Slot::int(false as i32);
-    Ok(ret_value)
+    // JVM_DesiredAssertionStatus
+    let class = args.params[0].as_ref();
+    let is_system_class = vm!(self, heap).get_obj_view(class)?.get_field("classLoader")?.is_null();
+    let class = symbolic_name(vm!(self, heap).mirror_name(class)?);
+    Ok(types::Slot::int(crate::runtime::arguments::arguments().assertions.enabled(&class, is_system_class) as i32))
   }
 
   /// `("getRawAnnotations", "()[B")`
@@ -238,8 +242,10 @@ impl JavaThread {
   fn nat_class_get_record_components0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     // java_lang_reflect_RecordComponent::create
     let [this_ref] = self.init_class_with("java/lang/reflect/RecordComponent", [args.recv().as_ref()])?;
-    let class_name = vm!(self, heap).mirror_name(this_ref)?;
-    let class = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref)?;
+    let class_name = vm!(self, heap).mirror_name(this_ref)?.to_owned();
+    let class_name = class_name.as_str();
+    // SAFETY: classes stay as long as the VM.
+    let class = unsafe { &*(vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref)? as *const crate::class_loader::class_file::ClassFile) };
     let comp_info: Option<Vec<(String, String, Option<String>)>> = class.get_record().map(|r| {
       r.get_components().iter().map(|c| {
         let n = class.resolve_name(c.get_name_index()).unwrap_or_default();
@@ -248,6 +254,12 @@ impl JavaThread {
         (n, d, sig)
       }).collect()
     });
+    let this_ref = if let Some(components) = &comp_info {
+      let mirror = self.gc_root(this_ref);
+      for (_, descriptor, _) in components { self.resolve_types_for(class, descriptor)?; }
+      let is_accessor = |m: &crate::class_loader::methods::MethodInfo| components.iter().any(|(name, _, _)| m.get_name() == name && m.get_descriptor().starts_with("()"));
+      self.resolve_methods_for_reflection(mirror.get(), is_accessor)?
+    } else { this_ref };
     if let Some(components) = comp_info {
       let count = components.len();
       let mut elems = Vec::with_capacity(count);
@@ -260,6 +272,7 @@ impl JavaThread {
         vm!(self, heap).get_obj_view(rc_ref)?.put_field("clazz", types::Slot::obj_ref(this_ref))?;
         // type: Class<?> — convert descriptor to class name and get Class object
         let type_class_name = crate::utils::descriptor_to_classname(comp_desc);
+        let type_class_name = class.known_class(&type_class_name).ok_or_else(|| eyre!("{type_class_name} isn't resolved"))?;
         let type_class_ref = vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &type_class_name)?.get_ref();
         vm!(self, heap).get_obj_view(rc_ref)?.put_field("type", types::Slot::obj_ref(type_class_ref))?;
         // accessor: Method — create a Method object for the component accessor
@@ -298,7 +311,7 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_class_get_simple_binary_name0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     let this_ref = args.recv().as_ref();
-    let class_name = vm!(self, heap).mirror_name(this_ref)?;
+    let class_name = symbolic_name(vm!(self, heap).mirror_name(this_ref)?);
     // HotSpot: look in InnerClasses attribute for this class's entry and return inner_name.
     let simple_name = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref).ok().and_then(|c| {
       c.get_inner_classes().and_then(|ic| {
@@ -501,8 +514,11 @@ impl JavaThread {
       // null (Class.getEnclosingMethod handles the null method). Returning NULL
       // here would make isLocalOrAnonymousClass() false and break
       // isAnonymousClass()/getSimpleName() for anonymous classes.
+      // SAFETY: classes stay as long as the VM.
+      let holder = unsafe { &*(class as *const crate::class_loader::class_file::ClassFile) };
+      let enclosing = self.resolve_class_for(holder, cp.get_classname())?;
       let declaring_class_obj = vm!(self, heap)
-        .alloc_class_obj( vm_mut!(self, class_loader), cp.get_classname())?;
+        .alloc_class_obj( vm_mut!(self, class_loader), &enclosing)?;
       let (name_slot, desc_slot) = if cp.define_in_method() {
         let name_str = vm!(self, heap)
           .alloc_string( vm_mut!(self, class_loader), cp.get_method_name())?;
@@ -541,8 +557,10 @@ impl JavaThread {
     let ret_value = if let Some(inner_classes) = class.get_inner_classes() {
       let mut found = types::Slot::NULL;
       for entry in inner_classes.get_inner_classes() {
-        if entry.get_inner_class_name() == classname && !entry.get_outer_class_name().is_empty() {
-          let outer_name = entry.get_outer_class_name().to_owned();
+        if entry.get_inner_class_name() == symbolic_name(classname) && !entry.get_outer_class_name().is_empty() {
+          // SAFETY: classes stay as long as the VM.
+          let holder = unsafe { &*(class as *const crate::class_loader::class_file::ClassFile) };
+          let outer_name = self.resolve_class_for(holder, entry.get_outer_class_name())?;
           let outer_class = vm!(self, heap)
             .get_class_instance( vm_mut!(self, class_loader), &outer_name)?
             .get_ref();
@@ -576,13 +594,16 @@ impl JavaThread {
         // Collect names first to avoid holding the ClassFile borrow across allocs.
         let mut names: Vec<String> = vec![];
         for entry in inner_classes.get_inner_classes() {
-          if entry.get_outer_class_name() == classname
+          if entry.get_outer_class_name() == symbolic_name(classname)
             && !entry.get_name().is_empty()
             && !entry.get_inner_class_info_name().is_empty()
           {
             names.push(entry.get_inner_class_info_name().to_owned());
           }
         }
+        // SAFETY: classes stay as long as the VM.
+        let holder = unsafe { &*(class as *const crate::class_loader::class_file::ClassFile) };
+        for name in &mut names { *name = self.resolve_class_for(holder, name)?; }
         for name in names {
           let class_ref = vm!(self, heap)
             .get_class_instance(vm_mut!(self, class_loader), &name)?
@@ -643,8 +664,12 @@ impl JavaThread {
     let Some(host_name) = attr_host else {
       return Ok(class_name.to_string());
     };
-    fn package_of(name: &str) -> &str {
-      name.rfind('/').map(|i| &name[..i]).unwrap_or("")
+    // SAFETY: classes stay as long as the VM.
+    let holder = unsafe { &*(vm!(self, class_loader).get(class_name)? as *const crate::class_loader::class_file::ClassFile) };
+    let Ok(host_name) = self.resolve_class_for(holder, &host_name) else { return Ok(class_name.to_string()) };
+    fn package_of(name: &str) -> String {
+      let name = symbolic_name(name);
+      name.rfind('/').map(|i| name[..i].to_owned()).unwrap_or_default()
     }
     // klass_at resolves the host first; a CP class entry naming an array is
     // never an instance klass ("host is not an instance class").
@@ -660,7 +685,7 @@ impl JavaThread {
     }
     let is_member = host.get_nest_members().is_some_and(|nm| {
       nm.get_classes().iter().any(|&idx| {
-        host.resolve_class_name(idx).is_ok_and(|n| n == class_name)
+        host.resolve_class_name(idx).is_ok_and(|n| symbolic_name(&n) == symbolic_name(class_name))
       })
     });
     Ok(if is_member { host_name } else { class_name.to_string() })
@@ -695,12 +720,14 @@ impl JavaThread {
         None => Vec::new(),
       }
     };
+    // SAFETY: classes stay as long as the VM.
+    let holder = unsafe { &*(vm!(self, class_loader).get(&host)? as *const crate::class_loader::class_file::ClassFile) };
+    let mut resolved = vec![];
+    // A failure is cleared, and the entry skipped.
+    for member in member_names.iter().filter(|m| !m.starts_with('[')) { resolved.extend(self.resolve_class_for(holder, member)); }
     let host_ref = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &host)?;
     let mut mirrors: Vec<types::Slot> = vec![types::Slot::obj_ref(host_ref)];
-    for member in &member_names {
-      if member.starts_with('[') {
-        continue; // not an instance class
-      }
+    for member in &resolved {
       if vm_mut!(self, class_loader).get(member).is_err() {
         continue; // resolution failure: HotSpot clears it and skips the entry
       }

@@ -9,6 +9,7 @@ use crate::{
   utils::dotclass_to_class,
 };
 use crate::class_loader::class_space::ClassBox;
+use crate::class_loader::dictionary::namesake;
 use color_eyre::eyre::{eyre, Result};
 use log::warn;
 
@@ -24,6 +25,7 @@ impl JavaThread {
       ("findLoadedClass0", "(Ljava/lang/String;)Ljava/lang/Class;") => Self::nat_classloader_find_loaded_class0,
       // HotSpot: ClassLoader.c Java_java_lang_ClassLoader_defineClass1
       ("defineClass1", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;") => Self::nat_classloader_define_class1,
+      ("retrieveDirectives", "()Ljava/lang/AssertionStatusDirectives;") => Self::nat_classloader_retrieve_directives,
       _ => Self::nat_classloader,
     }
   }
@@ -54,6 +56,25 @@ impl JavaThread {
     Ok(types::Slot::obj_ref(self.find_loaded_class(args.recv().as_ref(), &class)?.unwrap_or(0)))
   }
 
+  /// `("retrieveDirectives", "()Ljava/lang/AssertionStatusDirectives;")`: JavaAssertions::createAssertionStatusDirectives
+  fn nat_classloader_retrieve_directives(&mut self, _: &crate::native::native_args::NativeArgs, _: &str, _: &str, _: &str) -> Result<types::Slot> {
+    const DIRECTIVES: &str = "java/lang/AssertionStatusDirectives";
+    self.init_class(DIRECTIVES)?;
+    let assertions = &crate::runtime::arguments::arguments().assertions;
+    let directives = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), DIRECTIVES)?;
+    for (list, names_field, enabled_field) in [(&assertions.packages, "packages", "packageEnabled"), (&assertions.classes, "classes", "classEnabled")] {
+      let mut names = vec![];
+      for (name, _) in list { names.push(types::Slot::obj_ref(vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &class_to_dotclass(name))?)); }
+      let names = vm!(self, heap).alloc_array("java/lang/String", names, list.len())?;
+      let enabled = vm!(self, heap).alloc_array("boolean", list.iter().map(|(_, enable)| types::Slot::int(*enable as i32)).collect(), list.len())?;
+      let directives = vm!(self, heap).get_obj_view(directives)?;
+      directives.put_field(names_field, types::Slot::obj_ref(names))?;
+      directives.put_field(enabled_field, types::Slot::obj_ref(enabled))?;
+    }
+    vm!(self, heap).get_obj_view(directives)?.put_field("deflt", types::Slot::int(assertions.user_default as i32))?;
+    Ok(types::Slot::obj_ref(directives))
+  }
+
   /// `("defineClass1", "(Ljava/lang/ClassLoader;Ljava/lang/String;[BIILjava/security/ProtectionDomain;Ljava/lang/String;)Ljava/lang/Class;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_classloader_define_class1(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -74,11 +95,14 @@ impl JavaThread {
   /// from which JVM_FindLoadedClass loads a class that isn't loaded yet
   /// (SystemDictionaryShared::find_or_load_shared_class): the VM reads those classes itself.
   pub(crate) fn find_loaded_class(&mut self, loader: ju4, class: &str) -> Result<Option<ju4>> {
+    if let Some(known) = self.dictionary_of(loader)?.find(class) {
+      return vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known).map(Some);
+    }
     if let Some(mirror) = self.find_defined_class(loader, class)? { return Ok(Some(mirror)); }
-    let kind = vm!(self, heap).get_obj_view(loader)?.get_classname().to_owned();
-    if class.starts_with('[') || crate::runtime::types::is_primitive(class) || !crate::runtime::types::check_type(vm_mut!(self, class_loader), "jdk/internal/loader/BuiltinClassLoader", &kind)?
-      || vm!(self, class_loader).modulemanager.is_boot_class(class) || vm!(self, class_loader).load_class(class).is_err() { return Ok(None); }
-    vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), class)?;
+    if class.starts_with('[') || crate::runtime::types::is_primitive(class) || !self.is_built_in_loader(loader)?
+      || vm!(self, class_loader).modulemanager.is_boot_class(class) { return Ok(None); }
+    let Ok(known) = vm!(self, class_loader).load_built_in(class) else { return Ok(None) };
+    vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?;
     self.find_defined_class(loader, class)
   }
 
@@ -97,11 +121,11 @@ impl JavaThread {
     // names here (return null → the Java loadClass path throws CNFE). Non-array
     // malformed names already fall through to a plain "ClassNotFoundException"
     // eyre error, which report_to_exception maps to a catchable CNFE.
-    let ret_value = if classname.starts_with('[') || crate::runtime::types::is_primitive(&classname) {
+    let ret_value = if classname.starts_with('[') || crate::runtime::types::is_primitive(&classname)
+      || !vm!(self, class_loader).modulemanager.is_boot_class(&classname) {
       types::Slot::NULL
-    } else if vm!(self, class_loader).modulemanager.is_boot_class(&classname) && vm!(self, class_loader).load_class(&classname).is_ok() {
-      let t = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &classname)?;
-      types::Slot::obj_ref(t)
+    } else if let Ok(known) = vm!(self, class_loader).load_built_in(&classname) {
+      types::Slot::obj_ref(vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?)
     } else {
       types::Slot::NULL
     };
@@ -131,7 +155,6 @@ impl JavaThread {
     let _byte_array_ref = self.non_null_ref(args.params[3].as_ref())?;
     let name_ref = args.params[2].as_ref();
     let lookup_ref = args.params[1].as_ref(); // lookup (context) class, may be null
-    let class_loader_slot = args.params[0]; // may be null
 
     // NESTMATE_CLASS bit (MethodHandleNatives.NESTMATE_CLASS = 0x1): a hidden/
     // lambda proxy class defined with this option becomes a nestmate of its
@@ -154,6 +177,10 @@ impl JavaThread {
     let data = byte_array.bytes();
 
     let mut new_class_file = ClassBox::new(ClassFile::parse_from_bytes(&data[off..(off + len)])?)?;
+
+    let (lookup, data) = (self.gc_root(lookup_ref), self.gc_root(class_data.as_ref()));
+    let class_loader_slot = self.link_to_loader(&mut new_class_file, args.params[0])?;
+    let (lookup_ref, class_data) = (lookup.get(), types::Slot::obj_ref(data.get()));
 
     // HIDDEN_CLASS (MethodHandleNatives / Lookup.ClassOption = 0x2): HotSpot
     // ALWAYS mangles a hidden class's name to a unique "<name>+<suffix>"
@@ -251,7 +278,16 @@ impl JavaThread {
         return Err(self.alloc_exception_msg("java/lang/NoClassDefFoundError", &format!("{name} (wrong name: {name_of_file})")).into());
       }
     }
-    if let Some(mirror) = self.find_defined_class(loader.as_ref(), &name_of_file)? {
+    let loader = self.link_to_loader(&mut class_file, loader)?;
+    let dictionary = class_file.constant_pool.dictionary;
+
+    // SystemDictionary::check_constraints
+    let _lock = vm!(self, class_loader).lock();
+    let defined = match dictionary.and_then(|d| d.find(&name_of_file)) {
+      Some(known) => Some(vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?),
+      None => self.find_defined_class(loader.as_ref(), &name_of_file)?,
+    };
+    if let Some(mirror) = defined {
       let message = format!("loader {} attempted duplicate class definition for {}. ({})", self.loader_name_and_id(loader)?,
         class_to_dotclass(&name_of_file), self.class_in_module_of_loader(mirror, "is", true)?);
       return Err(self.alloc_exception_msg("java/lang/LinkageError", &message).into());
@@ -259,10 +295,15 @@ impl JavaThread {
     // The VM has one table by name. A pure presence check: `get` would load a class of the
     // boot loader that only has the same name.
     let is_namesake = vm!(self, class_loader).has_class(&name_of_file);
-    let vm_name = if is_namesake { class_file.unique_name(&name_of_file) } else { name_of_file.clone() };
+    let vm_name = if is_namesake { namesake(&name_of_file, &class_file) } else { name_of_file.clone() };
     if is_namesake { class_file.rename(vm_name.clone())?; }
     vm!(self, class_loader).add_class_file(&vm_name, class_file)?;
     if is_namesake { vm!(self, class_loader).namesakes.entry(name_of_file.clone()).or_default().push(vm_name.clone()); }
+    match dictionary {
+      Some(dictionary) => { dictionary.add(&name_of_file, &vm_name); }
+      None if is_namesake => { vm!(self, class_loader).built_in.add(&name_of_file, &vm_name); }
+      None => {}
+    }
 
     let java_name = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &class_to_dotclass(&name_of_file))?;
     let mirror = self.get_class_instance_mut(&vm_name)?;
@@ -276,6 +317,23 @@ impl JavaThread {
       mirror.put_field("module", module)?;
     }
     Ok(types::Slot::obj_ref(mirror.get_ref()))
+  }
+
+  /// The class resolves its names by the loader from now on, and has its supertypes. That runs
+  /// Java code: the result is where the loader is afterwards.
+  fn link_to_loader(&mut self, class_file: &mut ClassFile, loader: types::Slot) -> Result<types::Slot> {
+    if loader.is_null() || self.is_built_in_loader(loader.as_ref())? { return Ok(loader); }
+    let dictionary = self.dictionary_of(loader.as_ref())?;
+    class_file.constant_pool.dictionary = Some(dictionary);
+    let loader = self.gc_root(loader.as_ref());
+    self.resolve_supers(class_file, &loader, dictionary)?;
+    Ok(types::Slot::obj_ref(loader.get()))
+  }
+
+  /// Whether the VM reads the classes of this loader itself.
+  fn is_built_in_loader(&mut self, loader: ju4) -> Result<bool> {
+    let kind = vm!(self, heap).get_obj_view(loader)?.get_classname().to_owned();
+    crate::runtime::types::check_type(vm_mut!(self, class_loader), "jdk/internal/loader/BuiltinClassLoader", &kind)
   }
 
   /// Dictionary::find_class: the loaded class of this name that `loader` has defined.

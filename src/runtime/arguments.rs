@@ -178,6 +178,8 @@ flags! {
   /// What the stack of a thread must have left for the VM and native code when compiled code calls
   /// a method, in pages of 4 KB.
   StackShadowPages: u32 = 20, 10..=50;
+  /// Strings of Latin-1 characters have one byte for each.
+  CompactStrings: bool = true;
   /// There are none.
   UseBASE64Intrinsics: bool = false;
 
@@ -228,6 +230,7 @@ pub(crate) struct Arguments {
   pub(crate) boot_class_path_append: String,
   /// --patch-module: modules, and where their classes are looked for first.
   patches: Vec<(String, String)>,
+  pub(crate) assertions: super::java_assertions::JavaAssertions,
   /// -Xlog:gc
   pub(crate) log_gc: bool,
   /// -Xlog:all=LEVEL
@@ -238,7 +241,7 @@ impl Default for Arguments {
   fn default() -> Self {
     Arguments {
       flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
-      given: vec![], boot_class_path_append: String::new(), patches: vec![],
+      given: vec![], boot_class_path_append: String::new(), patches: vec![], assertions: Default::default(),
       log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
     }
   }
@@ -384,6 +387,10 @@ impl Arguments {
       "-Xcomp" => self.set_mode(Mode::Compiled),
       "-Xbatch" => self.flags.BackgroundCompilation = false,
       "-verbose:gc" => self.log_gc = true,
+      "-ea" | "-enableassertions" => self.assertions.user_default = true,
+      "-da" | "-disableassertions" => self.assertions.user_default = false,
+      "-esa" | "-enablesystemassertions" => self.assertions.system_default = true,
+      "-dsa" | "-disablesystemassertions" => self.assertions.system_default = false,
       _ => if let Some(size) = option.strip_prefix("-Xmx") {
         self.set_max_heap(heap_size(size, "maximum")?)?;
       } else if let Some(size) = option.strip_prefix("-Xms") {
@@ -392,6 +399,10 @@ impl Arguments {
         // Arguments::append_sysclasspath
         if !self.boot_class_path_append.is_empty() { self.boot_class_path_append.push(':'); }
         self.boot_class_path_append.push_str(path);
+      } else if let Some(name) = option.strip_prefix("-ea:").or_else(|| option.strip_prefix("-enableassertions:")) {
+        self.assertions.add_option(name, true);
+      } else if let Some(name) = option.strip_prefix("-da:").or_else(|| option.strip_prefix("-disableassertions:")) {
+        self.assertions.add_option(name, false);
       } else if let Some(what) = option.strip_prefix("-Xlog") {
         self.set_log(what).ok_or_else(|| Refusal::invalid(format!("Invalid -Xlog option '{option}': there are gc and all, with a level")))?;
       } else if !(self.flags.IgnoreUnrecognizedVMOptions && (option.starts_with("-X") || option.starts_with("-verbose"))) {
@@ -609,6 +620,8 @@ The options are those of java, of which there are:
     --add-reads, --add-exports, --add-opens, --enable-native-access <modules>
     -version, --version     print the version and exit
     -help, --help           print this and exit
+    -ea, -da[:<class>|:<package>...], -esa, -dsa
+                            enable or disable assertions
     -Xint                   interpreter only
     -Xcomp                  compile methods when they are first called
     -Xmixed                 compile what is hot (default)

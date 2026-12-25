@@ -736,6 +736,8 @@ unsafe extern "C" fn to_reflected_method(_: Env, _: JClass, method: MethodId, _i
         let slot = class.get_methods().iter().position(|m| std::ptr::eq(&**m, method)).ok_or_else(|| eyre!("not a jmethodID"))? as i32;
         if method.get_name() != "<init>" {
             jt.init_class("java/lang/reflect/Method")?;
+            let mirror = jt.mirror_of(class)?;
+            jt.resolve_methods_for_reflection(mirror, |m| std::ptr::eq(m, method))?;
             let object = vm!(jt, heap).alloc_reflect_method(vm_mut!(jt, class_loader), class.get_name(), method, slot)?;
             return Ok(jt.jni_handles.make(object));
         }
@@ -894,6 +896,7 @@ unsafe extern "C" fn to_reflected_field(_: Env, _: JClass, field: *const c_void,
             (holder, holder.get_fields().iter().find(|f| !f.is_static() && f.get_name() == &*id.name && f.get_descriptor() == &*id.descriptor))
         };
         let field = field.ok_or_else(|| eyre!("not a jfieldID"))?;
+        jt.resolve_types_for(holder, field.get_descriptor())?;
         let object = vm!(jt, heap).alloc_reflect_field(vm_mut!(jt, class_loader), holder.get_name(), field)?;
         Ok(jt.jni_handles.make(object))
     }) }

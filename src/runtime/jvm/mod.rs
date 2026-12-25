@@ -8,6 +8,7 @@ mod intrinsics;
 mod invoke;
 mod stack_ops;
 mod synchronizer;
+pub(crate) mod system_dictionary;
 mod threaded;
 
 use crate::{
@@ -194,6 +195,8 @@ pub struct JavaThread {
     /// Use the `GcScratch` RAII guard (scratch_root / scratch_roots) which pops
     /// on drop. Only populated when `gc` is enabled.
     pub(crate) scratch_roots: Vec<ju4>,
+    /// PlaceholderTable: the classes whose supertypes this thread is loading, with the dictionary of their loader.
+    pub(crate) loading_supers: Vec<(&'static crate::class_loader::dictionary::Dictionary, String)>,
     /// JNI local references.
     pub(crate) jni_handles: super::jni_handles::LocalHandles,
     /// Objects this thread holds fast-locked (HotSpot JavaThread::_lock_stack).
@@ -1948,6 +1951,10 @@ impl JavaThread {
         self.bootstrap_user_module(super::modulemanager::BOOT_APPEND, append)?;
         self.bootstrap_user_module("usermodule", user_dir)?;
 
+        self.init_class("java/lang/String")?;
+        // java_lang_String::set_compact_strings, after the static initializer.
+        let has_compact_strings = types::Slot::int(super::arguments::flags().CompactStrings as i32);
+        vm!(self, class_loader).get_mut("java/lang/String")?.put_static_field("COMPACT_STRINGS", has_compact_strings)?;
         self.init_class("java/lang/System")?;
 
         self.thread_obj = self.create_main_thread("main")?;
