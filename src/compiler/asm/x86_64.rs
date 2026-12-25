@@ -139,7 +139,8 @@ impl Assembler {
             let target = self.position_of(l);
             if target - end > i8::MAX as usize { return false; }
             let first = self.can_grow.partition_point(|g| g.0 < end);
-            let growth: usize = self.can_grow[first..].iter().take_while(|g| g.0 < target).map(|g| g.1).sum();
+            // Also at the target itself: an alignment before it that takes no bytes yet.
+            let growth: usize = self.can_grow[first..].iter().take_while(|g| g.0 <= target).map(|g| g.1).sum();
             target - end + growth <= i8::MAX as usize
         }).collect()
     }
@@ -465,6 +466,29 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second time the code is shorter, and a target that was aligned already gets padding.
+    #[test]
+    fn short_jumps_reach_targets_that_move() {
+        for between in 90..140 {
+            for before in 0..16 {
+                let emit = |is_short| {
+                    let mut a = Assembler { is_short, ..Default::default() };
+                    let (near, aligned) = (a.new_label(), a.new_label());
+                    a.jmp(near);
+                    a.data(&[0; 2]);
+                    a.bind(near);
+                    a.code.resize(a.code.len() + before, 0x90);
+                    a.jmp(aligned);
+                    a.code.resize(a.code.len() + between, 0x90);
+                    a.align(16);
+                    a.bind(aligned);
+                    a
+                };
+                emit(emit(vec![]).short_jumps()).finish();
+            }
+        }
+    }
 
     /// Encodings as GNU as produces them.
     #[test]
