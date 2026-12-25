@@ -64,33 +64,9 @@ pub fn is_cat2(desc: &str) -> bool {
   matches!(desc.as_bytes().first(), Some(b'J') | Some(b'D'))
 }
 
-pub fn is_primitive(type_str: &str) -> bool {
-  crate::utils::PrimitiveType::from_name(type_str).is_some()
-}
-
-fn is_class_integer(type_str: &str) -> bool {
-  type_str == "B"
-    || type_str == "Z"
-    || type_str == "C"
-    || type_str == "S"
-    || type_str == "I"
-    || type_str == "J"
-}
-
-pub fn convert_array_descriptor_to_class_type(descriptor: &str) -> Result<String> {
-  match descriptor {
-    v if is_primitive(v) => Ok(descriptor.to_owned()),
-    t if t.starts_with("[L") && t.ends_with(';') => {
-      Ok(t[2..t.len() - 1].into())
-    }
-    t if t.starts_with('[') => {
-      Ok(t[1..t.len()].into())
-    }
-    t if t.starts_with('L') && t.ends_with(';') => {
-      Ok(t[1..t.len() - 1].into())
-    }
-    _ => panic!("{}", descriptor),
-  }
+/// Whether the class of this name is that of a primitive type.
+pub fn is_primitive(classname: &str) -> bool {
+  crate::utils::PrimitiveType::from_name(classname).is_some()
 }
 
 pub fn check_type(loader: &mut ClassLoader, left: &str, right: &str) -> Result<bool> {
@@ -163,10 +139,6 @@ fn check_type_uncached(loader: &mut ClassLoader, left: &str, right: &str) -> Res
       return Ok(true);
     }
     return Ok(false);
-  }
-
-  if is_class_integer(left) && is_class_integer(right) {
-    return Ok(true);
   }
 
   // Fast path: HotSpot's two-tier is_subtype_of over the per-klass
@@ -549,6 +521,21 @@ impl ElemType {
     })
   }
 
+  /// The type that objects of a class box (java_lang_boxing_object::basic_type).
+  pub fn of_box(classname: &str) -> Option<Self> {
+    Some(match classname.strip_prefix("java/lang/")? {
+      "Boolean" => Self::Boolean,
+      "Byte" => Self::Byte,
+      "Character" => Self::Char,
+      "Short" => Self::Short,
+      "Integer" => Self::Int,
+      "Float" => Self::Float,
+      "Long" => Self::Long,
+      "Double" => Self::Double,
+      _ => return None,
+    })
+  }
+
   /// Layout helper log2_element_size.
   #[inline(always)]
   pub const fn log2_size(self) -> u32 {
@@ -755,17 +742,6 @@ impl ArrayView {
 
   #[inline(always)]
   pub fn get_classname(&self) -> &str { self.klass().get_name() }
-
-  pub fn get_element_classname(&self) -> &str {
-    let name = self.get_classname();
-    // "[I" → "I", "[Ljava/lang/String;" → "java/lang/String", "[[B" → "[B"
-    let inner = &name[1..];
-    if inner.starts_with('L') && inner.ends_with(';') {
-      &inner[1..inner.len() - 1]
-    } else {
-      inner
-    }
-  }
 
   #[inline(always)]
   pub fn len(&self) -> usize { self.oop.len as usize }

@@ -8,7 +8,7 @@ use crate::{
   },
   utils::{
     classname_to_descriptor, descriptor_to_classname,
-    get_parameters_type_descriptor, get_return_type_descriptor, ju1, ju2, ju4,
+    get_parameters_type_descriptor, get_return_type_classname, ju1, ju2, ju4,
     parse_parameter_types,
   },
 };
@@ -224,7 +224,7 @@ impl JavaThread {
   pub(crate) fn create_method_type(&mut self, method_type: &str) -> Result<types::Slot> {
     debug!("Creating method type");
 
-    let return_type_str = get_return_type_descriptor(method_type);
+    let return_type_str = get_return_type_classname(method_type);
     let parameter_type_str = get_parameters_type_descriptor(method_type);
     let parameter_types_str = parse_parameter_types(parameter_type_str);
 

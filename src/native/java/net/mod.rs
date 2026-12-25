@@ -67,7 +67,7 @@ impl JavaThread {
     }
 
     pub(super) fn new_byte_array(&mut self, bytes: &[u8]) -> Result<ju4> {
-        vm!(self, heap).alloc_array("B", bytes.iter().map(|&b| Slot::int(b as i8 as i32)).collect(), bytes.len())
+        vm!(self, heap).alloc_array("byte", bytes.iter().map(|&b| Slot::int(b as i8 as i32)).collect(), bytes.len())
     }
 
     pub(super) fn set_field(&mut self, object: &GcRoot, field: &str, value: Slot) -> Result<()> { vm!(self, heap).get_obj_view(object.get())?.put_field(field, value) }

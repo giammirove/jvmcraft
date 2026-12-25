@@ -64,7 +64,7 @@ impl JavaThread {
             // SAFETY: strings in the buffer.
             let text = unsafe { CStr::from_ptr(text) }.to_bytes();
             let bytes = text.iter().map(|&b| Slot::int(b as i8 as i32)).collect();
-            let array = vm!(self, heap).alloc_array("B", bytes, text.len())?;
+            let array = vm!(self, heap).alloc_array("byte", bytes, text.len())?;
             vm!(self, heap).get_obj_view(args.params[1].as_ref())?.put_field(field, Slot::obj_ref(array))?;
         }
         Ok(Slot::int(0))

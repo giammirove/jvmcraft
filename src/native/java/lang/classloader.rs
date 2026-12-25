@@ -76,7 +76,7 @@ impl JavaThread {
   pub(crate) fn find_loaded_class(&mut self, loader: ju4, class: &str) -> Result<Option<ju4>> {
     if let Some(mirror) = self.find_defined_class(loader, class)? { return Ok(Some(mirror)); }
     let kind = vm!(self, heap).get_obj_view(loader)?.get_classname().to_owned();
-    if class.starts_with('[') || !crate::runtime::types::check_type(vm_mut!(self, class_loader), "jdk/internal/loader/BuiltinClassLoader", &kind)?
+    if class.starts_with('[') || crate::runtime::types::is_primitive(class) || !crate::runtime::types::check_type(vm_mut!(self, class_loader), "jdk/internal/loader/BuiltinClassLoader", &kind)?
       || vm!(self, class_loader).modulemanager.is_boot_class(class) || vm!(self, class_loader).load_class(class).is_err() { return Ok(None); }
     vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), class)?;
     self.find_defined_class(loader, class)
@@ -97,7 +97,7 @@ impl JavaThread {
     // names here (return null → the Java loadClass path throws CNFE). Non-array
     // malformed names already fall through to a plain "ClassNotFoundException"
     // eyre error, which report_to_exception maps to a catchable CNFE.
-    let ret_value = if classname.starts_with('[') {
+    let ret_value = if classname.starts_with('[') || crate::runtime::types::is_primitive(&classname) {
       types::Slot::NULL
     } else if vm!(self, class_loader).modulemanager.is_boot_class(&classname) && vm!(self, class_loader).load_class(&classname).is_ok() {
       let t = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &classname)?;
@@ -253,7 +253,7 @@ impl JavaThread {
     }
     if let Some(mirror) = self.find_defined_class(loader.as_ref(), &name_of_file)? {
       let message = format!("loader {} attempted duplicate class definition for {}. ({})", self.loader_name_and_id(loader)?,
-        class_to_dotclass(&name_of_file), self.class_in_module_of_loader(mirror)?);
+        class_to_dotclass(&name_of_file), self.class_in_module_of_loader(mirror, "is", true)?);
       return Err(self.alloc_exception_msg("java/lang/LinkageError", &message).into());
     }
     // The VM has one table by name. A pure presence check: `get` would load a class of the
@@ -296,15 +296,28 @@ impl JavaThread {
     vm!(self, heap).get_string(vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("nameAndId")?.as_ref())
   }
 
-  /// Klass::class_in_module_of_loader, with the parent of the loader.
-  fn class_in_module_of_loader(&self, mirror: ju4) -> Result<String> {
+  /// Klass::class_in_module_of_loader. `verb`: "is", or "are" after the name of another class.
+  fn class_in_module_of_loader(&self, mirror: ju4, verb: &str, with_parent: bool) -> Result<String> {
     let heap = vm!(self, heap);
     let class = heap.get_obj_view(mirror)?;
     let (module, loader) = (heap.get_obj_view(class.get_field("module")?.as_ref())?, class.get_field("classLoader")?);
     let module = match module.get_field("name")?.as_ref() { 0 => "unnamed module".to_owned(), name => format!("module {}", heap.get_string(name)?) };
-    let parent = if loader.is_null() { String::new() } else {
+    let parent = if loader.is_null() || !with_parent { String::new() } else {
       format!(", parent loader {}", self.loader_name_and_id(heap.get_obj_view(loader.as_ref())?.get_field("parent")?)?)
     };
-    Ok(format!("{} is in {module} of loader {}{parent}", heap.get_string(class.get_field("name")?.as_ref())?, self.loader_name_and_id(loader)?))
+    Ok(format!("{} {verb} in {module} of loader {}{parent}", heap.get_string(class.get_field("name")?.as_ref())?, self.loader_name_and_id(loader)?))
+  }
+
+  /// SharedRuntime::generate_class_cast_message, of the mirrors of both classes.
+  pub(crate) fn class_cast_message(&self, object: ju4, target: ju4) -> Result<String> {
+    let heap = vm!(self, heap);
+    let (from, to) = (heap.get_obj_view(object)?, heap.get_obj_view(target)?);
+    let (name, target_name) = (heap.get_string(from.get_field("name")?.as_ref())?, heap.get_string(to.get_field("name")?.as_ref())?);
+    let places = if from.get_field("module")? == to.get_field("module")? {
+      format!("{name} and {}", self.class_in_module_of_loader(target, "are", false)?)
+    } else {
+      format!("{}; {}", self.class_in_module_of_loader(object, "is", false)?, self.class_in_module_of_loader(target, "is", false)?)
+    };
+    Ok(format!("class {name} cannot be cast to class {target_name} ({places})"))
   }
 }

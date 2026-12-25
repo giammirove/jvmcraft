@@ -1,13 +1,6 @@
 use super::*;
 use crate::class_loader::class_file::ResolvedStaticEntry;
 
-/// HotSpot: internalMemberName is @ForceInline — checkcast to DirectMethodHandle
-/// never executes at runtime. Allow cast from any MethodHandle subclass to DMH.
-/// Also allow BoundMethodHandle$Species casts (LambdaForm field access patterns).
-fn is_method_handle_cast(target: &str, object: &str) -> bool {
-    target.contains("MethodHandle") && (object.contains("MethodHandle") || object.contains("invoke"))
-}
-
 impl JavaThread {
     // https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html#jvms-6.5.ldc
     pub(crate) fn exec_ldc(&mut self) -> Option<types::Slot> {
@@ -495,14 +488,14 @@ impl JavaThread {
 
         use types::ElemType;
         let (class_name, elem) = match atype {
-            4 => ("Z", ElemType::Boolean),
-            5 => ("C", ElemType::Char),
-            6 => ("F", ElemType::Float),
-            7 => ("D", ElemType::Double),
-            8 => ("B", ElemType::Byte),
-            9 => ("S", ElemType::Short),
-            10 => ("I", ElemType::Int),
-            11 => ("J", ElemType::Long),
+            4 => ("boolean", ElemType::Boolean),
+            5 => ("char", ElemType::Char),
+            6 => ("float", ElemType::Float),
+            7 => ("double", ElemType::Double),
+            8 => ("byte", ElemType::Byte),
+            9 => ("short", ElemType::Short),
+            10 => ("int", ElemType::Int),
+            11 => ("long", ElemType::Long),
             _ => {
                 let e = eyre!(format!("Array type not recognized {}", atype));
                 let exc = self.report_to_exception(&e);
@@ -765,9 +758,12 @@ impl JavaThread {
     }
 
     fn throw_class_cast_exception(&mut self, target: &str, object: &str) {
-        eprintln!("[CCE] {} -> {} in {}", object, target,
-            self.java_vframes().next().map_or("?".into(), |f| format!("{}.{}", f.class_name(), f.method_name())));
-        self.pending_exception = Some(self.alloc_exception("java/lang/ClassCastException").0);
+        let mirror = |jt: &mut Self, class: &str| Ok(jt.get_class_instance_mut(class)?.get_ref());
+        let message = mirror(self, object).and_then(|object| { let target = mirror(self, target)?; self.class_cast_message(object, target) });
+        self.pending_exception = Some(match message {
+            Ok(message) => self.alloc_exception_msg("java/lang/ClassCastException", &message),
+            Err(e) => self.report_to_exception(&e),
+        }.0);
     }
 
     /// checkcast of an object that isn't null, for compiled code: leaves a
@@ -779,9 +775,7 @@ impl JavaThread {
             Ok(true) => {}
             Ok(false) => {
                 let object = vm!(self, heap).classname_of(obj_ref).to_string();
-                if !is_method_handle_cast(target.get_name(), &object) {
-                    self.throw_class_cast_exception(target.get_name(), &object);
-                }
+                self.throw_class_cast_exception(target.get_name(), &object);
             }
             Err(e) => self.pending_exception = Some(self.report_to_exception(&e).0),
         }
@@ -951,11 +945,6 @@ impl JavaThread {
                     return None;
                 }
 
-                if is_method_handle_cast(&class_name, &obj_class_name) {
-                    match self.push_stack(obj_ref) { Ok(_) => {}, Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; } };
-                    return None;
-                }
-
                 self.throw_class_cast_exception(&class_name, &obj_class_name);
                 None
             }
@@ -980,7 +969,7 @@ impl JavaThread {
                     match self.push_stack(obj_ref) { Ok(_) => {}, Err(e) => { let exc = self.report_to_exception(&e); self.pending_exception = Some(exc.0); return None; } };
                     return None;
                 }
-                self.pending_exception = Some(self.alloc_exception("java/lang/ClassCastException").0);
+                self.throw_class_cast_exception(&iface_name, &obj_class_name);
                 None
             }
             _ => {

@@ -195,3 +195,9 @@ java_tests! { same_as_hotspot:
 fn stack_limits() {
     for options in [&["-Xint"][..], &["-XX:+DeoptimizeALot", "-XX:DeoptimizeALotInterval=7"]] { common::succeeds(options, "TestStackLimits", &[]); }
 }
+
+#[test]
+fn classes_named_like_primitive_types() { common::prints_the_same("TestOneLetterClasses", &[]) }
+
+#[test]
+fn casts_and_array_setters() { common::prints_the_same("TestCastsAndArraySetters", &[]) }

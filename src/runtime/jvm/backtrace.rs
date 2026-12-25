@@ -124,8 +124,8 @@ impl JavaThread {
     /// BacktraceBuilder::expand: write `chunk` to the heap and link it after `prev`.
     fn push_backtrace_chunk(&mut self, chunk: &mut Chunk, prev: ju4) -> Result<ju4> {
         let objects = vm!(self, heap).object_array_klass();
-        let shorts = vm!(self, heap).resolve_array_klass_pub("S");
-        let ints = vm!(self, heap).resolve_array_klass_pub("I");
+        let shorts = vm!(self, heap).resolve_array_klass_pub("short");
+        let ints = vm!(self, heap).resolve_array_klass_pub("int");
         let methods = self.new_trace_array(shorts, TRACE_CHUNK_SIZE)?;
         let bcis = self.new_trace_array(ints, TRACE_CHUNK_SIZE)?;
         let mirrors = self.new_trace_array(objects, TRACE_CHUNK_SIZE)?;

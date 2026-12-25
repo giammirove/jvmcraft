@@ -1,7 +1,7 @@
 use crate::runtime::arguments::{arguments, java_home, modules};
 use crate::{
   runtime::{errors, jvm::*, types},
-  utils::{descriptor_to_classname, get_argument_classnames, ju4},
+  utils::{get_argument_classnames, ju4},
 };
 use crate::runtime::compressed_oops::NarrowOop;
 use color_eyre::eyre::{eyre, Result};
@@ -279,167 +279,85 @@ impl JavaThread {
     Ok(types::Slot::NONE)
   }
 
-  /// Reflection::array_get after jvm.cpp check_array: the element and its type,
-  /// or None if an exception was set.
-  pub(crate) fn array_reflect_get(&mut self, arr_ref: ju4, index: i32, primitive_only: bool)
-    -> Result<Option<(types::Slot, types::ElemType)>> {
-    if arr_ref == 0 {
+  fn illegal_argument(&mut self, message: &str) {
+    self.pending_exception = Some(self.alloc_exception_msg("java/lang/IllegalArgumentException", message).0);
+  }
+
+  /// check_array of jvm.cpp: the type of its elements, or None if an exception was set.
+  fn array_reflect_check(&mut self, array: ju4, primitive_only: bool) -> Option<types::ElemType> {
+    if array == 0 {
       self.pending_exception = Some(self.alloc_exception("java/lang/NullPointerException").0);
-      return Ok(None);
+      return None;
     }
-    let not_an_array = match vm!(self, heap).get_array_view(arr_ref) {
-      Err(_) => "Argument is not an array",
-      Ok(a) if primitive_only && a.elem_type() == types::ElemType::Ref => "Argument is not an array of primitive type",
-      Ok(a) => {
-        // A negative index is out of bounds too.
-        if index as u32 as usize >= a.len() {
-          self.pending_exception = Some(self.alloc_exception("java/lang/ArrayIndexOutOfBoundsException").0);
-          return Ok(None);
-        }
-        return Ok(Some((a.get(index as usize)?, a.elem_type())));
-      }
-    };
-    self.pending_exception = Some(self.alloc_exception_msg("java/lang/IllegalArgumentException", not_an_array).0);
-    Ok(None)
+    match vm!(self, heap).get_array_view(array).map(|a| a.elem_type()) {
+      Err(_) => self.illegal_argument("Argument is not an array"),
+      Ok(types::ElemType::Ref) if primitive_only => self.illegal_argument("Argument is not an array of primitive type"),
+      Ok(of) => return Some(of),
+    }
+    None
+  }
+
+  fn array_reflect_check_index(&mut self, array: ju4, index: i32) -> Result<bool> {
+    // A negative index is out of bounds, too.
+    let is_within = (index as u32 as usize) < vm!(self, heap).get_array_view(array)?.len();
+    if !is_within { self.pending_exception = Some(self.alloc_exception("java/lang/ArrayIndexOutOfBoundsException").0); }
+    Ok(is_within)
+  }
+
+  /// Reflection::array_get: the element and its type, or None if an exception was set.
+  pub(crate) fn array_reflect_get(&mut self, array: ju4, index: i32, primitive_only: bool)
+    -> Result<Option<(types::Slot, types::ElemType)>> {
+    let Some(of) = self.array_reflect_check(array, primitive_only) else { return Ok(None) };
+    if !self.array_reflect_check_index(array, index)? { return Ok(None); }
+    Ok(Some((vm!(self, heap).get_array_view(array)?.get(index as usize)?, of)))
   }
 
   /// JVM_GetPrimitiveArrayElement: the element widened to `to`.
-  pub(crate) fn array_reflect_get_prim(&mut self, arr_ref: ju4, index: i32, to: types::ElemType) -> Result<types::Slot> {
-    let Some((value, from)) = self.array_reflect_get(arr_ref, index, true)? else { return Ok(types::Slot::NONE) };
-    if let Some(v) = types::widen(value, from, to) { return Ok(v); }
-    self.pending_exception = Some(self.alloc_exception_msg(
-      "java/lang/IllegalArgumentException", "argument type mismatch").0);
-    Ok(types::Slot::NONE)
+  pub(crate) fn array_reflect_get_prim(&mut self, array: ju4, index: i32, to: types::ElemType) -> Result<types::Slot> {
+    let Some((value, from)) = self.array_reflect_get(array, index, true)? else { return Ok(types::Slot::NONE) };
+    let widened = types::widen(value, from, to);
+    if widened.is_none() { self.illegal_argument("argument type mismatch"); }
+    Ok(widened.unwrap_or(types::Slot::NONE))
   }
 
-  /// Common validation for java.lang.reflect.Array setters: null/non-array →
-  /// IllegalArgumentException, out-of-range index → ArrayIndexOutOfBoundsException.
-  /// Returns the element classname on success, or None if an exception was set.
-  fn array_reflect_check(&mut self, arr_ref: ju4, index: i32) -> Result<Option<String>> {
-    if arr_ref == 0 {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/IllegalArgumentException", "Argument is not an array").0);
-      return Ok(None);
-    }
-    let arr = match vm!(self, heap).get_array_view(arr_ref) {
-      Ok(a) => a,
-      Err(_) => {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/lang/IllegalArgumentException", "Argument is not an array").0);
-        return Ok(None);
-      }
-    };
-    if index < 0 || index as usize >= arr.len() {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/ArrayIndexOutOfBoundsException",
-        &format!("Index {} out of bounds for length {}", index, arr.len())).0);
-      return Ok(None);
-    }
-    Ok(Some(arr.get_element_classname().to_owned()))
-  }
-
-  /// Widen an int/long/float/double `prim` slot into the array's primitive
-  /// `elem` type, following JLS widening (HotSpot Reflection::array_set). Returns
-  /// None (and sets IllegalArgumentException) if `elem` is not a primitive the
-  /// source widens to.
-  fn widen_prim(&mut self, elem: &str, prim: types::Slot, src: char) -> Option<types::Slot> {
-    // src: 'I' (covers boolean/byte/char/short/int promoted to int), 'J', 'F', 'D'.
-    // `elem` may be a full name ("int") or descriptor letter ("I") depending on
-    // how the array klass names its component — normalize to the letter.
-    let dest = match crate::utils::PrimitiveType::from_name(elem) {
-      Some(p) => p.descriptor(),  // "I","J","Z","B","S","C","F","D"
-      None => return { self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/IllegalArgumentException", "argument type mismatch").0); None },
-    };
-    let as_i = prim.as_int();
-    let r = match (dest, src) {
-      ("Z", 'I') => Some(types::Slot::int(as_i & 1)),
-      ("B", 'I') => Some(types::Slot::int(as_i as i8 as i32)),
-      ("C", 'I') => Some(types::Slot::int(as_i & 0xFFFF)),
-      ("S", 'I') => Some(types::Slot::int(as_i as i16 as i32)),
-      ("I", 'I') => Some(types::Slot::int(as_i)),
-      ("J", 'I') => Some(types::Slot::long(as_i as i64)),
-      ("J", 'J') => Some(types::Slot::long(prim.as_long())),
-      ("F", 'I') => Some(types::Slot::float(as_i as f32)),
-      ("F", 'J') => Some(types::Slot::float(prim.as_long() as f32)),
-      ("F", 'F') => Some(types::Slot::float(prim.as_float())),
-      ("D", 'I') => Some(types::Slot::double(as_i as f64)),
-      ("D", 'J') => Some(types::Slot::double(prim.as_long() as f64)),
-      ("D", 'F') => Some(types::Slot::double(prim.as_float() as f64)),
-      ("D", 'D') => Some(types::Slot::double(prim.as_double())),
-      _ => None,
-    };
-    if r.is_none() {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/IllegalArgumentException", "argument type mismatch").0);
-    }
-    r
-  }
-
-  /// java.lang.reflect.Array.set: store a (possibly boxed) value into an array,
-  /// unboxing + widening for primitive arrays; reference arrays store the ref.
-  pub(crate) fn array_reflect_set(&mut self, arr_ref: ju4, index: i32, value: types::Slot) -> Result<()> {
-    let elem = match self.array_reflect_check(arr_ref, index)? { Some(e) => e, None => return Ok(()) };
-    let is_prim = crate::runtime::types::is_primitive(&elem);
-    if !is_prim {
-      // Reference array: null always allowed; otherwise the value's class must
-      // be assignable to the element type (Reflection.array_set throws
-      // IllegalArgumentException — NOT ArrayStoreException — on a bad type).
-      if value.as_ref() != 0 {
-        let vcls = vm!(self, heap).classname_of(value.as_ref()).to_owned();
-        if !crate::runtime::types::check_type(vm_mut!(self, class_loader), &elem, &vcls).unwrap_or(false) {
-          self.pending_exception = Some(self.alloc_exception_msg(
-            "java/lang/IllegalArgumentException", "argument type mismatch").0);
-          return Ok(());
-        }
-      }
-      vm!(self, heap).get_array_view(arr_ref)?.set(index as usize, value)?;
-      return Ok(());
-    }
-    // Primitive array: value must be the matching wrapper; unbox then widen.
-    if value.as_ref() == 0 {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/IllegalArgumentException", "argument type mismatch").0);
-      return Ok(());
-    }
-    let wrapper = vm!(self, heap).get_obj_view(value.as_ref())?.get_classname().to_owned();
-    let (unboxed, src) = match wrapper.as_str() {
-      "java/lang/Boolean"   => (types::Slot::int(vm!(self, heap).get_obj_view(value.as_ref())?.get_field("value")?.as_int()), 'I'),
-      "java/lang/Byte"      => (self.unbox_if_needed(value)?, 'I'),
-      "java/lang/Character" => (self.unbox_if_needed(value)?, 'I'),
-      "java/lang/Short"     => (self.unbox_if_needed(value)?, 'I'),
-      "java/lang/Integer"   => (self.unbox_if_needed(value)?, 'I'),
-      "java/lang/Long"      => (self.unbox_if_needed(value)?, 'J'),
-      "java/lang/Float"     => (self.unbox_if_needed(value)?, 'F'),
-      "java/lang/Double"    => (self.unbox_if_needed(value)?, 'D'),
-      _ => {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/lang/IllegalArgumentException", "argument type mismatch").0);
+  /// JVM_SetArrayElement
+  pub(crate) fn array_reflect_set(&mut self, array: ju4, index: i32, value: types::Slot) -> Result<()> {
+    let Some(of) = self.array_reflect_check(array, false) else { return Ok(()) };
+    if of != types::ElemType::Ref {
+      if value.is_null() {
+        self.pending_exception = Some(self.alloc_exception("java/lang/IllegalArgumentException").0);
         return Ok(());
       }
-    };
-    // boolean only accepts Boolean; the widen table rejects other src→boolean.
-    if let Some(w) = self.widen_prim(&elem, unboxed, src) {
-      vm!(self, heap).get_array_view(arr_ref)?.set(index as usize, w)?;
+      let object = vm!(self, heap).get_obj_view(value.as_ref());
+      // java_lang_boxing_object::get_value
+      let boxed = object.ok().and_then(|o| Some((types::ElemType::of_box(o.get_classname())?, o)));
+      let boxed = boxed.map(|(from, o)| o.get_field("value").map(|v| (v, from))).transpose()?;
+      return self.array_reflect_store(array, index, boxed);
     }
-    Ok(())
-  }
-
-  /// java.lang.reflect.Array.setInt/setLong/... : store a primitive with
-  /// widening. `src` is the source primitive kind ('I' for boolean/byte/char/
-  /// short/int, 'J' long, 'F' float, 'D' double) — the caller knows it from the
-  /// setter signature (Slot is an untyped word, so it can't be inferred).
-  pub(crate) fn array_reflect_set_prim(&mut self, arr_ref: ju4, index: i32, prim: types::Slot, src: char) -> Result<()> {
-    let elem = match self.array_reflect_check(arr_ref, index)? { Some(e) => e, None => return Ok(()) };
-    if !crate::runtime::types::is_primitive(&elem) {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/IllegalArgumentException", "argument type mismatch").0);
+    if !self.array_reflect_check_index(array, index)? { return Ok(()); }
+    let heap = vm!(self, heap);
+    let class = vm_mut!(self, class_loader).array_element_klass(heap.get_array_view(array)?.klass())?;
+    if !value.is_null() && !self.klass_is_subtype_of(heap.obj_klass(value.as_ref()), class)? {
+      self.illegal_argument("array element type mismatch");
       return Ok(());
     }
-    if let Some(w) = self.widen_prim(&elem, prim, src) {
-      vm!(self, heap).get_array_view(arr_ref)?.set(index as usize, w)?;
+    heap.get_array_view(array)?.set(index as usize, value)
+  }
+
+  /// JVM_SetPrimitiveArrayElement
+  pub(crate) fn array_reflect_set_prim(&mut self, array: ju4, index: i32, value: types::Slot, from: types::ElemType) -> Result<()> {
+    if self.array_reflect_check(array, true).is_none() { return Ok(()); }
+    self.array_reflect_store(array, index, Some((value, from)))
+  }
+
+  /// Reflection::array_set of a primitive array. `value`: None if the object isn't a box.
+  fn array_reflect_store(&mut self, array: ju4, index: i32, value: Option<(types::Slot, types::ElemType)>) -> Result<()> {
+    if !self.array_reflect_check_index(array, index)? { return Ok(()); }
+    let view = vm!(self, heap).get_array_view(array)?;
+    match value.and_then(|(value, from)| types::widen(value, from, view.elem_type())) {
+      Some(value) => view.set(index as usize, value),
+      None => { self.illegal_argument("argument type mismatch"); Ok(()) }
     }
-    Ok(())
   }
 
   // public static native int floatToRawIntBits(float value);
@@ -910,7 +828,7 @@ impl JavaThread {
     let bytes: Vec<u8> = cwd.into_bytes();
 
     let array_ref = vm!(self, heap).alloc_array(
-      "B",
+      "byte",
       bytes.iter().map(|b| types::Slot::int(*b as i8 as i32)).collect(),
       bytes.len(),
     )?;
@@ -1112,11 +1030,10 @@ impl JavaThread {
         _ => false, // "[int", "[V", "[L" (no ';'), etc.
       }
     } else {
-      // Non-array: must NOT be a bare primitive descriptor/name and must not
+      // Non-array: must NOT be the name of a primitive type and must not
       // contain array/descriptor punctuation.
       !matches!(name,
-        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double" | "void"
-        | "I" | "J" | "S" | "B" | "C" | "Z" | "F" | "D" | "V")
+        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double" | "void")
         && !name.contains('[')
         && !name.contains(';')
     }
@@ -1348,16 +1265,16 @@ impl JavaThread {
 
     // void methods return None internally, but reflection wraps as null Object
     // Primitive results must be boxed (Method.invoke returns Object)
-    let ret_desc = crate::utils::get_return_type_descriptor(&method_type);
-    let result = if ret_desc == "V" {
+    let ret_type = crate::utils::get_return_type_classname(&method_type);
+    let result = if ret_type == "void" {
       types::Slot::NULL
-    } else if ret_desc == "I" || ret_desc == "B" || ret_desc == "S" || ret_desc == "C" || ret_desc == "Z" {
+    } else if matches!(ret_type.as_str(), "int" | "byte" | "short" | "char" | "boolean") {
       self.box_int(ret.as_int())?
-    } else if ret_desc == "J" {
+    } else if ret_type == "long" {
       self.box_long(ret.as_long())?
-    } else if ret_desc == "F" {
+    } else if ret_type == "float" {
       self.box_float(ret.as_float())?
-    } else if ret_desc == "D" {
+    } else if ret_type == "double" {
       self.box_double(ret.as_double())?
     } else {
       ret // ObjectRef/ArrayRef — already a slot
@@ -1464,9 +1381,7 @@ impl JavaThread {
       let mut param_types_args = vec![];
 
       for p in param_types {
-        let p = &descriptor_to_classname(&p);
-
-        let class = vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), p)?;
+        let class = vm!(self, heap).get_class_instance(vm_mut!(self, class_loader), &p)?;
 
         param_types_args.push(types::Slot::obj_ref(class.get_ref()));
       }
@@ -1785,7 +1700,7 @@ impl JavaThread {
       let class_names: Vec<String> = vm!(self, heap).get_class_names_iter().into_iter()
         .filter(|cn| {
           // A primitive type isn't in a package.
-          let of = if crate::runtime::types::is_primitive(cn) || crate::utils::PrimitiveType::from_descriptor(cn).is_some() { "java/lang/Object" } else { cn };
+          let of = if crate::runtime::types::is_primitive(cn) { "java/lang/Object" } else { cn };
           vm!(self, class_loader).modulemanager.get_module_by_class(of).is_ok_and(|m| m.get_name() == module_name)
         })
         .collect();
@@ -1959,7 +1874,7 @@ impl JavaThread {
 
     // void[] is not a valid array type (HotSpot basic_type_mirror_to_arrayklass
     // throws IllegalArgumentException for T_VOID).
-    if comp_type_classname == "V" || comp_type_classname == "void" {
+    if comp_type_classname == "void" {
       self.pending_exception = Some(self.alloc_exception("java/lang/IllegalArgumentException").0);
       return Ok(types::Slot::NONE);
     }
@@ -2012,15 +1927,7 @@ impl JavaThread {
     }
     if !self.check_multiarray_lengths(dims.iter().map(|&d| d as i32)) { return Ok(types::Slot::NONE); }
 
-    // Component descriptor: primitives map to their JVM letter (int -> I);
-    // reference types become Lname; — the array-classname convention
-    // alloc_multiarray/get_array_element_class_name expect (one `[` per dim).
-    // classname_to_descriptor handles refs but passes primitive names through
-    // unchanged, so map primitives explicitly first.
-    let comp_desc = match crate::utils::PrimitiveType::from_name(comp_classname) {
-      Some(p) => p.descriptor().to_string(),
-      None => crate::utils::classname_to_descriptor(comp_classname),
-    };
+    let comp_desc = crate::utils::classname_to_descriptor(comp_classname);
     let mut array_classname = String::with_capacity(ndims + comp_desc.len());
     for _ in 0..ndims { array_classname.push('['); }
     array_classname.push_str(&comp_desc);

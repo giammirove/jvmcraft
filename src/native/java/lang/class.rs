@@ -114,7 +114,7 @@ impl JavaThread {
     if let Some(bytes) = annotations {
       let elements: Vec<types::Slot> = bytes.iter().map(|b| types::Slot::int(*b as i8 as i32)).collect();
       let len = elements.len();
-      let arr = vm!(self, heap).alloc_array("B", elements, len)?;
+      let arr = vm!(self, heap).alloc_array("byte", elements, len)?;
       return Ok(types::Slot::obj_ref(arr));
     } else {
       return Ok(types::Slot::NULL);
@@ -157,7 +157,9 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_class_get_interfaces0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     let this_ref = args.recv().as_ref();
-    let interfaces = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref)
+    // A primitive type has no class, and so none.
+    // SAFETY: classes stay as long as the VM.
+    let interfaces = unsafe { vm!(self, heap).mirror_klass(this_ref)?.as_ref() }
       .map(|c| c.get_interfaces().to_vec())
       .unwrap_or_default();
     let mut iface_classes: Vec<types::Slot> = vec![];
@@ -427,7 +429,7 @@ impl JavaThread {
     let class_name: &str = &vm!(self, heap).get_string(str_ref)?;
 
     let class_name = crate::utils::PrimitiveType::from_name(class_name)
-      .map(|p| p.descriptor())
+      .map(|p| p.name())
       .unwrap_or_else(|| notimpl!(class_name));
 
     let class_ref = vm!(self, heap)
@@ -446,11 +448,7 @@ impl JavaThread {
       let obj = vm!(self, heap).get_obj_view(obj_ref)?;
       let raw = obj.get_classname();
 
-      if let Some(prim) = crate::utils::PrimitiveType::from_descriptor(raw) {
-        prim.name().to_string()
-      } else {
-        class_to_dotclass(raw).to_string()
-      }
+      class_to_dotclass(raw)
     };
 
     let string = vm!(self, heap)
@@ -485,7 +483,7 @@ impl JavaThread {
     let class_obj = args.recv().as_ref();
 
     let classname = vm!(self, heap).mirror_name(class_obj)?;
-    if crate::utils::PrimitiveType::from_descriptor(classname).is_some() || classname.starts_with("[") {
+    if crate::runtime::types::is_primitive(classname) || classname.starts_with("[") {
       return Ok(types::Slot::NULL);
     }
 
@@ -532,7 +530,7 @@ impl JavaThread {
     let class_obj = args.recv().as_ref();
 
     let classname = vm!(self, heap).mirror_name(class_obj)?;
-    if crate::utils::PrimitiveType::from_descriptor(classname).is_some() || classname.starts_with("[") {
+    if crate::runtime::types::is_primitive(classname) || classname.starts_with("[") {
       return Ok(types::Slot::NULL);
     }
 
@@ -569,7 +567,7 @@ impl JavaThread {
     let classname = vm!(self, heap).mirror_name(class_obj)?;
 
     let mut members: Vec<types::Slot> = vec![];
-    if crate::utils::PrimitiveType::from_descriptor(classname).is_none()
+    if !crate::runtime::types::is_primitive(classname)
       && !classname.starts_with('[')
     {
       let class = vm!(self, heap)

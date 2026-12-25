@@ -227,14 +227,14 @@ macro_rules! jni_types {
     )* }
 }
 jni_types! {
-    u8: "Z", |v| (v.as_int() & 1) as u8, |v| Slot::int((v != 0) as i32);
-    i8: "B", |v| v.as_int() as i8, |v| Slot::int(v as i32);
-    u16: "C", |v| v.as_int() as u16, |v| Slot::int(v as i32);
-    i16: "S", |v| v.as_int() as i16, |v| Slot::int(v as i32);
-    i32: "I", |v| v.as_int(), Slot::int;
-    i64: "J", |v| v.as_long(), Slot::long;
-    f32: "F", |v| v.as_float(), Slot::float;
-    f64: "D", |v| v.as_double(), Slot::double;
+    u8: "boolean", |v| (v.as_int() & 1) as u8, |v| Slot::int((v != 0) as i32);
+    i8: "byte", |v| v.as_int() as i8, |v| Slot::int(v as i32);
+    u16: "char", |v| v.as_int() as u16, |v| Slot::int(v as i32);
+    i16: "short", |v| v.as_int() as i16, |v| Slot::int(v as i32);
+    i32: "int", |v| v.as_int(), Slot::int;
+    i64: "long", |v| v.as_long(), Slot::long;
+    f32: "float", |v| v.as_float(), Slot::float;
+    f64: "double", |v| v.as_double(), Slot::double;
 }
 
 impl JniType for JObject {
@@ -296,7 +296,7 @@ pub(crate) fn external_method_name(class: &str, name: &str, descriptor: &str) ->
 fn external_type_name(descriptor: &str) -> String {
     let element = descriptor.trim_start_matches('[');
     let name = match PrimitiveType::from_descriptor(element) {
-        Some(primitive) => primitive.java_name().to_string(),
+        Some(primitive) => primitive.name().to_string(),
         None => element.trim_start_matches('L').trim_end_matches(';').replace('/', "."),
     };
     name + &"[]".repeat(descriptor.len() - element.len())

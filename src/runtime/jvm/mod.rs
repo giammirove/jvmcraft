@@ -1832,7 +1832,7 @@ impl JavaThread {
     fn bootstrap_primitive_types(&mut self) -> Result<()> {
         for prim in crate::utils::PrimitiveType::ALL {
             vm!(self, heap)
-                .alloc_primitive_class_obj( vm_mut!(self, class_loader), prim.descriptor())?;
+                .alloc_primitive_class_obj( vm_mut!(self, class_loader), prim.name())?;
         }
         Ok(())
     }

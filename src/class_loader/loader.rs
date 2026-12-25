@@ -229,13 +229,10 @@ impl ClassLoader {
             return Ok(());
         }
         // Primitive types don't have class files — create minimal entries
-        match name {
-            "V" | "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" => {
-                let class = class_file::ClassFile::create_array(name.to_string())?;
-                self.publish(name.to_string(), ClassBox::new(class)?);
-                return Ok(());
-            }
-            _ => {}
+        if crate::runtime::types::is_primitive(name) {
+            let class = class_file::ClassFile::create_array(name.to_string())?;
+            self.publish(name.to_string(), ClassBox::new(class)?);
+            return Ok(());
         }
 
         debug!("Load class {}", name);
@@ -1531,9 +1528,7 @@ impl ClassLoader {
     ///                                | ABSTRACT | FINAL          (ObjArrayKlass)
     ///   instance class            -> InstanceKlass::compute_modifier_flags
     pub fn mirror_modifier_flags(&mut self, class_name: &str) -> Result<i32> {
-        if crate::runtime::types::is_primitive(class_name)
-            || (class_name.len() == 1 && crate::utils::PrimitiveType::from_descriptor(class_name).is_some())
-        {
+        if crate::runtime::types::is_primitive(class_name) {
             return Ok(BASIC_TYPE_MIRROR_MODIFIERS);
         }
         if let Some(stripped) = class_name.strip_prefix('[') {

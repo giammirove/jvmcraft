@@ -885,11 +885,11 @@ impl JavaThread {
       // (HotSpot Reflection::array_set). Wrong type -> IllegalArgumentException;
       // out of range -> ArrayIndexOutOfBoundsException; null array -> IAE.
       ("java/lang/reflect/Array", "set", "(Ljava/lang/Object;ILjava/lang/Object;)V") => Self::nat_array_set,
-      ("java/lang/reflect/Array", "setBoolean", "(Ljava/lang/Object;IZ)V")
-      | ("java/lang/reflect/Array", "setByte", "(Ljava/lang/Object;IB)V")
-      | ("java/lang/reflect/Array", "setChar", "(Ljava/lang/Object;IC)V")
-      | ("java/lang/reflect/Array", "setShort", "(Ljava/lang/Object;IS)V")
-      | ("java/lang/reflect/Array", "setInt", "(Ljava/lang/Object;II)V") => Self::nat_array_set_boolean,
+      ("java/lang/reflect/Array", "setBoolean", "(Ljava/lang/Object;IZ)V") => Self::nat_array_set_boolean,
+      ("java/lang/reflect/Array", "setByte", "(Ljava/lang/Object;IB)V") => Self::nat_array_set_byte,
+      ("java/lang/reflect/Array", "setChar", "(Ljava/lang/Object;IC)V") => Self::nat_array_set_char,
+      ("java/lang/reflect/Array", "setShort", "(Ljava/lang/Object;IS)V") => Self::nat_array_set_short,
+      ("java/lang/reflect/Array", "setInt", "(Ljava/lang/Object;II)V") => Self::nat_array_set_int,
       ("java/lang/reflect/Array", "setLong", "(Ljava/lang/Object;IJ)V") => Self::nat_array_set_long,
       ("java/lang/reflect/Array", "setFloat", "(Ljava/lang/Object;IF)V") => Self::nat_array_set_float,
       ("java/lang/reflect/Array", "setDouble", "(Ljava/lang/Object;ID)V") => Self::nat_array_set_double,
@@ -2064,7 +2064,7 @@ impl JavaThread {
       let cstr = unsafe { std::ffi::CStr::from_ptr(addr) };
       let bytes: Vec<types::Slot> = cstr.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
       let len = bytes.len();
-      let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
+      let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
       return Ok(types::Slot::obj_ref(arr));
     } else {
       return Ok(types::Slot::NULL);
@@ -2159,7 +2159,7 @@ impl JavaThread {
     let bytes: Vec<types::Slot> = resolved.as_bytes().iter()
       .map(|&b| types::Slot::int(b as i8 as i32)).collect();
     let len = bytes.len();
-    let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
+    let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
     Ok(types::Slot::obj_ref(arr))
   }
 
@@ -2285,25 +2285,25 @@ impl JavaThread {
       let name = unsafe { std::ffi::CStr::from_ptr(entry.f_mntfromname.as_ptr()) };
       let name_bytes: Vec<types::Slot> = name.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
       let name_len = name_bytes.len();
-      let name_arr = vm!(self, heap).alloc_array("B", name_bytes, name_len)?;
+      let name_arr = vm!(self, heap).alloc_array("byte", name_bytes, name_len)?;
       vm!(self, heap).get_obj_view(entry_ref)?.put_field("name", types::Slot::obj_ref(name_arr))?;
       // Set dir (f_mntonname)
       let dir = unsafe { std::ffi::CStr::from_ptr(entry.f_mntonname.as_ptr()) };
       let dir_bytes: Vec<types::Slot> = dir.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
       let dir_len = dir_bytes.len();
-      let dir_arr = vm!(self, heap).alloc_array("B", dir_bytes, dir_len)?;
+      let dir_arr = vm!(self, heap).alloc_array("byte", dir_bytes, dir_len)?;
       vm!(self, heap).get_obj_view(entry_ref)?.put_field("dir", types::Slot::obj_ref(dir_arr))?;
       // Set fstype (f_fstypename)
       let fstype = unsafe { std::ffi::CStr::from_ptr(entry.f_fstypename.as_ptr()) };
       let fstype_bytes: Vec<types::Slot> = fstype.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
       let fstype_len = fstype_bytes.len();
-      let fstype_arr = vm!(self, heap).alloc_array("B", fstype_bytes, fstype_len)?;
+      let fstype_arr = vm!(self, heap).alloc_array("byte", fstype_bytes, fstype_len)?;
       vm!(self, heap).get_obj_view(entry_ref)?.put_field("fstype", types::Slot::obj_ref(fstype_arr))?;
       // Set opts (ro or empty)
       let opts_str = if (entry.f_flags & libc::MNT_RDONLY as u32) != 0 { "ro" } else { "" };
       let opts_bytes: Vec<types::Slot> = opts_str.bytes().map(|b| types::Slot::int(b as i8 as i32)).collect();
       let opts_len = opts_bytes.len();
-      let opts_arr = vm!(self, heap).alloc_array("B", opts_bytes, opts_len)?;
+      let opts_arr = vm!(self, heap).alloc_array("byte", opts_bytes, opts_len)?;
       vm!(self, heap).get_obj_view(entry_ref)?.put_field("opts", types::Slot::obj_ref(opts_arr))?;
       // Set dev
       vm!(self, heap).get_obj_view(entry_ref)?.put_field("dev", types::Slot::long(0))?;
@@ -2342,7 +2342,7 @@ impl JavaThread {
     let bytes: Vec<types::Slot> = mntonname.to_bytes().iter()
       .map(|&b| types::Slot::int(b as i8 as i32)).collect();
     let len = bytes.len();
-    let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
+    let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
     Ok(types::Slot::obj_ref(arr))
   }
 
@@ -2425,7 +2425,7 @@ impl JavaThread {
       let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
       let bytes: Vec<types::Slot> = name.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
       let len = bytes.len();
-      let arr = vm!(self, heap).alloc_array_primitive("B", bytes, len)?;
+      let arr = vm!(self, heap).alloc_array_primitive("byte", bytes, len)?;
       return Ok(types::Slot::obj_ref(arr));
     }
     Ok(types::Slot::NONE)
@@ -2438,7 +2438,7 @@ impl JavaThread {
     let msg = crate::utils::error_string(crate::utils::errno_from_java(errno));
     let bytes: Vec<types::Slot> = msg.as_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
     let len = bytes.len();
-    let arr = vm!(self, heap).alloc_array_primitive("B", bytes, len)?;
+    let arr = vm!(self, heap).alloc_array_primitive("byte", bytes, len)?;
     Ok(types::Slot::obj_ref(arr))
   }
 
@@ -2798,7 +2798,7 @@ impl JavaThread {
         let bytes: Vec<types::Slot> = target_bytes.as_bytes().iter()
           .map(|&b| types::Slot::int(b as i8 as i32)).collect();
         let len = bytes.len();
-        let arr = vm!(self, heap).alloc_array("B", bytes, len)?;
+        let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
         return Ok(types::Slot::obj_ref(arr));
       }
       Err(_) => {
@@ -3451,13 +3451,38 @@ impl JavaThread {
     Ok(types::Slot::NONE)
   }
 
-  /// `("java/lang/reflect/Array", "setBoolean", "(Ljava/lang/Object;IZ)V") | ("java/lang/reflect/Array", "setByte", "(Ljava/lang/Object;IB)V") | ("java/lang/reflect/Array", "setChar", "(Ljava/lang/Object;IC)V") | ("java/lang/reflect/Array", "setShort", "(Ljava/lang/Object;IS)V") | ("java/lang/reflect/Array", "setInt", "(Ljava/lang/Object;II)V")`
+  /// `("java/lang/reflect/Array", "setBoolean", "(Ljava/lang/Object;IZ)V")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_array_set_boolean(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let prim = args.params[2].as_int();
-    let index = args.params[1].as_int();
-    let arr_ref = args.params[0].as_ref();
-    self.array_reflect_set_prim(arr_ref, index, types::Slot::int(prim), 'I')?;
+    self.array_reflect_set_prim(args.params[0].as_ref(), args.params[1].as_int(), args.params[2], types::ElemType::Boolean)?;
+    Ok(types::Slot::NONE)
+  }
+
+  /// `("java/lang/reflect/Array", "setByte", "(Ljava/lang/Object;IB)V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_array_set_byte(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.array_reflect_set_prim(args.params[0].as_ref(), args.params[1].as_int(), args.params[2], types::ElemType::Byte)?;
+    Ok(types::Slot::NONE)
+  }
+
+  /// `("java/lang/reflect/Array", "setChar", "(Ljava/lang/Object;IC)V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_array_set_char(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.array_reflect_set_prim(args.params[0].as_ref(), args.params[1].as_int(), args.params[2], types::ElemType::Char)?;
+    Ok(types::Slot::NONE)
+  }
+
+  /// `("java/lang/reflect/Array", "setShort", "(Ljava/lang/Object;IS)V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_array_set_short(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.array_reflect_set_prim(args.params[0].as_ref(), args.params[1].as_int(), args.params[2], types::ElemType::Short)?;
+    Ok(types::Slot::NONE)
+  }
+
+  /// `("java/lang/reflect/Array", "setInt", "(Ljava/lang/Object;II)V")`
+  #[allow(unused_variables, unreachable_code)]
+  fn nat_array_set_int(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
+    self.array_reflect_set_prim(args.params[0].as_ref(), args.params[1].as_int(), args.params[2], types::ElemType::Int)?;
     Ok(types::Slot::NONE)
   }
 
@@ -3467,7 +3492,7 @@ impl JavaThread {
     let prim = args.params[2].as_long();
     let index = args.params[1].as_int();
     let arr_ref = args.params[0].as_ref();
-    self.array_reflect_set_prim(arr_ref, index, types::Slot::long(prim), 'J')?;
+    self.array_reflect_set_prim(arr_ref, index, types::Slot::long(prim), types::ElemType::Long)?;
     Ok(types::Slot::NONE)
   }
 
@@ -3477,7 +3502,7 @@ impl JavaThread {
     let prim = args.params[2].as_float();
     let index = args.params[1].as_int();
     let arr_ref = args.params[0].as_ref();
-    self.array_reflect_set_prim(arr_ref, index, types::Slot::float(prim), 'F')?;
+    self.array_reflect_set_prim(arr_ref, index, types::Slot::float(prim), types::ElemType::Float)?;
     Ok(types::Slot::NONE)
   }
 
@@ -3487,7 +3512,7 @@ impl JavaThread {
     let prim = args.params[2].as_double();
     let index = args.params[1].as_int();
     let arr_ref = args.params[0].as_ref();
-    self.array_reflect_set_prim(arr_ref, index, types::Slot::double(prim), 'D')?;
+    self.array_reflect_set_prim(arr_ref, index, types::Slot::double(prim), types::ElemType::Double)?;
     Ok(types::Slot::NONE)
   }
 

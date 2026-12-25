@@ -187,7 +187,7 @@ pub(crate) fn pause() {
   io::stdin().read_line(&mut input).unwrap();
 }
 
-pub(crate) fn get_return_type_descriptor(desc: &str) -> String {
+pub(crate) fn get_return_type_classname(desc: &str) -> String {
   descriptor_to_classname(desc.split(')').nth(1).unwrap())
 }
 
@@ -195,7 +195,7 @@ pub(crate) fn get_return_type_descriptor(desc: &str) -> String {
 /// `b'V'` for void, `b'J'`/`b'D'` for cat-2, `b'L'`/`b'['` for refs, etc.
 /// On the MH/concat hot path the only questions asked of the return type are
 /// "is it void?" and "is it cat-2?" — both answerable from this byte without
-/// the `String` that `get_return_type_descriptor` allocates.
+/// the `String` that `get_return_type_classname` allocates.
 #[inline]
 pub(crate) fn return_type_byte(desc: &str) -> u8 {
   let bytes = desc.as_bytes();
@@ -276,18 +276,20 @@ pub(crate) fn parse_parameter_types(params: &str) -> Vec<&str> {
   types
 }
 
-pub(crate) fn descriptor_to_classname(desc: &str) -> String {
-  match desc {
-    d if d.starts_with('L') && d.ends_with(';') => d[1..d.len() - 1].to_string(),
-    _ => desc.to_string(),
+/// The name of the class of a descriptor: that of a primitive type is as in Java ("int"), since
+/// a class can be called "I".
+pub(crate) fn descriptor_to_classname(desc: &str) -> String { classname_of_descriptor(desc).to_string() }
+
+pub(crate) fn classname_of_descriptor(desc: &str) -> &str {
+  match PrimitiveType::from_descriptor(desc) {
+    Some(primitive) => primitive.name(),
+    None => desc.strip_prefix('L').and_then(|d| d.strip_suffix(';')).unwrap_or(desc),
   }
 }
 
-pub(crate) fn get_array_element_class_name(desc: &str) -> String {
-  match desc {
-    d if d.starts_with('[') => d[1..d.len()].to_string(),
-    _ => desc.to_string(),
-  }
+/// The name of the class of the elements of an array class.
+pub(crate) fn get_array_element_class_name(array: &str) -> String {
+  descriptor_to_classname(array.strip_prefix('[').expect("an array class"))
 }
 
 pub(crate) fn classname_to_descriptor(classname: &str) -> String {
@@ -298,9 +300,8 @@ pub(crate) fn classname_to_descriptor(classname: &str) -> String {
   if classname.starts_with('L') && classname.ends_with(';') {
     return classname.to_owned();
   }
-  // Single-letter primitive descriptors (I/J/Z/B/S/C/F/D/V) pass through.
-  if classname.len() == 1 && PrimitiveType::from_descriptor(classname).is_some() {
-    return classname.to_owned();
+  if let Some(primitive) = PrimitiveType::from_name(classname) {
+    return primitive.descriptor().to_owned();
   }
   // Every other name is a reference type — including default-package classes
   // with no '/' in the name (a bare contains('/') check broke those).
@@ -531,15 +532,15 @@ impl PrimitiveType {
   #[inline]
   pub fn from_name(name: &str) -> Option<Self> {
     match name {
-      "int" | "I" => Some(Self::Int),
-      "long" | "J" => Some(Self::Long),
-      "boolean" | "Z" => Some(Self::Boolean),
-      "byte" | "B" => Some(Self::Byte),
-      "short" | "S" => Some(Self::Short),
-      "char" | "C" => Some(Self::Char),
-      "float" | "F" => Some(Self::Float),
-      "double" | "D" => Some(Self::Double),
-      "void" | "V" => Some(Self::Void),
+      "int" => Some(Self::Int),
+      "long" => Some(Self::Long),
+      "boolean" => Some(Self::Boolean),
+      "byte" => Some(Self::Byte),
+      "short" => Some(Self::Short),
+      "char" => Some(Self::Char),
+      "float" => Some(Self::Float),
+      "double" => Some(Self::Double),
+      "void" => Some(Self::Void),
       _ => None,
     }
   }
@@ -556,20 +557,6 @@ impl PrimitiveType {
       Self::Float => "F",
       Self::Double => "D",
       Self::Void => "V",
-    }
-  }
-
-  pub fn java_name(self) -> &'static str {
-    match self {
-      Self::Int => "int",
-      Self::Long => "long",
-      Self::Boolean => "boolean",
-      Self::Byte => "byte",
-      Self::Short => "short",
-      Self::Char => "char",
-      Self::Float => "float",
-      Self::Double => "double",
-      Self::Void => "void",
     }
   }
 

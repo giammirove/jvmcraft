@@ -261,7 +261,7 @@ fn resolve_member_descriptor(heap: &Heap, type_ref: ju4, is_field: bool, _member
                 let ptype_ref = ptypes_arr.get(i)?.as_ref();
                 if ptype_ref != 0 {
                     let ptype_name = heap.get_classname_from_class_obj(ptype_ref)?;
-                    desc.push_str(&class_to_field_descriptor(&ptype_name));
+                    desc.push_str(&crate::utils::classname_to_descriptor(&ptype_name));
                 } else {
                     desc.push_str("Ljava/lang/Object;");
                 }
@@ -271,7 +271,7 @@ fn resolve_member_descriptor(heap: &Heap, type_ref: ju4, is_field: bool, _member
 
         if rtype_ref != 0 {
             let rtype_name = heap.get_classname_from_class_obj(rtype_ref)?;
-            desc.push_str(&class_to_field_descriptor(&rtype_name));
+            desc.push_str(&crate::utils::classname_to_descriptor(&rtype_name));
         } else {
             desc.push('V');
         }
@@ -280,7 +280,7 @@ fn resolve_member_descriptor(heap: &Heap, type_ref: ju4, is_field: bool, _member
     } else if type_classname == "java/lang/Class" {
         // Field type: just the field descriptor
         let field_type = heap.get_classname_from_class_obj(type_ref)?;
-        Ok(class_to_field_descriptor(&field_type))
+        Ok(crate::utils::classname_to_descriptor(&field_type))
     } else {
         // Fallback: erased
         if is_field {
@@ -288,22 +288,6 @@ fn resolve_member_descriptor(heap: &Heap, type_ref: ju4, is_field: bool, _member
         } else {
             Ok("()Ljava/lang/Object;".to_string())
         }
-    }
-}
-
-fn class_to_field_descriptor(class_name: &str) -> String {
-    match class_name {
-        "I" | "int" => "I".to_string(),
-        "J" | "long" => "J".to_string(),
-        "F" | "float" => "F".to_string(),
-        "D" | "double" => "D".to_string(),
-        "Z" | "boolean" => "Z".to_string(),
-        "B" | "byte" => "B".to_string(),
-        "C" | "char" => "C".to_string(),
-        "S" | "short" => "S".to_string(),
-        "V" | "void" => "V".to_string(),
-        s if s.starts_with('[') => s.to_string(),
-        s => format!("L{};", s),
     }
 }
 

@@ -1405,7 +1405,7 @@ mod tests {
     let elements = vec![types::Slot::int(23), types::Slot::int(46)];
 
     let array = vm!(jvm, heap)
-      .alloc_array_primitive("I", elements.clone(), 0)
+      .alloc_array_primitive("int", elements.clone(), 0)
       .unwrap();
 
     let index = 0;
@@ -1465,7 +1465,7 @@ mod tests {
     let elements = vec![types::Slot::float(23.0), types::Slot::float(46.0)];
 
     let array = vm!(jvm, heap)
-      .alloc_array_primitive("F", elements.clone(), 0)
+      .alloc_array_primitive("float", elements.clone(), 0)
       .unwrap();
 
     let index = 0;
@@ -1494,7 +1494,7 @@ mod tests {
       .push_frame_from_class("TestInteger", "arithmetic", "()V", &[])
       .unwrap();
 
-    let array_ref = vm!(jvm, heap).alloc_array_primitive("I", vec![], 6).unwrap();
+    let array_ref = vm!(jvm, heap).alloc_array_primitive("int", vec![], 6).unwrap();
 
     let index = types::Slot::int(0);
 
@@ -1557,7 +1557,7 @@ mod tests {
       .push_frame_from_class("TestInteger", "arithmetic", "()V", &[])
       .unwrap();
 
-    let array_ref = vm!(jvm, heap).alloc_array_primitive("F", vec![], 6).unwrap();
+    let array_ref = vm!(jvm, heap).alloc_array_primitive("float", vec![], 6).unwrap();
 
     let index = types::Slot::int(0);
 

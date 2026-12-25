@@ -256,7 +256,7 @@ impl Heap {
 
     /// Allocate a byte[] holding `bytes`.
     pub fn alloc_byte_array(&mut self, bytes: &[u8]) -> ju4 {
-        let (klass, elem) = self.array_klass_and_elem("B");
+        let (klass, elem) = self.array_klass_and_elem("byte");
         let array_ref = self.new_array(klass, elem, bytes.len());
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), types::Oop::elements(array_ref, elem), bytes.len());
@@ -623,15 +623,13 @@ impl Heap {
         self.loader_ptr = loader as *mut ClassLoader;
     }
 
-    /// Map a single-char primitive element descriptor to prim_array_klasses index.
-    /// Returns None for non-primitive / multi-char classnames.
+    /// The index in prim_array_klasses for elements of a primitive type.
     fn prim_array_klass_index(classname: &str) -> Option<usize> {
-        if classname.len() != 1 { return None; }
-        match classname.as_bytes()[0] {
-            b'Z' => Some(0), b'C' => Some(1), b'F' => Some(2), b'D' => Some(3),
-            b'B' => Some(4), b'S' => Some(5), b'I' => Some(6), b'J' => Some(7),
-            _ => None,
-        }
+        Some(match PrimitiveType::from_name(classname)? {
+            PrimitiveType::Boolean => 0, PrimitiveType::Char => 1, PrimitiveType::Float => 2, PrimitiveType::Double => 3,
+            PrimitiveType::Byte => 4, PrimitiveType::Short => 5, PrimitiveType::Int => 6, PrimitiveType::Long => 7,
+            PrimitiveType::Void => return None,
+        })
     }
 
     /// The klass of the primitive arrays `newarray` makes for `atype` (JVMS
@@ -857,7 +855,7 @@ impl Heap {
     /// A `ObjectRef` of the class of the component type (i.e. Class<T> where T is the component type
     /// class)
     pub fn get_component_type(&mut self, loader: &mut ClassLoader, classname: &str) -> Result<ju4> {
-        let comp_type = types::convert_array_descriptor_to_class_type(classname)?;
+        let comp_type = get_array_element_class_name(classname);
 
         if !self.has_class_instance(&comp_type) {
             self.alloc_class_obj(loader, &comp_type)?;
@@ -915,9 +913,7 @@ impl Heap {
 
         let is_hidden = loader.find_loaded_class(classname).is_some_and(|c| c.is_hidden_class);
 
-        let display_name = if let Some(p) = PrimitiveType::from_descriptor(classname) {
-            p.name().to_string()
-        } else if is_hidden {
+        let display_name = if is_hidden {
             // HotSpot Klass::external_name -> convert_hidden_name_to_java: a
             // hidden class keeps the '/' before its suffix
             // ("java.lang.String$$StringConcat/0x..."), so getName() and
@@ -992,7 +988,7 @@ impl Heap {
             for field in ["classLoader", "module"] { obj_mod.put_field(field, component.get_field(field)?)?; }
         }
 
-        let is_basic_type = PrimitiveType::from_descriptor(classname).is_some() || types::is_primitive(classname);
+        let is_basic_type = types::is_primitive(classname);
         // java_lang_Class::create_mirror: the mirror records its Klass*
         // (create_basic_type_mirror leaves it null for primitives).
         let klass = if is_basic_type { None } else {
@@ -1044,10 +1040,7 @@ impl Heap {
                 .ok_or_else(|| eyre!("something went wrong in alloc class obj"))?);
         }
 
-        let display_name = PrimitiveType::from_descriptor(classname)
-            .map(|p| p.name())
-            .unwrap_or(classname);
-        let name_ref = self.alloc_string(loader, display_name)?;
+        let name_ref = self.alloc_string(loader, classname)?;
 
         let obj_ref = self.alloc_obj(loader, "java/lang/Class")?;
 
@@ -1225,7 +1218,7 @@ impl Heap {
                 .map(|&b| types::Slot::int(b as i8 as i32))
                 .collect();
             let ann_len = ann_elements.len();
-            let ann_array_ref = self.alloc_array("B", ann_elements, ann_len)?;
+            let ann_array_ref = self.alloc_array("byte", ann_elements, ann_len)?;
             self.get_obj_view(obj_ref)?
                 .put_field("annotations", types::Slot::obj_ref(ann_array_ref))?;
         }
@@ -1432,7 +1425,7 @@ impl Heap {
     }
 
     /// Internal name of the class a mirror stands for: its klass's name, or a
-    /// primitive mirror's descriptor ("I", "V", ...). Reads the klass link
+    /// primitive mirror's name ("int", "void", ...). Reads the klass link
     /// (java_lang_Class::as_Klass); only primitive mirrors, which have no
     /// klass, are identified by their name string.
     pub fn mirror_name(&self, class_ref: ju4) -> Result<&str> {
@@ -1444,7 +1437,7 @@ impl Heap {
         let class_obj = self.get_obj_view(class_ref)?;
         let name = self.get_string(class_obj.get_field("name")?.as_ref())?;
         PrimitiveType::from_name(&name)
-            .map(|p| p.descriptor())
+            .map(|p| p.name())
             .ok_or_else(|| eyre!("mirror {:#x} has no klass and is not primitive ({})", class_ref, name))
     }
 
@@ -1594,7 +1587,7 @@ impl Heap {
             types::Slot::NULL
         };
 
-        let ret_type = get_return_type_descriptor(param_types);
+        let ret_type = get_return_type_classname(param_types);
 
         if !self.has_class_instance(&ret_type) {
             debug!("ALLOC {}", ret_type);
@@ -1615,7 +1608,7 @@ impl Heap {
         let mut param_types_args: Vec<types::Slot> = vec![];
 
         for p in param_types {
-            let p = &descriptor_to_classname(&p);
+            let p = &p;
 
             if !self.has_class_instance(p) && self.alloc_class_obj(loader, p).is_err() {
                 if !self.has_class_instance("java/lang/Object") {
@@ -1679,7 +1672,7 @@ impl Heap {
                 .map(|&b| types::Slot::int(b as i8 as i32))
                 .collect();
             let ann_len = ann_elements.len();
-            let ann_array_ref = self.alloc_array("B", ann_elements, ann_len)?;
+            let ann_array_ref = self.alloc_array("byte", ann_elements, ann_len)?;
             self.get_obj_view(method_obj_ref)?
                 .put_field("annotations", types::Slot::obj_ref(ann_array_ref))?;
         }
@@ -1689,7 +1682,7 @@ impl Heap {
                 .map(|&b| types::Slot::int(b as i8 as i32))
                 .collect();
             let len = elements.len();
-            let arr_ref = self.alloc_array("B", elements, len)?;
+            let arr_ref = self.alloc_array("byte", elements, len)?;
             self.get_obj_view(method_obj_ref)?
                 .put_field("parameterAnnotations", types::Slot::obj_ref(arr_ref))?;
         }
@@ -1699,7 +1692,7 @@ impl Heap {
                 .map(|&b| types::Slot::int(b as i8 as i32))
                 .collect();
             let def_len = def_elements.len();
-            let def_array_ref = self.alloc_array("B", def_elements, def_len)?;
+            let def_array_ref = self.alloc_array("byte", def_elements, def_len)?;
             self.get_obj_view(method_obj_ref)?
                 .put_field("annotationDefault", types::Slot::obj_ref(def_array_ref))?;
         }
@@ -1864,7 +1857,7 @@ mod tests {
     #[test]
     fn test_heap_array_alloc() {
         let mut heap = Heap::new();
-        let arr_ref = heap.alloc_array_primitive("I", vec![], 5).unwrap();
+        let arr_ref = heap.alloc_array_primitive("int", vec![], 5).unwrap();
         let o = heap.oop(arr_ref);
         assert_eq!(o.len, 5);
     }

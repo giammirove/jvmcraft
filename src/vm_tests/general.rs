@@ -39,7 +39,7 @@ mod tests {
       // Advance PC to the instanceof operand index (past opcode byte at pc=4)
       jvm.get_current_frame_mut().unwrap().pc = 5;
 
-      let array_obj = vm!(jvm, heap).alloc_array_primitive("I", vec![], 0).unwrap();
+      let array_obj = vm!(jvm, heap).alloc_array_primitive("int", vec![], 0).unwrap();
 
       jvm.push_stack(types::Slot::obj_ref(array_obj)).unwrap();
 

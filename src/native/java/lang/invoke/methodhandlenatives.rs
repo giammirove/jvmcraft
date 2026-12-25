@@ -347,7 +347,7 @@ impl JavaThread {
             let param_types = crate::utils::get_argument_classnames(&type_str);
             let mut resolved = None;
             if !param_types.is_empty() {
-              let receiver_class = crate::utils::descriptor_to_classname(&param_types[0]);
+              let receiver_class = param_types[0].clone();
               // Ptr-based lookup (HotSpot Method*): read access_flags through
               // the pinned MethodInfo, no clone. SAFETY: ptr is VM-lifetime stable.
               if let Ok((_dc, m, idx)) = vm!(self, class_loader).get_any_method_ptr_with_index(&receiver_class, &name, &type_str) {
