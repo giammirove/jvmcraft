@@ -638,13 +638,6 @@ impl GenHeap {
         if shrink >= MIN_HEAP_DELTA_BYTES { self.old.capacity = capacity - align_down(shrink, GEN_GRAIN); }
     }
 
-    pub fn trace_line(&self) -> String {
-        const K: usize = 1024;
-        format!("eden={}K/{}K survivor={}K/{}K old={}K/{}K threshold={}",
-            self.eden.used() / K, self.eden_capacity / K, self.from.used() / K, self.survivor_capacity / K,
-            self.old.space.used() / K, self.old.capacity / K, self.tenuring_threshold)
-    }
-
     // ─── Verification (-XX:+VerifyAfterGC) ──────────────────────
 
     /// CardTableRS::verify: every old-to-young reference lies on a dirty card.

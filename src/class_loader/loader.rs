@@ -35,8 +35,11 @@ const ACC_ABSTRACT: i32 = 0x0400;
 /// (HotSpot create_basic_type_mirror / TypeArrayKlass): PUBLIC | FINAL | ABSTRACT.
 pub const BASIC_TYPE_MIRROR_MODIFIERS: i32 = ACC_PUBLIC | ACC_FINAL | ACC_ABSTRACT;
 
-/// ClassLoadingService::set_verbose
-pub(crate) static LOGS_LOADED_CLASSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// InstanceKlass::print_class_load_logging
+pub(crate) fn log_class_load(name: &str, source: &str) {
+    use crate::runtime::unified_logging::{log_info, CLASS_LOAD};
+    log_info!(CLASS_LOAD, "{} source: {source}", crate::utils::class_to_dotclass(&symbolic_name(name)));
+}
 
 /// Class, name, descriptor.
 type MethodName = (Arc<str>, Arc<str>, Arc<str>);
@@ -216,10 +219,6 @@ impl ClassLoader {
         classname: &str,
         class_file: ClassBox,
     ) -> Result<()> {
-        if LOGS_LOADED_CLASSES.load(std::sync::atomic::Ordering::Relaxed) && !class_file.is_array_klass {
-            let seconds = crate::runtime::time::elapsed_millis() as f64 / 1000.0;
-            println!("[{seconds:.3}s][info][class,load] {}", symbolic_name(classname).replace('/', "."));
-        }
         let id = self.publish(classname.to_string(), class_file);
         let _ = self.build_vtable(classname);
         if self.event_subclass_needs_transform(classname) {
@@ -282,14 +281,16 @@ impl ClassLoader {
         let class = if name.starts_with("[") {
             class_file::ClassFile::create_array(name.to_string())?
         } else {
-            self.read_class(name)?.ok_or_else(|| eyre!("ClassNotFoundException: {}", name))?
+            let (class, source) = self.read_class(name)?.ok_or_else(|| eyre!("ClassNotFoundException: {}", name))?;
+            log_class_load(name, &source);
+            class
         };
 
         self.add_read_class(name, ClassBox::new(class)?)
     }
 
-    /// ClassLoader::load_class: the class file that the boot loader has for this name.
-    fn read_class(&self, name: &str) -> Result<Option<ClassFile>> {
+    /// ClassLoader::load_class: the class file that the boot loader has for this name, and where it is from.
+    fn read_class(&self, name: &str) -> Result<Option<(ClassFile, String)>> {
         use crate::runtime::arguments::{arguments, modules};
         // Until java.base is defined, all classes are in it.
         let module = match package_of(name).and_then(|p| self.boot.modules.package(p)) {
@@ -298,15 +299,15 @@ impl ClassLoader {
         };
         if let Some(module) = module {
             for patch in arguments().patches_of(module) {
-                if let Some(class) = self.parse_class_at(patch, name)? { return Ok(Some(class)); }
+                if let Some(class) = self.parse_class_at(patch, name)? { return Ok(Some((class, patch.to_owned()))); }
             }
-            if let Some(class) = self.parse_class_at(&format!("{}/{module}", modules()), name)? { return Ok(Some(class)); }
+            if let Some(class) = self.parse_class_at(&format!("{}/{module}", modules()), name)? { return Ok(Some((class, format!("jrt:/{module}")))); }
         }
         // -Xbootclasspath/a
         for location in &self.boot_append {
             if let Some(class) = self.parse_class_at(location, name)? {
                 if let Some(package) = package_of(name) { self.append_locations.entry(package.to_owned()).or_insert_with(|| location.clone()); }
-                return Ok(Some(class));
+                return Ok(Some((class, location.clone())));
             }
         }
         Ok(None)
@@ -328,7 +329,8 @@ impl ClassLoader {
             Some(class) if !class.is_of_java_loader() => return Ok(Some(name.to_owned())),
             other => other.is_some(),
         };
-        let Some(class) = self.read_class(name)? else { return Ok(None) };
+        let Some((class, source)) = self.read_class(name)? else { return Ok(None) };
+        log_class_load(name, &source);
         let mut class = ClassBox::new(class)?;
         if !is_taken {
             self.add_read_class(name, class)?;

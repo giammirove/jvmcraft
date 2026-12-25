@@ -4,11 +4,13 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Milliseconds since the first call, for the VM's own measurements.
-pub(crate) fn elapsed_millis() -> u64 {
+/// Since the first call.
+pub(crate) fn uptime() -> Duration {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    START.get_or_init(Instant::now).elapsed()
 }
+
+pub(crate) fn elapsed_millis() -> u64 { uptime().as_millis() as u64 }
 
 static INIT_DONE_MILLIS: OnceLock<i64> = OnceLock::new();
 
@@ -18,7 +20,7 @@ pub(crate) fn record_init_done() { INIT_DONE_MILLIS.get_or_init(|| since_epoch()
 /// Management::vm_init_done_time
 pub(crate) fn init_done_millis() -> i64 { *INIT_DONE_MILLIS.get_or_init(|| since_epoch().as_millis() as i64) }
 
-fn since_epoch() -> Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
+pub(crate) fn since_epoch() -> Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
 
 /// Unlike the time of day, nobody sets this clock, so it never goes back.
 pub(crate) extern "C" fn nano_time() -> i64 {

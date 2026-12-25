@@ -10,6 +10,7 @@ use crate::{
 };
 use crate::class_loader::class_space::ClassBox;
 use crate::class_loader::dictionary::namesake;
+use crate::class_loader::loader::log_class_load;
 use color_eyre::eyre::{eyre, Result};
 
 impl JavaThread {
@@ -177,6 +178,7 @@ impl JavaThread {
       name
     };
 
+    log_class_load(&name, &dynamic_nest_host.map_or_else(|| "__JVM_LookupDefineClass__".to_owned(), |host| class_to_dotclass(host.get_name())));
     vm!(self, class_loader).add_class_file(&name, new_class_file)?;
 
     if let Some(host) = dynamic_nest_host {
@@ -235,7 +237,7 @@ impl JavaThread {
     let name = self.expected_name(args.params[1].as_ref())?;
     // SAFETY: the memory of the buffer, which the caller keeps.
     let class_file = ClassFile::parse_from_bytes(unsafe { std::slice::from_raw_parts((address + off) as *const u8, len) }, name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file)
+    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[6].as_ref())
   }
 
   // HotSpot: ClassLoader.c Java_java_lang_ClassLoader_defineClass1
@@ -246,12 +248,19 @@ impl JavaThread {
     let (off, len) = (args.params[3].as_int() as usize, args.params[4].as_int() as usize);
     let name = self.expected_name(args.params[1].as_ref())?;
     let class_file = ClassFile::parse_from_bytes(&vm!(self, heap).get_array_view(bytes)?.bytes()[off..off + len], name.as_deref())?;
-    self.define_class(args.params[0], args.params[1].as_ref(), class_file)
+    self.define_class(args.params[0], args.params[1].as_ref(), class_file, args.params[6].as_ref())
   }
 
   /// jvm_define_class_common and SystemDictionary::resolve_class_from_stream. `name`: what the
-  /// caller expects, if not null.
-  fn define_class(&mut self, loader: types::Slot, name: ju4, class_file: ClassFile) -> Result<types::Slot> {
+  /// caller expects, if not null. `source`: a string for the log, or null.
+  fn define_class(&mut self, loader: types::Slot, name: ju4, class_file: ClassFile, source: ju4) -> Result<types::Slot> {
+    use crate::runtime::unified_logging::{is_enabled, Level, CLASS_LOAD};
+    let source = match source {
+      _ if !is_enabled(Level::Info, CLASS_LOAD) => String::new(),
+      0 if !loader.is_null() => class_to_dotclass(vm!(self, heap).get_obj_view(loader.as_ref())?.get_classname()),
+      0 => String::new(),
+      source => vm!(self, heap).get_string(source)?,
+    };
     let mut class_file = ClassBox::new(class_file)?;
     let name_of_file = class_file.get_name().to_owned();
     if name != 0 {
@@ -279,6 +288,7 @@ impl JavaThread {
     let is_namesake = vm!(self, class_loader).has_class(&name_of_file);
     let vm_name = if is_namesake { namesake(&name_of_file, &class_file) } else { name_of_file.clone() };
     if is_namesake { class_file.rename(vm_name.clone())?; }
+    log_class_load(&vm_name, &source);
     vm!(self, class_loader).add_class_file(&vm_name, class_file)?;
     if is_namesake { vm!(self, class_loader).namesakes.entry(name_of_file.clone()).or_default().push(vm_name.clone()); }
     match dictionary {

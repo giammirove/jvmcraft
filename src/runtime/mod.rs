@@ -7,12 +7,14 @@ pub mod copygc;
 pub mod errors;
 pub mod frame;
 pub mod gc;
+mod gc_log;
 pub mod heap;
 pub mod jvm;
 pub(crate) mod bootstrap;
 pub(crate) mod arraycopy;
 pub(crate) mod math;
 pub(crate) mod time;
+pub(crate) mod unified_logging;
 pub(crate) mod memory_service;
 pub mod modules;
 #[cfg(not(target_family = "wasm"))]

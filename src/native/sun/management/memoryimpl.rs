@@ -22,7 +22,7 @@ impl JavaThread {
                 let usage = if args.params[0].as_int() != 0 { jt.heap_usage() } else { all_non_heap_usage() };
                 jt.memory_usage_object(usage)
             },
-            "setVerboseGC" => |jt, args, _, _, _| { vm_mut!(jt, heap).gc.trace = args.params[0].as_int() != 0; Ok(Slot::NONE) },
+            "setVerboseGC" => |_, args, _, _, _| { crate::runtime::unified_logging::set_gc_verbose(args.params[0].as_int() != 0); Ok(Slot::NONE) },
             _ => return None,
         })
     }

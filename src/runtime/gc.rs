@@ -146,8 +146,6 @@ pub struct GcState {
     pub verify_before: bool,
     /// -XX:+VerifyAfterGC: check the heap after it.
     pub verify_after: bool,
-    /// -Xlog:gc: one line per collection.
-    pub trace: bool,
 }
 
 impl GcState {
@@ -172,7 +170,6 @@ impl GcState {
             stress_compiled: stress || flags().ScavengeCompiledALot,
             verify_before: flags().VerifyBeforeGC,
             verify_after: flags().VerifyAfterGC,
-            trace: super::arguments::arguments().log_gc,
         }
     }
 }

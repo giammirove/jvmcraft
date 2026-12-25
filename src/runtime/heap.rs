@@ -324,6 +324,7 @@ impl Heap {
     }
 
     pub fn new() -> Self {
+        super::unified_logging::log_info!(super::unified_logging::GC, "Using Serial");
         let field_arena = Box::new(HeapSpace::new());
         let oop_storage = super::oopstorage::OopStorageSet::new();
         let pending_references = super::pending_references::PendingReferences::new(oop_storage.storage(super::oopstorage::StorageId::VmGlobal).allocate(0));
@@ -510,7 +511,6 @@ impl Heap {
             !self.field_arena.young_collection_is_safe()
         };
         let (visited_classes, first_class_root) = self.collect_heap_roots(full, thread_roots);
-        let roots_done = start.elapsed();
 
         let clears_soft_references = what == Collection::FullClearingSoftReferences;
         let references = Discovery::new(if clears_soft_references { SoftReferencePolicy::Always } else {
@@ -529,6 +529,7 @@ impl Heap {
 
         let heap = &mut self.field_arena;
         heap.set_max(self.gc.max);
+        let log = super::gc_log::CollectionLog::begin(self.gc.gc_count, full, cause.name(), heap.pool_usage());
         super::memory_service::collection_begins(full as usize, heap.pool_usage());
         heap.prologue();
         if self.gc.verify_before { heap.verify_remembered_set(); }
@@ -609,11 +610,7 @@ impl Heap {
         if clears_soft_references { self.gc.clear_count += 1; }
         super::memory_service::collection_ends(full as usize, cause.name(), heap.pool_usage());
         if self.gc.verify_after { heap.verify_heap(valid_klass); }
-        if self.gc.trace {
-            eprintln!("[COPYGC] #{} {} live={}KB {} roots={} ({:.2}ms) {:.2}ms",
-                self.gc.gc_count, if full { "full" } else { "young" }, heap.used_bytes() / 1024,
-                heap.trace_line(), thread_roots.len(), roots_done.as_secs_f64() * 1e3, start.elapsed().as_secs_f64() * 1e3);
-        }
+        log.end(heap.pool_usage());
         moved
     }
 

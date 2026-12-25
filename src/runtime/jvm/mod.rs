@@ -34,9 +34,8 @@ use fxhash::FxHashMap as HashMap;
 
 use log::debug;
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
-use tracing_subscriber::{filter, reload, Registry};
 
 /// Klass::has_finalizer of the class of an object.
 /// SAFETY: a live object.
@@ -114,7 +113,6 @@ pub struct SharedJVM {
     pub(crate) main_thread_group: std::sync::OnceLock<u32>,
     /// The objects of java.lang.management, in the same storage: managers and pools.
     pub(crate) memory_beans: std::sync::OnceLock<[Vec<u32>; 2]>,
-    pub(crate) logging_handle: Option<Arc<Mutex<reload::Handle<filter::LevelFilter, Registry>>>>,
     #[cfg(feature = "progress-logging")]
     pub(crate) trace_filter: Vec<String>,
     pub(crate) bootstrap_complete: std::sync::atomic::AtomicBool,
@@ -1675,7 +1673,6 @@ impl JVM {
             next_thread_id: std::sync::atomic::AtomicI64::new(1),
             main_thread_group: std::sync::OnceLock::new(),
             memory_beans: std::sync::OnceLock::new(),
-            logging_handle: None,
             #[cfg(feature = "progress-logging")]
             trace_filter: Self::parse_trace_filter(),
             #[cfg(jit)]
@@ -1806,13 +1803,6 @@ impl JavaThread {
     #[inline(always)]
     pub(crate) fn take_pending(&mut self) -> Option<ju4> {
         self.pending_exception.take()
-    }
-
-    pub(crate) fn set_logging_handle(
-        &mut self,
-        handle: Arc<Mutex<reload::Handle<filter::LevelFilter, Registry>>>,
-    ) {
-        *vm!(self, logging_handle) = Some(handle);
     }
 
     fn init_phase_1(&mut self) -> Result<()> {

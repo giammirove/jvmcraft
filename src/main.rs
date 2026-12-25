@@ -18,8 +18,6 @@ use class_loader::class_file;
 use color_eyre::eyre::Result;
 use runtime::arguments::{self, Arguments, Refusal};
 
-use std::sync::{Arc, Mutex};
-use tracing_subscriber::reload;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 fn main() -> Result<()> {
@@ -53,11 +51,11 @@ fn main() -> Result<()> {
   }));
 
   let words = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
-  let (launch, log_filter) = prepare(words)?;
+  let launch = prepare(words)?;
   // As the launcher of java does, for -Xss.
   let builder = std::thread::Builder::new().name("jvm-main".into()).stack_size(runtime::native_stack::native_size(0));
   let handle = builder.spawn(move || {
-    match jvm_main(launch, log_filter) {
+    match jvm_main(launch) {
       Ok(never) => match never {},
       Err(e) => { eprintln!("[JVM] Fatal: {}", e); std::process::exit(1); }
     }
@@ -66,25 +64,24 @@ fn main() -> Result<()> {
   Ok(())
 }
 
-/// -Xlog, which jcmd could change.
-type LogFilter = Arc<Mutex<reload::Handle<tracing_subscriber::filter::LevelFilter, tracing_subscriber::Registry>>>;
-
 /// Read the command line.
-fn prepare(words: Vec<String>) -> Result<(launcher::Launch, LogFilter)> {
+fn prepare(words: Vec<String>) -> Result<launcher::Launch> {
   let refuse = |refusal: Refusal| -> ! {
     if !refusal.to_stdout.is_empty() { println!("{}", refusal.to_stdout); }
     if !refusal.to_stderr.is_empty() { eprintln!("{}", refusal.to_stderr); }
     std::process::exit(1)
   };
+  // The uptime counts from here.
+  runtime::time::uptime();
   let (launch, options) = launcher::expand(words).and_then(launcher::parse).unwrap_or_else(|e| refuse(e));
   launch.check_jar().unwrap_or_else(|e| refuse(e));
   let arguments = Arguments::parse(options).unwrap_or_else(|e| refuse(e));
-  let filter = arguments.log;
   arguments::publish(arguments);
   arguments::check_jdk().unwrap_or_else(|e| refuse(e));
   arguments::print_final_flags()?;
 
-  let (reload_filter, reload_handle) = reload::Layer::new(filter);
+  // What the VM traces for its own debugging.
+  let filter = std::env::var("RUST_LOG").ok().and_then(|level| level.parse().ok()).unwrap_or(tracing_subscriber::filter::LevelFilter::ERROR);
 
   let fmt_layer = fmt::layer()
     .without_time()
@@ -93,19 +90,16 @@ fn prepare(words: Vec<String>) -> Result<(launcher::Launch, LogFilter)> {
     .with_line_number(false);
 
   tracing_subscriber::registry()
-    .with(reload_filter)
+    .with(filter)
     .with(fmt_layer)
     .init();
-  Ok((launch, Arc::new(Mutex::new(reload_handle))))
+  Ok(launch)
 }
 
-fn jvm_main(launch: launcher::Launch, log_filter: LogFilter) -> Result<std::convert::Infallible> {
-  // The uptime counts from here.
-  runtime::time::elapsed_millis();
+fn jvm_main(launch: launcher::Launch) -> Result<std::convert::Infallible> {
   let mut jvm = runtime::jvm::JVM::build(vec![])?;
   #[cfg(jit)]
   if compiler::options::is_enabled() { jvm.start_compiler()?; }
-  jvm.set_logging_handle(log_filter);
   #[cfg(not(target_family = "wasm"))]
   {
     runtime::signals::start_dispatcher(&mut jvm)?;

@@ -1,6 +1,7 @@
 //! The command line, as `java` reads it: the launcher's part (libjli/java.c) and that of
 //! HotSpot (Arguments, JVMFlag). JVMCraft has the flags of a debug build.
 
+use super::unified_logging as log;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -213,6 +214,9 @@ flags! {
   /// Not in HotSpot: only where a thread could have to wait, and so find a collection done
   /// (`JavaThread::may_collect`). Cheap enough for the whole test suite.
   ScavengeWaitsALot: bool = false;
+  /// As -Xlog:gc and -Xlog:gc*.
+  PrintGC: bool = false;
+  PrintGCDetails: bool = false;
   /// Check the remembered set before each collection, and the heap after it.
   VerifyBeforeGC: bool = false;
   VerifyAfterGC: bool = false;
@@ -278,11 +282,12 @@ pub(crate) struct Arguments {
   pub(crate) enable_preview: bool,
   /// --finalization
   pub(crate) finalization: bool,
-  /// -Xlog:gc
-  pub(crate) log_gc: bool,
-  /// -Xlog:all=LEVEL
-  pub(crate) log: tracing_subscriber::filter::LevelFilter,
+  /// -verbose:gc or -Xloggc:FILE, whichever is last
+  verbose_gc: Option<VerboseGc>,
 }
+
+#[derive(Debug, Clone)]
+enum VerboseGc { Stdout, File(String) }
 
 impl Default for Arguments {
   fn default() -> Self {
@@ -290,7 +295,7 @@ impl Default for Arguments {
       flags: Flags::default(), mode: Mode::Mixed, class_path: String::new(), properties: vec![],
       given: vec![], options: vec![], boot_class_path_append: String::new(), patches: vec![], assertions: Default::default(),
       enable_preview: false, finalization: true,
-      log_gc: false, log: tracing_subscriber::filter::LevelFilter::ERROR,
+      verbose_gc: None,
     }
   }
 }
@@ -364,6 +369,7 @@ impl Arguments {
     if let (Some(initial), Some(max)) = (arguments.flags.InitialHeapSize, arguments.flags.MaxHeapSize) {
       if initial > max { return Err(Refusal::initialization("Initial heap size set to a larger value than the maximum heap size")); }
     }
+    if !arguments.enable_gc_logging() { return Err(Refusal::invalid("")); }
     Ok(arguments)
   }
 
@@ -373,6 +379,18 @@ impl Arguments {
     if !cfg!(test) { eprintln!("Picked up {variable}: {options}"); }
     split_options(&options).ok_or_else(|| Refusal::invalid(format!("Unmatched quote in {variable}")))?
       .iter().try_for_each(|option| self.add(option))
+  }
+
+  /// Arguments::handle_deprecated_print_gc_flags
+  fn enable_gc_logging(&self) -> bool {
+    let (gc, details) = (self.flags.PrintGC, self.flags.PrintGCDetails);
+    if gc { log::log(log::Level::Warning, log::GC, "-XX:+PrintGC is deprecated. Will use -Xlog:gc instead."); }
+    if details { log::log(log::Level::Warning, log::GC, "-XX:+PrintGCDetails is deprecated. Will use -Xlog:gc* instead."); }
+    match &self.verbose_gc {
+      Some(VerboseGc::File(file)) => log::enable_gc_logging(Some(file), details),
+      None if !gc && !details => true,
+      _ => log::enable_gc_logging(None, details),
+    }
   }
 
   /// Arguments::jvm_args_array
@@ -429,7 +447,10 @@ impl Arguments {
       "--finalization=enabled" => self.finalization = true,
       "--finalization=disabled" => self.finalization = false,
       "-Xbatch" => self.flags.BackgroundCompilation = false,
-      "-verbose:gc" => self.log_gc = true,
+      "-verbose:gc" => if self.verbose_gc.is_none() { self.verbose_gc = Some(VerboseGc::Stdout); },
+      "-verbose" => { log::set_verbose("class"); }
+      "-Xlog:help" => { log::print_help(); std::process::exit(0) }
+      "-Xlog:disable" => log::disable(),
       "-ea" | "-enableassertions" => self.assertions.user_default = true,
       "-da" | "-disableassertions" => self.assertions.user_default = false,
       "-esa" | "-enablesystemassertions" => self.assertions.system_default = true,
@@ -458,8 +479,15 @@ impl Arguments {
         self.assertions.add_option(name, true);
       } else if let Some(name) = option.strip_prefix("-da:").or_else(|| option.strip_prefix("-disableassertions:")) {
         self.assertions.add_option(name, false);
+      } else if let Some(what) = option.strip_prefix("-verbose:") {
+        // What there isn't is ignored.
+        log::set_verbose(what);
+      } else if let Some(file) = option.strip_prefix("-Xloggc:") {
+        log::log(log::Level::Warning, log::GC, &format!("-Xloggc is deprecated. Will use -Xlog:gc:{file} instead."));
+        self.verbose_gc = Some(VerboseGc::File(file.to_owned()));
       } else if let Some(what) = option.strip_prefix("-Xlog") {
-        self.set_log(what).ok_or_else(|| Refusal::invalid(format!("Invalid -Xlog option '{option}': there are gc and all, with a level")))?;
+        let is_valid = if what.is_empty() { log::parse_command_line("") } else { what.strip_prefix(':').is_some_and(log::parse_command_line) };
+        if !is_valid { return Err(Refusal::invalid(format!("Invalid -Xlog option '{option}', see error log for details."))); }
       } else if !(self.flags.IgnoreUnrecognizedVMOptions && (option.starts_with("-X") || option.starts_with("-verbose"))) {
         return Err(Refusal::invalid(format!("Unrecognized option: {option}")));
       },
@@ -562,28 +590,6 @@ impl Arguments {
     })
   }
 
-  /// `what`: what follows -Xlog
-  fn set_log(&mut self, what: &str) -> Option<()> {
-    use tracing_subscriber::filter::LevelFilter;
-    let (selection, level) = match what {
-      "" => ("all", "info"),
-      ":disable" => ("all", "off"),
-      _ => { let what = what.strip_prefix(':')?; what.split_once('=').unwrap_or((what, "info")) }
-    };
-    let level = match level {
-      "off" => LevelFilter::OFF, "error" => LevelFilter::ERROR, "warning" => LevelFilter::WARN,
-      "info" => LevelFilter::INFO, "debug" => LevelFilter::DEBUG, "trace" => LevelFilter::TRACE,
-      _ => return None,
-    };
-    match selection {
-      "gc" => {}
-      "all" => self.log = level,
-      _ => return None,
-    }
-    self.log_gc = level >= LevelFilter::INFO;
-    Some(())
-  }
-
   /// java.vm.info (Abstract_VM_Version::vm_info_string)
   pub(crate) fn vm_info(&self) -> &'static str {
     match self.mode {
@@ -597,7 +603,7 @@ impl Arguments {
 pub(crate) fn warning(message: &str) { eprintln!("OpenJDK 64-Bit Server VM warning: {message}"); }
 
 /// parse_integer: decimal or hexadecimal, with a unit.
-fn parse_memory_size(text: &str) -> Option<usize> {
+pub(crate) fn parse_memory_size(text: &str) -> Option<usize> {
   let (digits, shift) = match text.as_bytes().last()? {
     b'k' | b'K' => (&text[..text.len() - 1], 10),
     b'm' | b'M' => (&text[..text.len() - 1], 20),

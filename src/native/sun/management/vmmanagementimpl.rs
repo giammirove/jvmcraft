@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use color_eyre::eyre::Result;
 
 use crate::native::native_args::NativeFn;
+use crate::runtime::unified_logging;
 use crate::runtime::jvm::{vm, vm_direct, vm_mut, JavaThread};
 use crate::runtime::thread_statistics::{MEASURES_ALLOCATION, MEASURES_CPU_TIME, MONITORS_CONTENTION};
 use crate::runtime::types::Slot;
@@ -39,8 +40,8 @@ impl JavaThread {
             "getTotalClassCount" => |jt, _, _, _, _| Ok(Slot::long(vm!(jt, class_loader).instance_class_count() as i64)),
             // Classes aren't unloaded yet.
             "getUnloadedClassCount" => |_, _, _, _, _| Ok(Slot::long(0)),
-            "getVerboseClass" => |_, _, _, _, _| Ok(Slot::int(crate::class_loader::loader::LOGS_LOADED_CLASSES.load(Ordering::Relaxed) as i32)),
-            "getVerboseGC" => |jt, _, _, _, _| Ok(Slot::int(vm!(jt, heap).gc.trace as i32)),
+            "getVerboseClass" => |_, _, _, _, _| Ok(Slot::int(unified_logging::is_class_verbose() as i32)),
+            "getVerboseGC" => |_, _, _, _, _| Ok(Slot::int(unified_logging::is_gc_verbose() as i32)),
             "getProcessId" => |_, _, _, _, _| Ok(Slot::int(std::process::id() as i32)),
             "getVmArguments0" => |jt, _, _, _, _| jt.string_array(crate::runtime::arguments::arguments().options()),
             "getStartupTime" => |_, _, _, _, _| Ok(Slot::long(crate::runtime::time::init_done_millis())),
@@ -60,7 +61,7 @@ impl JavaThread {
 
     pub(super) fn lookup_class_loading(name: &str) -> Option<NativeFn> {
         (name == "setVerboseClass").then_some(|_, args, _, _, _| -> Result<Slot> {
-            crate::class_loader::loader::LOGS_LOADED_CLASSES.store(args.params[0].as_int() != 0, Ordering::Relaxed);
+            unified_logging::set_class_verbose(args.params[0].as_int() != 0);
             Ok(Slot::NONE)
         })
     }
