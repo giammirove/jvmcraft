@@ -742,6 +742,12 @@ impl JavaThread {
     let skip_load = is_jdk_lib && crate::runtime::nativelibs::needs_libjvm(&path);
 
     let loaded = if skip_load {
+      // As the libraries of a statically linked JDK: `procHandle`.
+      // SAFETY: of this program.
+      let handle = unsafe { libc::dlopen(std::ptr::null(), libc::RTLD_LAZY) };
+      let lib = vm!(self, heap).get_obj_view(lib_ref.get())?;
+      lib.put_field("jniVersion", types::Slot::int(0x0001_0008))?;
+      lib.put_field("handle", types::Slot::long(handle as i64))?;
       true
     } else {
       match vm!(self, nativelibs).load_library(&path) {

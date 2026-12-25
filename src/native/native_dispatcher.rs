@@ -1340,11 +1340,8 @@ impl JavaThread {
   /// `("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_thread_get_threads(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    // JVM_GetAllThreads. Allocation doesn't collect, so the objects stay where they are.
-    let elems: Vec<_> = vm_direct!(self, thread_registry).thread_objects().into_iter().map(types::Slot::obj_ref).collect();
-    let len = elems.len();
-    let arr = vm!(self, heap).alloc_array("java/lang/Thread", elems, len)?;
-    Ok(types::Slot::obj_ref(arr))
+    // JVM_GetAllThreads
+    self.live_platform_threads().map(types::Slot::obj_ref)
   }
 
   /// `("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;")`

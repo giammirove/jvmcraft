@@ -298,6 +298,11 @@ flags! {
   LogVMOutput: bool = false;
   LogFile: Option<String> = None;
 
+  /// Commands for the first java.lang.OutOfMemoryError that the VM throws.
+  OnOutOfMemoryError: Vec<String> = vec![];
+  /// The VM ends at the first one.
+  ExitOnOutOfMemoryError: bool = false;
+
   UnlockDiagnosticVMOptions: bool = true;
   UnlockExperimentalVMOptions: bool = false;
   IgnoreUnrecognizedVMOptions: bool = false;
@@ -371,6 +376,12 @@ pub(crate) fn final_flags() -> Flags {
   Flags { MaxHeapSize: Some(max), InitialHeapSize: Some(super::gc::initial_heap_size(max)), MaxRAM: Some(super::gc::ergo_phys_mem()), ..flags().clone() }
 }
 
+/// defaultStream::write
+pub(crate) fn print_to_tty(text: &str) {
+  let flags = flags();
+  if flags.DisplayVMOutput { if flags.DisplayVMOutputToStderr { eprint!("{text}") } else { print!("{text}") } }
+}
+
 /// JVMFlag::printFlags for -XX:+PrintFlagsFinal
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn print_final_flags() -> std::io::Result<()> {
@@ -380,7 +391,7 @@ pub(crate) fn print_final_flags() -> std::io::Result<()> {
   names.sort_unstable();
   let lines: String = names.into_iter().map(|name| describe_flag(name, &flags.get(name).expect("it is a flag"), is_given(name))).collect();
   let text = format!("[Global flags]\n{lines}");
-  if flags.DisplayVMOutput { if flags.DisplayVMOutputToStderr { eprint!("{text}") } else { print!("{text}") } }
+  print_to_tty(&text);
   if !flags.LogVMOutput { return Ok(()); }
   // defaultStream::init_log
   let process = std::process::id();
@@ -455,6 +466,13 @@ impl Arguments {
     if let Some(define) = option.strip_prefix("-D").filter(|d| !d.is_empty()) {
       let (name, value) = define.split_once('=').unwrap_or((define, ""));
       if name == "java.class.path" { self.class_path = value.to_owned(); }
+      let unsupported = |why: &str| Err(Refusal { to_stdout: format!("{option} is not supported. {why}"), to_stderr: JVM_ERROR.to_owned() });
+      match name {
+        "java.endorsed.dirs" if !matches!(value, "" | "\"\"") => return unsupported("Endorsed standards and standalone APIs\n\
+          in modular form will be supported via the concept of upgradeable modules."),
+        "java.ext.dirs" if !matches!(value, "" | "\"\"") => return unsupported(" Use -classpath instead."),
+        _ => {}
+      }
       // Arguments::is_internal_module_property
       if let Some(rest) = name.strip_prefix("jdk.module.") {
         let is_internal = |property: &str| rest.strip_prefix(property).is_some_and(|after| after.is_empty() || after.starts_with('.'));

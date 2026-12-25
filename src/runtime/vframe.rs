@@ -11,6 +11,23 @@ use crate::native::native_args::NativeFrame;
 use crate::compiler::runtime::frames::{CompiledFrame, JavaFrameAnchor};
 use crate::runtime::frame::Frame;
 use crate::runtime::jvm::JavaThread;
+use crate::runtime::oopmap::cache::StoppedAt;
+use crate::runtime::types::Slot;
+use crate::utils::ju4;
+
+/// What a local variable or an operand has (StackValue). Its type isn't known further.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StackValue {
+    Object(ju4),
+    Bits(u64),
+    /// Only compiled code knows it.
+    #[cfg_attr(not(jit), allow(dead_code))]
+    Dead,
+}
+
+/// vframe::locals and expressions
+#[derive(Default)]
+pub(crate) struct StackValues { pub(crate) locals: Vec<StackValue>, pub(crate) operands: Vec<StackValue> }
 
 pub(crate) enum VFrame<'a> {
     Interpreted(&'a Frame),
@@ -18,7 +35,7 @@ pub(crate) enum VFrame<'a> {
     /// `depth`: how many methods are inlined in this one, down to the call.
     Compiled { method: &'a MethodInfo, bci: usize, frame: CompiledFrame<'a>, depth: usize },
     /// A native method: class, name and descriptor. `lock`: what a synchronized one has locked, or 0.
-    Native { method: [&'a str; 3], lock: crate::utils::ju4 },
+    Native { method: [&'a str; 3], lock: ju4 },
 }
 
 impl<'a> VFrame<'a> {
@@ -65,7 +82,32 @@ impl<'a> VFrame<'a> {
             VFrame::Native { .. } => 0,
         }
     }
+    /// Its values, in the middle of a call. A native method has none.
+    pub(crate) fn values(&self, thread: &JavaThread) -> StackValues {
+        match self {
+            VFrame::Interpreted(frame) => frame.values(thread.arena.buf()).unwrap_or_default(),
+            #[cfg(jit)]
+            VFrame::Compiled { frame, depth, .. } => frame.values(*depth),
+            VFrame::Native { .. } => StackValues::default(),
+        }
+    }
     pub(crate) fn is_native(&self) -> bool { matches!(self, VFrame::Native { .. }) }
+}
+
+impl Frame {
+    /// interpretedVFrame::stack_data
+    fn values(&self, slots: &[Slot]) -> Option<StackValues> {
+        // SAFETY: methods and their classes stay as long as the VM.
+        let (method, class) = unsafe { (self.method_ptr().as_ref()?, self.class_file_ptr().as_ref()?) };
+        let map = class.mask_for(method, StoppedAt::Within(self.pc))?;
+        let value = |slot: Slot, is_reference: bool| if is_reference { StackValue::Object(slot.as_ref()) } else { StackValue::Bits(slot.0) };
+        // The arguments of the call are the callee's by now.
+        let operands = &slots[self.stack_start..self.stack_top];
+        Some(StackValues {
+            locals: slots[self.local_start..][..self.local_len].iter().enumerate().map(|(i, &slot)| value(slot, map.local_refs.contains(&i))).collect(),
+            operands: operands.iter().take(map.stack_height).enumerate().map(|(i, &slot)| value(slot, map.stack_refs.contains(&i))).collect(),
+        })
+    }
 }
 
 /// `Class.method(descriptor):bci`

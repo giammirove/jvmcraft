@@ -229,4 +229,29 @@ impl RegisteredThread {
         self.exit(ExitType::JniDetach);
         if !is_daemon { self.vm.thread_registry.remove_attached(); }
     }
+
+    /// Threads::destroy_vm, by a thread that `attach_current` made, for a process about to exit:
+    /// waits for the other non-daemon threads, runs the shutdown hooks, then stops the world for
+    /// good. Daemon threads are not unwound; those running Java stop at a poll and those in native
+    /// code block when they return from it.
+    pub(crate) fn destroy_vm(mut self) {
+        self.vm.thread_registry.remove_attached();
+        // Still in native code, so that a collection doesn't wait for us.
+        vm_direct!(self, thread_registry).join_all();
+        self.transition_from_native();
+
+        // JavaThread::invoke_shutdown_hooks. An exception from it is dropped.
+        if let Err(e) = self.call_and_resolve_method("java/lang/Shutdown", "shutdown", "()V", &[]) {
+            log::warn!("[JVM] Shutdown.shutdown: {}", e);
+        }
+        self.pending_exception = None;
+
+        self.claim_safepoint();
+        self.drop_heap_access();
+        let world = Arc::clone(&self.vm.world);
+        // Never released: this safepoint lasts until the process is gone.
+        std::mem::forget(world.stop_the_world());
+        // It stays on the list of threads, which nobody may change any more.
+        self.into_raw();
+    }
 }

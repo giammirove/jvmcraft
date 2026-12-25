@@ -10,6 +10,7 @@ use crate::compiler::broker::CompileBroker;
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::{debug_info::CallInfo, nmethod::{Nmethod, ValueSource}};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock};
+use crate::runtime::vframe::{StackValue, StackValues};
 use crate::runtime::jvm::vm;
 
 /// What a JavaThread has for compiled code.
@@ -84,6 +85,21 @@ impl<'a> CompiledFrame<'a> {
     pub(crate) fn sender(&self, thread: &'a JavaThread) -> Option<Self> {
         // SAFETY: a frame of this size with the return address above it.
         unsafe { Self::at(vm!(thread, compile_broker).as_ref()?, self.sp.byte_add(self.nmethod.frame_size).add(1)) }
+    }
+
+    /// compiledVFrame::locals and expressions, of a method that has `depth` others inlined down to
+    /// the call. None are known if the frame can't go on in the interpreter.
+    pub(crate) fn values(&self, depth: usize) -> StackValues {
+        let states = self.info.unpack().states;
+        let Some(state) = states.get(depth) else { return StackValues::default() };
+        let value = |ty: BasicType, source: &ValueSource| {
+            let slot = self.nmethod.read(self.sp as *const u64, source, ty);
+            if ty == BasicType::Object { StackValue::Object(slot.as_ref()) } else { StackValue::Bits(slot.0) }
+        };
+        StackValues {
+            locals: state.locals.iter().map(|local| local.as_ref().map_or(StackValue::Dead, |(ty, source)| value(*ty, source))).collect(),
+            operands: state.stack.iter().flat_map(|(ty, source)| std::iter::repeat_n(value(*ty, source), ty.size())).collect(),
+        }
     }
 
     /// compiledVFrame::locals: the references in the locals of a method, which has `depth` others

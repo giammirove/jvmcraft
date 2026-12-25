@@ -242,7 +242,7 @@ impl JavaThread {
     }
 
     /// What a frame has locked, the oldest first. The synchronized blocks of javac keep their object in a local.
-    fn monitors_of(&self, vframe: &VFrame, method: &MethodInfo, bci: usize) -> Vec<ju4> {
+    pub(crate) fn monitors_of(&self, vframe: &VFrame, method: &MethodInfo, bci: usize) -> Vec<ju4> {
         // SAFETY: as above, for the class of a method.
         let in_blocks = || monitors_at(unsafe { &*method.holder() }, method, bci).unwrap_or_default();
         const MONITOR_ENTER: u8 = 0xc2;

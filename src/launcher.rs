@@ -6,7 +6,8 @@ use color_eyre::eyre::Result;
 use crate::runtime::arguments::{expand_wildcards, java_home, split_options, Refusal};
 use crate::native::native_impl::jdk_runtime_version;
 use crate::class_loader::zip::ZipArchive;
-use crate::runtime::jvm::{vm, vm_mut, JVM};
+use crate::runtime::jvm::{vm, vm_mut, RegisteredThread, JVM};
+use crate::runtime::thread::ExitType;
 use crate::runtime::types::Slot;
 
 /// LaunchMode, with the numbers that LauncherHelper has.
@@ -285,9 +286,9 @@ impl Launch {
   /// JavaMain. The result is what the process exits with.
   pub(crate) fn run(self, jvm: &mut JVM) -> i32 {
     let (Ok(code) | Err(code)) = self.run_main(jvm);
-    // LEAVE(): DetachCurrentThread and DestroyJavaVM
-    if let Some(exception) = jvm.main_thread.pending_exception.take() { jvm.main_thread.dispatch_uncaught_exception(exception); }
-    jvm.main_thread.destroy_vm();
+    // LEAVE(): DetachCurrentThread, so that others can join the main thread, and DestroyJavaVM
+    jvm.main_thread.exit(ExitType::JniDetach);
+    if let Some(thread) = RegisteredThread::attach_current(&jvm.shared, Some("DestroyJavaVM"), 0, false) { thread.destroy_vm(); }
     code
   }
 

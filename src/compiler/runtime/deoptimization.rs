@@ -134,7 +134,7 @@ impl Nmethod {
     }
 
     /// A value of the frame, as the interpreter has it in a slot.
-    fn read(&self, sp: *const u64, source: &ValueSource, ty: BasicType) -> Slot {
+    pub(super) fn read(&self, sp: *const u64, source: &ValueSource, ty: BasicType) -> Slot {
         let bits = match *source {
             ValueSource::Constant(bits) => bits,
             // Until it is there.

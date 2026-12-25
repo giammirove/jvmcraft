@@ -1152,15 +1152,6 @@ impl ThreadRegistry {
         }
     }
 
-    /// ThreadsListEnumerator: the Thread objects of the live threads, oldest first. They
-    /// can move at the caller's next poll.
-    pub fn thread_objects(&self) -> Vec<ju4> {
-        let threads = self.threads.lock().unwrap();
-        let mut objects: Vec<_> = threads.iter().filter(|(_, e)| e.thread_obj != 0).map(|(id, e)| (*id, e.thread_obj)).collect();
-        objects.sort_unstable();
-        objects.into_iter().map(|(_, object)| object).collect()
-    }
-
     /// DIAGNOSTIC (JVMCRAFT_STW_MISSED_ROOT_CHECK=1): a CONSERVATIVE full-frame
     /// scan of every non-coordinator thread, used only to detect frame slots the
     /// PRECISE oop map fails to mark (missed roots → the worldgen wild-ref crash).

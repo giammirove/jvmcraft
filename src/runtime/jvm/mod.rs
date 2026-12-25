@@ -266,41 +266,15 @@ impl JavaThread {
     /// Unwind to the thread's entry point because its JVM is being dropped in a
     /// process that goes on (several JVMs in one test binary). Not an error, so
     /// it does not go through the panic hook. A process that ends with its JVM
-    /// never gets here: see `destroy_vm`.
+    /// never gets here: see `RegisteredThread::destroy_vm`.
     #[cold]
     fn unwind_for_shutdown() -> ! {
         std::panic::resume_unwind(Box::new("thread shutdown"))
     }
 
-    /// HotSpot Threads::destroy_vm, for a process about to exit: wait for the
-    /// non-daemon threads, run the shutdown hooks, then stop the world for good.
-    /// Daemon threads are not unwound; those running Java stop at a poll and
-    /// those in native code block when they return from it.
-    pub(crate) fn destroy_vm(&mut self) {
-        // Safepoint-safe while we wait, so that a collection doesn't wait for us.
-        self.transition_to_native(true);
-        vm_direct!(self, thread_registry).join_all();
-        self.transition_from_native();
-
-        // JavaThread::invoke_shutdown_hooks. An exception from it is dropped.
-        self.pending_exception = None;
-        if let Err(e) = self.call_and_resolve_method("java/lang/Shutdown", "shutdown", "()V", &[]) {
-            log::warn!("[JVM] Shutdown.shutdown: {}", e);
-        }
-        self.pending_exception = None;
-
-        {
-            self.claim_safepoint();
-            self.drop_heap_access();
-            let world = std::sync::Arc::clone(&self.vm.world);
-            // Never released: this safepoint lasts until the process is gone.
-            std::mem::forget(world.stop_the_world());
-        }
-    }
-
     /// Become the thread that runs the next VM operation, waiting out any that
     /// is in progress.
-    fn claim_safepoint(&mut self) {
+    pub(crate) fn claim_safepoint(&mut self) {
         while !vm_direct!(self, safepoint).try_start_gc() {
             self.drop_heap_access();
             while vm_direct!(self, safepoint).gc_in_progress.load(std::sync::atomic::Ordering::Acquire) {
@@ -1257,6 +1231,7 @@ impl JavaThread {
     /// after that the shared default error — no stack trace — is thrown.
     fn out_of_memory_error(&mut self, kind: super::heap::OutOfMemory) -> ju4 {
         use std::sync::atomic::Ordering;
+        self.report_java_out_of_memory(kind.message());
         let took = vm!(self, heap).oome_prealloc_avail
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| if n > 0 { Some(n - 1) } else { None })
             .is_ok();

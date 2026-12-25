@@ -45,3 +45,4 @@ pub mod types;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod vm_version;
 pub(crate) mod vframe;
+pub(crate) mod vm_error;
