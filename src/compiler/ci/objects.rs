@@ -147,12 +147,30 @@ impl Ci {
         load(x) == y.map_or(0, load)
     }
 
+    /// ciObject::should_be_constant, of an object that isn't null
+    fn is_embedded(&self, object: ju4) -> bool {
+        if crate::runtime::arguments::flags().ScavengeRootsInCode >= 2 { return true; }
+        // SAFETY: the caller has access to the heap, and it is an object there.
+        let Some(class) = unsafe { &*(object as *const Oop) }.klass.get() else { return false };
+        let is_of = |name| {
+            let ancestor = self.loaded_class(name)?;
+            Some(!class.is_array_klass && class.super_depth_if_built().is_some() && class.is_subtype_of(ancestor, ancestor.super_depth_if_built()?))
+        };
+        ["java/lang/String", "java/lang/Class", "java/lang/invoke/MethodHandle", "java/lang/invoke/CallSite"].into_iter().any(|name| is_of(name) == Some(true))
+    }
+
+    /// The same for what is in a static field. Null is a constant.
+    pub(crate) fn is_embedded_at(&self, address: usize) -> bool {
+        self.with_object(address, |o| Some(self.is_embedded(o.oop as ju4))).unwrap_or(true)
+    }
+
     /// ciField::constant_value_of
     pub(crate) fn field_value(&self, address: usize, field: &FieldEntry) -> Option<FieldValue> {
         self.with_object(address, |o| {
             let value = o.load(field.field)?;
             Some(match BasicType::of_field(&field.descriptor) {
                 BasicType::Object if value.as_ref() == 0 => FieldValue::Null,
+                BasicType::Object if !self.is_embedded(value.as_ref()) => return None,
                 BasicType::Object => FieldValue::Object(self.objects.add(value.as_ref())),
                 _ => FieldValue::Primitive(value),
             })
@@ -169,6 +187,7 @@ impl Ci {
             let value = unsafe { FieldRef::load_at(o.oop as usize + elem.base_offset() + (index << elem.log2_size()), elem, Ordering::Acquire) };
             Some(match elem {
                 ElemType::Ref if value.as_ref() == 0 => FieldValue::Null,
+                ElemType::Ref if !self.is_embedded(value.as_ref()) => return None,
                 ElemType::Ref => FieldValue::Object(self.objects.add(value.as_ref())),
                 _ => FieldValue::Primitive(value),
             })

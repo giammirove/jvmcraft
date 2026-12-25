@@ -195,8 +195,17 @@ flags! {
   UseFMA: bool = true;
   /// A method that can't be compiled ends the VM.
   AbortVMOnCompilationFailure: bool = false;
-  /// Of the commands there are `exclude`, `compileonly` and `dontinline`.
+  /// Of the commands there are `exclude`, `compileonly`, `dontinline`, `quiet`, and `memlimit` without a limit.
   CompileCommand: Vec<String> = vec![];
+  /// Methods that run as they are, though the VM has its own code for them: see `vm_intrinsics`.
+  DisableIntrinsic: Vec<String> = vec![];
+  /// The same with a `-` before the name, or with a `+` that they don't.
+  ControlIntrinsic: Vec<String> = vec![];
+  /// Which objects compiled code has as constants. 2: all that it can, 1: only strings, classes, method handles
+  /// and call sites.
+  ScavengeRootsInCode: u32 = 2, 0..=2;
+  /// Checks the MemberName in each call of a linkTo* method.
+  VerifyMethodHandles: bool = false;
   CompileOnly: Vec<String> = vec![];
   /// At every nth call from compiled code to the VM, all frames of the thread go back to the
   /// interpreter.
@@ -275,6 +284,10 @@ flags! {
   /// There are none.
   UseBASE64Intrinsics: bool = false;
 
+  /// Each thread allocates in a part of eden of its own. Without: each object is allocated under a lock.
+  UseTLAB: bool = true;
+  /// The heap has pages of the usual size only.
+  UseLargePages: bool = false;
   /// The only collector there is; it works as Serial does.
   UseSerialGC: bool = true;
   /// The limits of the container are those of the computer. Only on Linux.
@@ -430,6 +443,16 @@ impl Arguments {
       if initial > max { return Err(Refusal::initialization("Initial heap size set to a larger value than the maximum heap size")); }
     }
     if !arguments.enable_gc_logging() { return Err(Refusal::invalid("")); }
+    super::vm_intrinsics::check(&arguments.flags).map_err(Refusal::invalid)?;
+    if arguments.flags.ScavengeRootsInCode == 0 {
+      warning("Forcing ScavengeRootsInCode non-zero");
+      arguments.flags.ScavengeRootsInCode = 1;
+    }
+    // os::large_page_init
+    if arguments.flags.UseLargePages {
+      log::log(log::Level::Warning, log::PAGESIZE, "UseLargePages disabled, no large pages configured and available on the system.");
+      arguments.flags.UseLargePages = false;
+    }
     Ok(arguments)
   }
 
@@ -664,6 +687,8 @@ impl Arguments {
     let why = match name {
       "CompileCommand" => match value.split([',', ' ']).next() {
         Some("exclude" | "compileonly" | "dontinline" | "quiet") => return Ok(()),
+        // The memory of a compilation isn't counted, so there can't be a limit.
+        Some("memlimit") if value.ends_with(",0") => return Ok(()),
         command => format!("Unrecognized option '{}'", command.unwrap_or_default()),
       },
       _ => return Ok(()),

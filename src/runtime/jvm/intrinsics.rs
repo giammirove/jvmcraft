@@ -83,6 +83,7 @@ impl JavaThread {
     /// call_static_intrinsic (HotSpot vmIntrinsics::ID, resolved once per
     /// Method at link time). 0 = not an intrinsic.
     pub(crate) fn static_intrinsic_id(class_name: &str, method_name: &str, method_type: &str) -> u16 {
+        if crate::runtime::vm_intrinsics::is_disabled(class_name, method_name, method_type) { return 0; }
         STATIC_INTRINSICS.iter()
             .find(|e| e.0 == class_name && e.1 == method_name && e.2 == method_type)
             .map(|e| ((e.3 as u16) << 8) | e.4 as u16)

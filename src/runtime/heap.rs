@@ -172,6 +172,8 @@ impl Heap {
         let nof = nof_threads.max(1);
         let mut size = capacity_slots / (nof * TLAB_TARGET_REFILLS);
         size = size.clamp(MIN_TLAB_SLOTS, MAX_TLAB_SLOTS);
+        // MemAllocator::mem_allocate_outside_tlab: room for this object only
+        if !crate::runtime::arguments::flags().UseTLAB { size = 0; }
         // Ensure the triggering allocation fits.
         size = size.max(min_slab);
         if size > MAX_TLAB_SLOTS {

@@ -70,6 +70,7 @@ impl Intrinsic {
         // SAFETY: the holder outlives its method.
         let class = unsafe { method.holder().as_ref() }?.get_name();
         let (name, descriptor) = (method.get_name(), method.get_descriptor());
+        if crate::runtime::vm_intrinsics::is_disabled(class, name, descriptor) { return None; }
         if class == "jdk/internal/misc/Unsafe" { return Self::of_unsafe(name, descriptor); }
         if class == "jdk/internal/util/Preconditions" && name == "checkIndex" { return Some(Self::CheckIndex { is_long: descriptor.starts_with("(JJ") }); }
         match (class, name, descriptor) {

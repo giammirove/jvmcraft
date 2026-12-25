@@ -48,3 +48,4 @@ pub mod types;
 pub(crate) mod vm_version;
 pub(crate) mod vframe;
 pub(crate) mod vm_error;
+pub(crate) mod vm_intrinsics;

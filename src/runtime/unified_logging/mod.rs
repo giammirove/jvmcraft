@@ -22,6 +22,7 @@ impl Level {
     fn from_name(name: &str) -> Option<Level> { Self::NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| Self::ALL[i]) }
 }
 
+pub(crate) const PAGESIZE: TagSet = TagSet::new("pagesize");
 pub(crate) const CLASS_LOAD: TagSet = TagSet::new("class+load");
 pub(crate) const GC: TagSet = TagSet::new("gc");
 pub(crate) const GC_CPU: TagSet = TagSet::new("gc+cpu");

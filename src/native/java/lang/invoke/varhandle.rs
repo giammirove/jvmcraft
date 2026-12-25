@@ -45,19 +45,20 @@ impl JavaThread {
   pub(crate) fn invokehandle_enter(&mut self, adapter: usize, appendix: crate::utils::ju4, type_str: &str) -> Result<()> {
     let total_slots = Self::parse_argument_stack_slots(type_str) + 1;
     let method = unsafe { &*(adapter as *const crate::class_loader::methods::MethodInfo) };
-    if method.size_of_parameters() != total_slots + 1 {
-      return Err(eyre!("invokehandle{type_str}: adapter {} takes {} slots, site passes {}",
-        method.get_name(), method.size_of_parameters(), total_slots + 1));
+    let passed = total_slots + (appendix != 0) as usize;
+    if method.size_of_parameters() != passed {
+      return Err(eyre!("invokehandle{type_str}: adapter {} takes {} slots, site passes {passed}", method.get_name(), method.size_of_parameters()));
     }
     self.enter_adapter(method, total_slots, appendix)
   }
 
   /// Push the appendix behind the `arg_slots` arguments on the operand stack and enter the
-  /// adapter (TemplateTable::prepare_invoke).
+  /// adapter (TemplateTable::prepare_invoke). Null: there is none, as with so many arguments that it has no room.
   pub(crate) fn enter_adapter(&mut self, adapter: *const crate::class_loader::methods::MethodInfo, arg_slots: usize, appendix: crate::utils::ju4) -> Result<()> {
     let frame = self.frames.last_mut().unwrap();
     let top = frame.stack_top;
     if top < frame.stack_start + arg_slots { return Err(eyre!("a linked call: operand stack underflow")); }
+    if appendix == 0 { return self.push_basic_target_ptr_overlap(adapter, arg_slots).map(|_| ()); }
     if top >= self.arena.capacity() { return Err(eyre!("StackOverflowError: frame arena exhausted")); }
     frame.stack_top = top + 1;
     self.arena.buf_mut()[top] = types::Slot::obj_ref(appendix);
@@ -98,9 +99,8 @@ impl JavaThread {
       ],
     )?;
     let member_name = member_name.as_ref();
-    if member_name == 0 {
-      return Err(eyre!("MethodHandleNatives.linkMethod returned null for {defc_name}.{name}{type_str}"));
-    }
+    // unpack_method_and_appendix
+    if member_name == 0 { return Err(self.alloc_exception_msg("java/lang/LinkageError", "bad value from MethodHandleNatives").into()); }
     let appendix_box = self.scratch_roots[box_root];
 
     let (method, appendix) = self.method_and_appendix(member_name, appendix_box)?;

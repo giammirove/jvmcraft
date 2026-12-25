@@ -37,7 +37,7 @@ pub(crate) struct CallSite {
     pub(crate) has_receiver: bool,
     /// Of the arguments on the operand stack, with the receiver, and the result.
     pub(crate) signature: Signature,
-    /// The last argument, if linking the site made one: where the reference is, which the
+    /// The last argument, if linking the site gave one: where the reference is, which the
     /// collector keeps up to date.
     pub(crate) appendix: Option<usize>,
     /// What the target is right for.
@@ -233,7 +233,7 @@ impl<'a> ConstantPool<'a> {
             target: CallTarget::Method(linked.linked_method as *const MethodInfo),
             has_receiver: true,
             signature,
-            appendix: Some(appendix as *const _ as usize),
+            appendix: (*appendix != 0).then_some(appendix as *const _ as usize),
             dependency: None,
             receiver_constraint: None,
         })
@@ -252,7 +252,7 @@ impl<'a> ConstantPool<'a> {
             target: CallTarget::Method(linked.code.method_ptr),
             has_receiver: false,
             signature: Signature::parse(&descriptor, false),
-            appendix: Some(&raw const linked.appendix as usize),
+            appendix: (linked.appendix != 0).then_some(&raw const linked.appendix as usize),
             dependency: None,
             receiver_constraint: None,
         })

@@ -1,5 +1,5 @@
 use crate::{
-  class_loader::{class_file::{mh_link_id, ItableRef, MethodHandleResolved, MH_LINK_INTERFACE, MH_LINK_VIRTUAL}, methods::MethodInfo},
+  class_loader::{class_file::{mh_link_id, ItableRef, MethodHandleResolved, MH_LINK_INTERFACE, MH_LINK_SPECIAL, MH_LINK_VIRTUAL}, methods::MethodInfo},
   runtime::{
     errors,
     jvm::*,
@@ -39,6 +39,7 @@ use crate::runtime::types::WellKnownField;
 pub(crate) static MH_FORM: WellKnownField = WellKnownField::new("java/lang/invoke/MethodHandle", "form");
 pub(crate) static LF_VMENTRY: WellKnownField = WellKnownField::new("java/lang/invoke/LambdaForm", "vmentry");
 pub(crate) static MN_VMTARGET: WellKnownField = WellKnownField::new("java/lang/invoke/MemberName", "vmtarget");
+static MN_FLAGS: WellKnownField = WellKnownField::new("java/lang/invoke/MemberName", "flags");
 pub(crate) static MN_VMINDEX: WellKnownField = WellKnownField::new("java/lang/invoke/MemberName", "vmindex");
 
 impl JavaThread {
@@ -193,10 +194,25 @@ impl JavaThread {
     unsafe { target.as_ref() }.ok_or_else(|| eyre!("linkTo: a MemberName that isn't resolved"))
   }
 
+  /// MethodHandles::verify_klass and verify_ref_kind, which stop the VM
+  fn verify_member_name(&mut self, kind: u8, member_name: ju4) {
+    use crate::runtime::constants::{REF_INVOKE_INTERFACE, REF_INVOKE_SPECIAL, REF_INVOKE_STATIC, REF_INVOKE_VIRTUAL};
+    assert_eq!(vm!(self, heap).classname_of(member_name), "java/lang/invoke/MemberName", "MemberName required for invokeVirtual etc.");
+    let expected = match kind {
+      MH_LINK_VIRTUAL => REF_INVOKE_VIRTUAL,
+      MH_LINK_INTERFACE => REF_INVOKE_INTERFACE,
+      MH_LINK_SPECIAL => REF_INVOKE_SPECIAL,
+      _ => REF_INVOKE_STATIC,
+    };
+    let flags = self.wks_read(&MN_FLAGS, member_name).map_or(0, |flags| flags.as_int());
+    assert_eq!(flags >> 24 & 0xf, expected, "verify_ref_kind");
+  }
+
   /// What a linkTo* method calls (method_handle_entry_linkToVirtual and so on in methodHandles_zero.cpp), given
   /// the `target` of the MemberName: that, or what the class of the receiver selects for it, by the vmindex or
   /// by its itable. `receiver` is ignored for a static method. None: the exception is pending.
   fn select_target(&mut self, kind: u8, member_name: ju4, target: &'static MethodInfo, receiver: ju4) -> Result<Option<&'static MethodInfo>> {
+    if crate::runtime::arguments::flags().VerifyMethodHandles { self.verify_member_name(kind, member_name); }
     if target.is_static() { return Ok(Some(target)); }
     if receiver == 0 { return Err(self.alloc_exception("java/lang/NullPointerException").into()); }
     if !matches!(kind, MH_LINK_VIRTUAL | MH_LINK_INTERFACE) { return Ok(Some(target)); }

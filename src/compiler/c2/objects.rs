@@ -224,7 +224,7 @@ impl<'a> Parser<'a> {
         let holder = e.holder_class();
         let address = holder.static_field_addr(e.index as usize);
         let kind = Kind::of(BasicType::of_state(e.tos_state)).ok_or("field without a type")?;
-        if self.scope.pool.is_constant_static(index, holder) {
+        if self.scope.pool.is_constant_static(index, holder) && (kind != Kind::Ref || self.vm.is_embedded_at(address as usize)) {
             // SAFETY: the field is there as long as the VM.
             let value = Slot(unsafe { &*address }.load(Ordering::Acquire));
             let ty = match kind {

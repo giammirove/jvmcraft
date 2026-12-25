@@ -655,7 +655,8 @@ impl<'a> GraphBuilder<'a> {
                 let address = e.holder_class().static_field_addr(e.index as usize);
                 let ty = BasicType::of_state(e.tos_state);
                 let node = Node::LoadStatic { address: address as usize, volatile: e.is_volatile };
-                if !pool.is_constant_static(u16_at(0) as usize, e.holder_class()) { self.push(ty, node); return Ok(None); }
+                let is_constant = pool.is_constant_static(u16_at(0) as usize, e.holder_class()) && (ty != Object || pool.vm.is_embedded_at(address as usize));
+                if !is_constant { self.push(ty, node); return Ok(None); }
                 // SAFETY: the field is there as long as the VM.
                 let value = Slot(unsafe { &*address }.load(std::sync::atomic::Ordering::Acquire));
                 self.push(ty, match ty {
