@@ -248,7 +248,7 @@ fn better_osr_nmethod(method: &MethodInfo, bci: usize, level: CompLevel) -> Opti
 
 /// `inlined`: the method with the loop, in `method` or that itself.
 fn method_back_branch_event(broker: &CompileBroker, method: &MethodInfo, inlined: &MethodInfo, bci: usize, level: CompLevel, nmethod: Option<&Nmethod>) {
-    let next = loop_event(broker, inlined, level);
+    let next = loop_event(broker, inlined, bci, level);
     let max_osr_level = inlined.compilation.osr_comp_level();
     // At least for this loop.
     if next != level { compile(broker, inlined, next, Some(bci)); }
@@ -353,12 +353,14 @@ fn common(broker: &CompileBroker, method: &MethodInfo, level: CompLevel, predica
 }
 
 /// CompilationPolicy::loop_event
-fn loop_event(broker: &CompileBroker, method: &MethodInfo, level: CompLevel) -> CompLevel {
+fn loop_event(broker: &CompileBroker, method: &MethodInfo, bci: usize, level: CompLevel) -> CompLevel {
     let next = common(broker, method, level, Predicate::Loop, true);
     // A method with such code came back to the interpreter only for a while, and the code asks for
     // that of C2. For WebAssembly it may never get to: each exception that the loop catches leaves it.
+    // But without code for this loop nothing has counted its calls and branches yet.
     let osr_level = method.compilation.osr_comp_level().min(next);
-    let asks_itself = !(cfg!(target_family = "wasm") && next == CompLevel::FullOptimization);
+    let was_profiled = || method.compilation.osr_nmethod(bci).is_some_and(|osr| osr.level == CompLevel::FullProfile);
+    let asks_itself = !(cfg!(target_family = "wasm") && next == CompLevel::FullOptimization && was_profiled());
     if level == CompLevel::None && osr_level > CompLevel::None && asks_itself { osr_level } else { next }
 }
 
