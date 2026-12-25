@@ -30,7 +30,8 @@ const MAX_TRIVIAL_SIZE: usize = 6;
 /// -XX:MaxInlineLevel, MaxForceInlineLevel and MaxRecursiveInlineLevel
 const MAX_INLINE_LEVEL: usize = 15;
 const MAX_FORCE_INLINE_LEVEL: usize = 100;
-const MAX_RECURSIVE_INLINE_LEVEL: usize = 1;
+/// A call costs WebAssembly about twice as much.
+const MAX_RECURSIVE_INLINE_LEVEL: usize = if cfg!(target_family = "wasm") { 2 } else { 1 };
 const DESIRED_METHOD_LIMIT: usize = 8000;
 const NODE_COUNT_INLINING_CUTOFF: usize = 18000;
 /// How often a call runs for one of its method: -XX:InlineFrequencyRatio and

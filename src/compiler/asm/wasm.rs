@@ -342,6 +342,14 @@ pub(crate) fn module_of_methods(methods: &[&Functions]) -> Vec<u8> {
     module(&exports, &shared)
 }
 
+/// How large the memory is now.
+fn pages_of_memory() -> u32 {
+    #[cfg(target_family = "wasm")]
+    return std::arch::wasm32::memory_size::<0>() as u32;
+    #[cfg(not(target_family = "wasm"))]
+    0
+}
+
 /// A module, which uses the memory and the table of functions of the main module: it imports them as `e.m` and
 /// `e.t`. `exports`: with their names, if they have any. An entry comes behind its body.
 pub(crate) fn module(exports: &[(&str, &Function)], shared: &[&(Shared, Function)]) -> Vec<u8> {
@@ -363,8 +371,11 @@ pub(crate) fn module(exports: &[(&str, &Function)], shared: &[&(Shared, Function
         s.extend(t.result.map(|r| r as u8));
     });
     section(2, Some(2), &|s| {
-        // Shared, of up to 65536 pages.
-        s.extend(b"\x01e\x01m\x02\x03\x00\x80\x80\x04");
+        // Shared, of up to 65536 pages. It never shrinks, and browsers don't have to check addresses that
+        // are constants below its least size.
+        s.extend(b"\x01e\x01m\x02\x03");
+        unsigned(s, pages_of_memory());
+        unsigned(s, 1 << 16);
         s.extend(b"\x01e\x01t\x01\x70\x00\x00");
     });
     section(3, Some(functions.len()), &|s| for f in &functions { unsigned(s, f.ty); });
