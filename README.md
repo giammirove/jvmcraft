@@ -7,7 +7,7 @@ A JVM in Rust whose only aim is to run **Minecraft**. Server and client of 26.4.
 create a world, join, dig and build. Other programs may run too, but what Minecraft doesn't need may be missing.
 
 It has a threaded interpreter, ports of HotSpot's C1 and C2 compilers and a generational garbage
-collector, about 57,000 lines of Rust. The class library is that of OpenJDK 25.
+collector, about 67,000 lines of Rust. The class library is that of OpenJDK 25.
 
 **1.2x the speed of HotSpot, with 30 % less peak memory** (geometric means of 98 tests, Linux x64,
 both with their compilers; [all results](https://giammirove.github.io/jvmcraft/), also
@@ -107,10 +107,13 @@ JDK 25, so about 3,850 pass on HotSpot, and 3,824 here.
 - Virtual threads
 - Compilers for ARM: there it only interprets
 - The native part of AWT and Swing
+- Java agents (`-javaagent`, `-agentlib`)
+- The bytecode verifier: run only class files that you trust
+- Class unloading
+- Garbage collectors other than Serial
 - Calls of C functions (`java.lang.foreign`) anywhere but on Linux x64: the client needs them
-- Flight Recorder, and part of `java.lang.management`
-- Access checks between modules in bytecode (reflection has them)
-- `jsr`, `ret`, `goto_w` and `jsr_w`, which `javac` no longer produces
+- Flight Recorder, heap dumps and diagnostic commands (`jcmd`)
+- Compiled code for methods with `jsr`, which `javac` no longer produces: they are interpreted
 
 ## Options
 
