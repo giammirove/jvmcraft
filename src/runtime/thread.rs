@@ -77,12 +77,12 @@ impl JavaThread {
             self.inflate(self.thread_obj.as_ref())
         });
         if exit_type == ExitType::JniDetach { self.vm.monitor_table.release_owned_by_current(); }
-        self.transition_to_native(true);
         if let Some(monitor) = monitor {
-            monitor.enter();
-            monitor.notify_all();
+            self.blocking_native(true, || monitor.enter());
+            self.notify_waiters(&monitor, true);
             let _ = monitor.exit();
         }
+        self.transition_to_native(true);
         // Threads::remove, before the memory of the thread is freed.
         vm_direct!(self, thread_registry).unregister(&self.vm.world.lock_threads(), self.vm_id);
     }

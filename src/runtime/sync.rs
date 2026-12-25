@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use super::safepoint::ThreadsLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -260,6 +260,17 @@ impl Parker {
         state.counter = 0;
     }
 
+    /// PlatformEvent::park: until there is a permit, or for some time.
+    pub(crate) fn wait_for_permit(&self, timeout: Option<Duration>) {
+        let state = self.inner.lock().unwrap();
+        let no_permit = |state: &mut ParkerState| state.counter == 0;
+        let mut state = match timeout {
+            Some(timeout) => self.cond.wait_timeout_while(state, timeout, no_permit).unwrap().0,
+            None => self.cond.wait_while(state, no_permit).unwrap(),
+        };
+        state.counter = 0;
+    }
+
     /// Unpark: set counter to 1 and signal the condvar.
     pub fn unpark(&self) {
         let mut state = self.inner.lock().unwrap();
@@ -284,7 +295,22 @@ impl Parker {
 pub struct ObjectMonitor {
     inner: Mutex<MonitorState>,
     entry_cond: Condvar,
-    wait_cond: Condvar,
+}
+
+/// ObjectWaiter: a thread in Object.wait that wasn't notified yet.
+#[derive(Debug)]
+struct Waiter {
+    vm_id: u64,
+    sync: Arc<ThreadSync>,
+}
+
+/// How a thread comes out of the wait set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wakeup {
+    /// By notify or notifyAll: it owns the monitor again.
+    Notified,
+    /// After its time, or by an interrupt: it has to enter the monitor.
+    Other,
 }
 
 /// ObjectMonitor::_owner. `Anonymous` is HotSpot's ANONYMOUS_OWNER: the
@@ -304,7 +330,8 @@ struct MonitorState {
     owner: Owner,
     /// Holds by the owner (1 = entered once). HotSpot's _recursions is this - 1.
     recursions: u64,
-    wait_count: u32,
+    /// _wait_set, the first to be notified first.
+    wait_set: VecDeque<Waiter>,
 }
 
 impl ObjectMonitor {
@@ -313,10 +340,9 @@ impl ObjectMonitor {
             inner: Mutex::new(MonitorState {
                 owner: Owner::Free,
                 recursions: 0,
-                wait_count: 0,
+                wait_set: VecDeque::new(),
             }),
             entry_cond: Condvar::new(),
-            wait_cond: Condvar::new(),
         }
     }
 
@@ -388,52 +414,43 @@ impl ObjectMonitor {
         true
     }
 
-    /// Object.wait(): release monitor, wait for notify, re-acquire.
-    pub fn wait(&self, timeout_ms: i64) {
-        let tid = std::thread::current().id();
+    /// The first part of ObjectMonitor::wait: into the wait set, and out of the monitor. Returns how often
+    /// the thread had entered it.
+    pub(crate) fn start_waiting(&self, vm_id: u64, sync: Arc<ThreadSync>) -> u64 {
         let mut state = self.inner.lock().unwrap();
-
-        debug_assert!(state.owner == Owner::Thread(tid), "wait by non-owner");
-
-        let saved_recursions = state.recursions;
+        debug_assert!(state.owner == Owner::Thread(std::thread::current().id()), "wait by non-owner");
+        state.wait_set.push_back(Waiter { vm_id, sync });
         state.owner = Owner::Free;
-        state.recursions = 0;
-        state.wait_count += 1;
         self.entry_cond.notify_one();
-
-        if timeout_ms == 0 {
-            state = self.wait_cond.wait(state).unwrap();
-        } else {
-            let duration = Duration::from_millis(timeout_ms as u64);
-            let result = self.wait_cond.wait_timeout(state, duration).unwrap();
-            state = result.0;
-        }
-
-        state.wait_count -= 1;
-
-        // Re-acquire the monitor
-        loop {
-            match state.owner {
-                Owner::Free => {
-                    state.owner = Owner::Thread(tid);
-                    state.recursions = saved_recursions;
-                    return;
-                }
-                _ => {
-                    state = self.entry_cond.wait(state).unwrap();
-                }
-            }
-        }
+        std::mem::take(&mut state.recursions)
     }
 
-    /// Object.notify(): wake one waiting thread.
-    pub fn notify(&self) {
-        self.wait_cond.notify_one();
+    /// The thread goes on. notify has taken it out of the wait set, or else it does that itself.
+    pub(crate) fn stop_waiting(&self, vm_id: u64, recursions: u64) -> Wakeup {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(place) = state.wait_set.iter().position(|waiter| waiter.vm_id == vm_id) {
+            state.wait_set.remove(place);
+            return Wakeup::Other;
+        }
+        // reenter_internal
+        let mut state = self.entry_cond.wait_while(state, |state| state.owner != Owner::Free).unwrap();
+        state.owner = Owner::Thread(std::thread::current().id());
+        state.recursions = recursions;
+        Wakeup::Notified
     }
 
-    /// Object.notifyAll(): wake all waiting threads.
-    pub fn notify_all(&self) {
-        self.wait_cond.notify_all();
+    /// Of the owner, after it has entered again.
+    pub(crate) fn set_recursions(&self, recursions: u64) { self.inner.lock().unwrap().recursions = recursions; }
+
+    /// notify_internal, for the first waiter or all. `on_notify` gets the number of each thread, which
+    /// can't go on before this returns.
+    pub(crate) fn notify(&self, all: bool, mut on_notify: impl FnMut(u64)) {
+        let mut state = self.inner.lock().unwrap();
+        let count = if all { state.wait_set.len() } else { state.wait_set.len().min(1) };
+        for waiter in state.wait_set.drain(..count) {
+            on_notify(waiter.vm_id);
+            waiter.sync.wait_event.unpark();
+        }
     }
 
     /// True if the CURRENT thread owns this monitor (HotSpot
@@ -621,18 +638,6 @@ impl MonitorTable {
         }
     }
 
-    /// Wake every waiter of every monitor. Used by Thread.interrupt0 to wake an
-    /// interrupted thread out of Object.wait — HotSpot pings the exact
-    /// ObjectMonitor the target waits on; we don't track a per-thread current
-    /// monitor, so wake all wait sets. Spurious wakeups are legal (JLS §17.2.1):
-    /// each waiter re-checks its condition/interrupt flag and re-waits if the
-    /// wakeup wasn't for it.
-    pub fn notify_all_monitors(&self) {
-        for entry in self.monitors.iter() {
-            entry.value().notify_all();
-        }
-    }
-
     /// The objects whose monitor knows its owner, and that
     pub(crate) fn owners(&self) -> Vec<(ju4, ThreadId)> {
         self.monitors.iter().filter_map(|entry| match entry.value().inner.lock().unwrap().owner {
@@ -719,6 +724,8 @@ pub struct ThreadSync {
     /// LockSupport.unpark permit can't cut a sleep short and vice versa.
     /// JavaThread::interrupt() unparks BOTH.
     pub sleep_event: Parker,
+    /// _ParkEvent, for Object.wait.
+    pub(crate) wait_event: Parker,
     pub shutdown: std::sync::atomic::AtomicBool,
     /// HotSpot JavaThreadState. See `thread_state`. Only meaningful under
     /// gc/tlab; defaults to IN_JAVA.
@@ -736,6 +743,7 @@ impl ThreadSync {
         ThreadSync {
             parker: Parker::new(),
             sleep_event: Parker::new(),
+            wait_event: Parker::new(),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::atomic::AtomicU8::new(thread_state::IN_JAVA),
         }
@@ -744,6 +752,7 @@ impl ThreadSync {
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, std::sync::atomic::Ordering::Release);
         self.parker.unpark();
+        self.wait_event.unpark();
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -902,6 +911,7 @@ impl ThreadRegistry {
         let threads = self.threads.lock().unwrap();
         if let Some(e) = threads.values().find(|e| e.thread_obj == thread_ref) {
             e.sync.sleep_event.unpark();
+            e.sync.wait_event.unpark();
             e.sync.parker.unpark();
         }
         // No deferred permit for interrupt: unlike LockSupport.unpark (a permit
@@ -999,6 +1009,8 @@ impl ThreadRegistry {
     }
 
     /// The java.lang.Thread of a thread that was registered without one.
+    pub(crate) fn thread_obj(&self, vm_id: u64) -> Option<ju4> { self.threads.lock().unwrap().get(&vm_id).map(|entry| entry.thread_obj) }
+
     pub(crate) fn set_thread_obj(&self, vm_id: u64, thread_obj: ju4) {
         if let Some(e) = self.threads.lock().unwrap().get_mut(&vm_id) { e.thread_obj = thread_obj; }
     }

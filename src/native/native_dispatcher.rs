@@ -1369,7 +1369,7 @@ impl JavaThread {
     // this native is the VM wakeup hook. 1:1 with javaThread.cpp:
     //   _SleepEvent->unpark();   — wake a Thread.sleep
     //   parker()->unpark();      — wake a LockSupport.park
-    //   (ObjectMonitor wakeup)   — wake an Object.wait
+    //   _ParkEvent->unpark();    — wake an Object.wait
     // Without this, an idle ThreadPoolExecutor worker blocked in
     // getTask() -> LockSupport.park / awaitNanos NEVER sees shutdown()'s
     // interrupt — shutdown/awaitTermination hangs (JUC ShutdownProbe,
@@ -1377,13 +1377,6 @@ impl JavaThread {
     let this_ref = args.recv().as_ref();
     if this_ref != 0 {
       vm_direct!(self, thread_registry).interrupt_by_ref(this_ref);
-      // ObjectMonitor wakeup: if the target is waiting in Object.wait on some
-      // monitor, notify_all its wait set so it re-checks its interrupt flag.
-      // HotSpot pings the specific ObjectMonitor the thread waits on; we
-      // don't track the current-wait monitor per thread, so wake ALL waiters
-      // of every monitor (spurious wakeups are permitted by the JLS — each
-      // waiter re-checks its condition/interrupt and re-parks if not for it).
-      vm_direct!(self, monitor_table).notify_all_monitors();
     }
     Ok(types::Slot::NONE)
   }
@@ -1416,9 +1409,6 @@ impl JavaThread {
       // Publish SLEEPING (HotSpot JavaThreadSleepState) for getState().
       self.set_thread_status(java_thread_status::SLEEPING);
       self.statistics.begin(WaitKind::Sleep, 0);
-      // Safepoint-safe region: a sleeping thread's frames are stable, so a
-      // GC coordinator can scan them via jt_ptr without waiting on us.
-      self.transition_to_native(true);
       // Interruptible sleep on the per-thread _SleepEvent (HotSpot
       // JavaThread::sleep_nanos): park with timeout in a loop; interruption
       // has precedence over timing out, and a spurious/stale wakeup re-parks
@@ -1427,14 +1417,14 @@ impl JavaThread {
       let mut prev = std::time::Instant::now();
       let mut nanos_remaining = nanos;
       let interrupted = loop {
-        if self.peek_interrupt() { break true; }
+        if self.is_interrupted() { break true; }
         if nanos_remaining <= 0 { break false; }
-        self.sync.sleep_event.park(false, nanos_remaining);
+        let sync = self.sync.clone();
+        self.blocking_native(true, || sync.sleep_event.park(false, nanos_remaining));
         let now = std::time::Instant::now();
         nanos_remaining -= now.duration_since(prev).as_nanos() as i64;
         prev = now;
       };
-      self.transition_from_native();
       self.statistics.end(WaitKind::Sleep);
       self.unwind_if_shut_down();
       self.set_thread_status(java_thread_status::RUNNABLE);
@@ -1507,38 +1497,8 @@ impl JavaThread {
         "current thread is not owner").0);
       return Ok(types::Slot::NONE);
     }
-    // ObjectMonitor::wait: if already interrupted, clear the flag and throw
-    // InterruptedException before parking. (join() uses wait() internally,
-    // so this also gives join its interrupt behavior.)
-    if self.check_and_clear_interrupt() {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/lang/InterruptedException", "").0);
-      return Ok(types::Slot::NONE);
-    }
-    if obj_ref != 0 {
-      // ObjectSynchronizer::wait inflates: a fast lock held by this thread
-      // becomes an owned ObjectMonitor with the same hold count.
-      let monitor = self.inflate(obj_ref);
-      // Publish IN_OBJECT_WAIT[_TIMED] (HotSpot ObjectMonitor::wait sets it
-      // via JavaThreadInObjectWaitState) so Thread.getState() reports
-      // WAITING/TIMED_WAITING while blocked in wait().
-      let status = if timeout_ms == 0 { java_thread_status::IN_OBJECT_WAIT }
-                   else { java_thread_status::IN_OBJECT_WAIT_TIMED };
-      self.set_thread_status(status);
-      self.statistics.begin(WaitKind::Wait, obj_ref);
-      self.transition_to_native(true);
-      monitor.wait(timeout_ms);
-      self.transition_from_native();
-      self.statistics.end(WaitKind::Wait);
-      self.unwind_if_shut_down();
-      self.set_thread_status(java_thread_status::RUNNABLE);
-      // Woken by interrupt? Clear the flag and throw (ObjectMonitor::wait
-      // does is_interrupted(true) after re-acquiring the monitor).
-      if self.check_and_clear_interrupt() {
-        self.pending_exception = Some(self.alloc_exception_msg(
-          "java/lang/InterruptedException", "").0);
-        return Ok(types::Slot::NONE);
-      }
+    if obj_ref != 0 && self.monitor_wait(obj_ref, timeout_ms) {
+      self.pending_exception = Some(self.alloc_exception("java/lang/InterruptedException").0);
     }
     Ok(types::Slot::NONE)
   }
@@ -3267,7 +3227,7 @@ impl JavaThread {
   /// JVM_SleepNanos and ObjectMonitor::wait, which both call is_interrupted(true)
   /// up front. (interrupt() itself is bytecode that sets the field; interrupt0
   /// is only the VM-wakeup hook, a no-op for us.)
-  fn check_and_clear_interrupt(&mut self) -> bool {
+  pub(crate) fn check_and_clear_interrupt(&mut self) -> bool {
     let t = self.thread_obj.as_ref();
     if t == 0 { return false; }
     let obj = match vm!(self, heap).get_obj_view(t) { Ok(o) => o, Err(_) => return false };
@@ -3281,7 +3241,7 @@ impl JavaThread {
   /// Read the interrupt flag WITHOUT clearing it (HotSpot is_interrupted(false)).
   /// Used inside blocking loops where interruption has precedence over timeout
   /// but the flag must survive until the throw site clears it.
-  fn peek_interrupt(&mut self) -> bool {
+  pub(crate) fn is_interrupted(&mut self) -> bool {
     let t = self.thread_obj.as_ref();
     if t == 0 { return false; }
     match vm!(self, heap).get_obj_view(t) {
@@ -3299,8 +3259,12 @@ impl JavaThread {
   /// parked thread still reports RUNNABLE. Values 1:1 with javaThreadStatus.hpp.
   /// Returns the status before, which JavaThreadStatusChanger restores.
   pub(crate) fn set_thread_status(&mut self, status: i32) -> i32 {
+    self.set_status_of(self.thread_obj.as_ref(), status)
+  }
+
+  /// The same for another thread, by its object.
+  pub(crate) fn set_status_of(&mut self, t: ju4, status: i32) -> i32 {
     let mut old = 0;
-    let t = self.thread_obj.as_ref();
     if t == 0 { return old; }
     if let Ok(obj) = vm!(self, heap).get_obj_view(t) {
       if let Ok(holder) = obj.get_field("holder") {

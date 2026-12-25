@@ -16,9 +16,11 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
-use super::JavaThread;
-use crate::runtime::sync::ObjectMonitor;
+use super::{vm_direct, JavaThread};
+use crate::native::native_dispatcher::java_thread_status;
+use crate::runtime::sync::{ObjectMonitor, Wakeup};
 use crate::runtime::thread_statistics::WaitKind;
 use crate::runtime::types::Oop;
 use crate::utils::ju4;
@@ -48,8 +50,7 @@ impl JavaThread {
     /// (JavaThreadBlockedOnMonitorEnterState). A collection may move objects.
     #[inline(never)]
     pub(crate) fn monitor_enter_blocked(&mut self, monitor: &ObjectMonitor, obj: ju4) {
-        use crate::native::native_dispatcher::java_thread_status::BLOCKED_ON_MONITOR_ENTER;
-        let old = self.set_thread_status(BLOCKED_ON_MONITOR_ENTER);
+        let old = self.set_thread_status(java_thread_status::BLOCKED_ON_MONITOR_ENTER);
         self.statistics.begin(WaitKind::Enter, obj);
         self.transition_to_native(true);
         monitor.enter();
@@ -214,7 +215,49 @@ impl JavaThread {
             return false;
         }
         let monitor = self.inflate(obj);
-        if all { monitor.notify_all() } else { monitor.notify() }
+        self.notify_waiters(&monitor, all);
         true
+    }
+
+    /// ObjectMonitor::notify and notifyAll. This thread owns the monitor.
+    pub(crate) fn notify_waiters(&mut self, monitor: &ObjectMonitor, all: bool) {
+        monitor.notify(all, |waiter| {
+            // JavaThreadBlockedOnMonitorEnterState::wait_reenter_begin
+            if let Some(thread) = vm_direct!(self, thread_registry).thread_obj(waiter) {
+                self.set_status_of(thread, java_thread_status::BLOCKED_ON_MONITOR_ENTER);
+            }
+        });
+    }
+
+    /// ObjectMonitor::wait, by the owner. Returns whether it was interrupted, which has cleared the flag.
+    pub(crate) fn monitor_wait(&mut self, obj: ju4, millis: i64) -> bool {
+        if self.check_and_clear_interrupt() { return true; }
+        // A fast lock held by this thread becomes an owned monitor with as many holds.
+        let monitor = self.inflate(obj);
+        self.set_thread_status(if millis == 0 { java_thread_status::IN_OBJECT_WAIT } else { java_thread_status::IN_OBJECT_WAIT_TIMED });
+        self.statistics.begin(WaitKind::Wait, obj);
+        let sync = self.sync.clone();
+        // Before the look at the flag, or an interrupt in between would be lost.
+        sync.wait_event.reset();
+        let recursions = monitor.start_waiting(self.vm_id, sync.clone());
+        let interrupted = self.is_interrupted();
+        let vm_id = self.vm_id;
+        let wakeup = self.blocking_native(true, || {
+            if !interrupted && !sync.is_shutdown() {
+                sync.wait_event.wait_for_permit((millis != 0).then(|| Duration::from_millis(millis as u64)));
+            }
+            monitor.stop_waiting(vm_id, recursions)
+        });
+        // The collector may have moved it.
+        let obj = self.statistics.waiting_monitor;
+        self.statistics.end(WaitKind::Wait);
+        self.unwind_if_shut_down();
+        if wakeup == Wakeup::Other {
+            if !monitor.try_enter() { self.monitor_enter_blocked(&monitor, obj); }
+            monitor.set_recursions(recursions);
+        }
+        self.set_thread_status(java_thread_status::RUNNABLE);
+        // A notification has precedence over an interrupt.
+        wakeup == Wakeup::Other && self.check_and_clear_interrupt()
     }
 }

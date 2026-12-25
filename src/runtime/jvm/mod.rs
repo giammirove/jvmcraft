@@ -1613,9 +1613,8 @@ impl Drop for JVM {
         // only up to a deadline. Well-behaved daemons observe the shutdown flag +
         // unpark within a few ms; the deadline only trips on a real hang.
         self.shared.thread_registry.shutdown_all();
-        // The ReferenceHandler, and those in Object.wait, like the Finalizer.
+        // The ReferenceHandler
         vm!(self.main_thread, heap).pending_references.wake_all();
-        self.shared.monitor_table.notify_all_monitors();
         // Be safepoint-safe while joining, so a daemon-coordinated GC doesn't
         // wait on a main thread that will never poll again.
         self.main_thread.transition_to_native(true);
