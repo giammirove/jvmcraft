@@ -554,13 +554,11 @@ impl<'a> C1Generator<'a> {
             }
             Node::MonitorEnter(x) | Node::MonitorExit(x) => {
                 if needs_null_check { self.null_check(x, &for_check); }
-                let (function, call) = match node {
-                    Node::MonitorEnter(_) => (stubs::lock_object as usize, VmCall::MonitorEnter),
-                    _ => (stubs::unlock_object as usize, VmCall::MonitorExit),
-                };
+                let locks = matches!(node, Node::MonitorEnter(_));
+                let call = if locks { VmCall::MonitorEnter } else { VmCall::MonitorExit };
                 self.c.f.get(THREAD);
-                self.argument(Argument::Value(x));
-                self.c.call_rust(function, &[ValType::I32, ValType::I64], Some(ValType::I32));
+                self.get(x);
+                self.c.lock_or_unlock(locks);
                 self.c.f.op(Op::I32Eqz);
                 self.c.f.if_();
                 self.call_vm(call, [Argument::Value(x), Argument::Number(0)], &info);

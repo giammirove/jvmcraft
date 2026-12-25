@@ -380,29 +380,6 @@ pub(crate) unsafe extern "C" fn invocation_event(thread: *mut JavaThread, method
     policy::compiled_code_event(broker, broker.find_nmethod(code).expect("compiled code"), method, None);
 }
 
-/// ObjectSynchronizer::enter_fast_impl for an object that isn't locked. 0: the VM has to do it.
-pub(crate) unsafe extern "C" fn lock_object(thread: *mut JavaThread, obj: ju4) -> i32 {
-    // SAFETY: called by compiled code, with a live object.
-    let lock_stack = unsafe { &mut (*thread).lock_stack };
-    let word = Oop::mark_word(obj);
-    let mark = word.load(Ordering::Relaxed);
-    let locks = !lock_stack.is_full() && mark & Oop::LOCK_MASK == Oop::UNLOCKED
-        && word.compare_exchange(mark, mark | Oop::FAST_LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok();
-    if locks { lock_stack.push(obj); }
-    locks as i32
-}
-/// The same for one that is locked last and once.
-pub(crate) unsafe extern "C" fn unlock_object(thread: *mut JavaThread, obj: ju4) -> i32 {
-    // SAFETY: as above.
-    let lock_stack = unsafe { &mut (*thread).lock_stack };
-    let word = Oop::mark_word(obj);
-    let mark = word.load(Ordering::Relaxed);
-    let unlocks = lock_stack.top_is(obj) && !lock_stack.top_two_are(obj) && mark & Oop::LOCK_MASK == Oop::FAST_LOCKED
-        && word.compare_exchange(mark, mark & !Oop::LOCK_MASK, Ordering::Release, Ordering::Relaxed).is_ok();
-    if unlocks { lock_stack.pop(); }
-    unlocks as i32
-}
-
 /// SharedRuntime::drem and frem
 pub(crate) extern "C" fn drem(x: f64, y: f64) -> f64 { x % y }
 pub(crate) extern "C" fn frem(x: f32, y: f32) -> f32 { x % y }

@@ -149,6 +149,9 @@ pub(crate) enum Shared {
     ProfileTypeCheck,
     /// (thread, counter, mask, method, code): count, and tell the policy now and then.
     CountInvocation,
+    /// (thread, object): whether that was enough, or else the VM has to do it.
+    Lock,
+    Unlock,
 }
 
 /// The code of a function.

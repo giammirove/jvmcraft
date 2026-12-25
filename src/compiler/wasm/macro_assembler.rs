@@ -3,7 +3,7 @@
 
 use crate::class_loader::class_file::{CachedMethodCode, CallSiteLink, ClassFile, ResolvedCallSite, PRIMARY_SUPER_LIMIT};
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::wasm::{self, Access, Callee, Function, Functions, Local, Op, Shared, ValType};
+use crate::compiler::asm::wasm::{self, Access, Atomic, Callee, Function, Functions, Local, Op, Shared, ValType};
 use crate::compiler::ci::call_site::{CallTarget, Linker};
 use crate::compiler::ci::signature::{BasicType, Signature};
 use crate::compiler::code::cache::{reserve_code, MAX_CALLS};
@@ -16,8 +16,9 @@ use crate::compiler::runtime::Environment;
 use crate::compiler::{Bailout, FROM_COMPILED_ENTRY_OFFSET};
 use crate::runtime::arena::{Tlab, INSTANCE_HEADER_SLOTS};
 use crate::runtime::cardtable::{byte_map_base, CARD_SHIFT, DIRTY};
-use crate::runtime::{compressed_oops, jvm::JavaThread};
+use crate::runtime::{compressed_oops, jvm::JavaThread, sync::LockStack};
 use crate::runtime::types::{ElemType, FieldRef, Oop, Slot};
+use crate::utils::ju4;
 use std::mem::{offset_of, size_of};
 
 // The parameters of each function; then the arguments.
@@ -250,6 +251,77 @@ impl<'a> Code<'a> {
             call_rust(f, stubs::call_from_compiled_code as usize, &[ValType::I32; 4], Some(ValType::I64));
             from_bits(f, signature.result);
         })
+    }
+
+    /// ObjectSynchronizer::enter_fast_impl for an object that isn't locked (`locks`), or its counterpart for one that
+    /// is locked last and once: (thread, object) are on the stack. 0: the VM has to do it.
+    pub(crate) fn lock_or_unlock(&mut self, locks: bool) {
+        let kind = if locks { Shared::Lock } else { Shared::Unlock };
+        self.call_shared(kind, &[ValType::I32; 2], Some(ValType::I32), |f| {
+            const ELEMENT: usize = size_of::<ju4>();
+            const LOCK_STACK: usize = offset_of!(JavaThread, lock_stack) + offset_of!(LockStack, elems);
+            const LOCK_STACK_TOP: u32 = (offset_of!(JavaThread, lock_stack) + offset_of!(LockStack, top)) as u32;
+            const MARK: u32 = offset_of!(Oop, hash) as u32;
+            let (object, top, place, mark) = (1, f.new_local(ValType::I32), f.new_local(ValType::I32), f.new_local(ValType::I32));
+            // If the condition on the stack holds.
+            let give_up = |f: &mut Function| {
+                f.if_();
+                f.i32(0);
+                f.ops(&[Op::Return, Op::End]);
+            };
+            f.get(THREAD);
+            f.access(Access::I32Load, LOCK_STACK_TOP);
+            f.tee(top);
+            if locks { f.i32(LockStack::CAPACITY as i32); f.op(Op::I32Eq); } else { f.op(Op::I32Eqz); }
+            give_up(f);
+            // Of the next element.
+            f.get(THREAD);
+            f.get(top);
+            f.i32(ELEMENT as i32);
+            f.ops(&[Op::I32Mul, Op::I32Add]);
+            f.set(place);
+            if !locks {
+                f.get(place);
+                f.access(Access::I32Load, (LOCK_STACK - ELEMENT) as u32);
+                f.get(object);
+                f.op(Op::I32Ne);
+                give_up(f);
+                // If there is only one, this compares something else: whatever it is, the VM knows better.
+                f.get(place);
+                f.access(Access::I32Load, (LOCK_STACK - 2 * ELEMENT) as u32);
+                f.get(object);
+                f.op(Op::I32Eq);
+                give_up(f);
+            }
+            f.get(object);
+            f.access(Access::I32Load, MARK);
+            f.tee(mark);
+            f.i32(Oop::LOCK_MASK as i32);
+            f.op(Op::I32And);
+            f.i32(if locks { Oop::UNLOCKED } else { Oop::FAST_LOCKED } as i32);
+            f.op(Op::I32Ne);
+            give_up(f);
+            f.get(object);
+            f.get(mark);
+            f.get(mark);
+            if locks { f.i32(Oop::FAST_LOCKED as i32); f.op(Op::I32Or); } else { f.i32(!Oop::LOCK_MASK as i32); f.op(Op::I32And); }
+            f.atomic(Atomic::I32Cmpxchg, MARK);
+            f.get(mark);
+            f.op(Op::I32Ne);
+            give_up(f);
+            if locks {
+                f.get(place);
+                f.get(object);
+                f.op(Op::I64ExtendI32U);
+                f.access(Access::I64Store, LOCK_STACK as u32);
+            }
+            f.get(THREAD);
+            f.get(top);
+            f.i32(1);
+            f.op(if locks { Op::I32Add } else { Op::I32Sub });
+            f.access(Access::I32Store, LOCK_STACK_TOP);
+            f.i32(1);
+        });
     }
 
     /// Call the VM: (thread, frame, return address, call, x, y) are on the stack. `leaves`: and leave the frame.

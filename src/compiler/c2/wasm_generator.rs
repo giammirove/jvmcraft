@@ -753,10 +753,11 @@ impl<'a> C2Generator<'a> {
             Callee::NewInstance(class) => self.new_instance(class, site),
             Callee::NewArray { class, .. } => self.new_array(class, args[0], site),
             Callee::MonitorEnter | Callee::MonitorExit => {
-                let (function, call) = if callee == Callee::MonitorEnter { (stubs::lock_object as usize, VmCall::MonitorEnter) } else { (stubs::unlock_object as usize, VmCall::MonitorExit) };
+                let locks = callee == Callee::MonitorEnter;
+                let call = if locks { VmCall::MonitorEnter } else { VmCall::MonitorExit };
                 self.c.f.get(THREAD);
-                self.argument(Argument::Value(args[0]));
-                self.c.call_rust(function, &[ValType::I32, ValType::I64], Some(ValType::I32));
+                self.get(args[0]);
+                self.c.lock_or_unlock(locks);
                 self.c.f.op(Op::I32Eqz);
                 self.c.f.if_();
                 self.call_vm(call, [Argument::Value(args[0]), Argument::Number(0)], site);
