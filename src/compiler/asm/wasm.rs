@@ -1,5 +1,7 @@
 //! WebAssembly modules in their binary format: as much of it as the compiler needs.
 
+use parking_lot::Mutex;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum ValType { I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c }
@@ -16,12 +18,14 @@ pub(crate) enum Op {
     I64Eqz = 0x50, I64Eq, I64Ne, I64LtS, I64LtU, I64GtS, I64GtU, I64LeS, I64LeU, I64GeS, I64GeU,
     F32Eq = 0x5b, F32Ne, F32Lt, F32Gt, F32Le, F32Ge,
     F64Eq = 0x61, F64Ne, F64Lt, F64Gt, F64Le, F64Ge,
-    I32Add = 0x6a, I32Sub, I32Mul, I32DivS, I32DivU, I32RemS, I32RemU, I32And, I32Or, I32Xor, I32Shl, I32ShrS, I32ShrU,
+    I32Clz = 0x67, I32Ctz, I32Popcnt,
+    I32Add = 0x6a, I32Sub, I32Mul, I32DivS, I32DivU, I32RemS, I32RemU, I32And, I32Or, I32Xor, I32Shl, I32ShrS, I32ShrU, I32Rotl,
+    I64Clz = 0x79, I64Ctz, I64Popcnt,
     I64Add = 0x7c, I64Sub, I64Mul, I64DivS, I64DivU, I64RemS, I64RemU, I64And, I64Or, I64Xor, I64Shl, I64ShrS, I64ShrU,
-    F32Neg = 0x8c,
+    F32Abs = 0x8b, F32Neg,
     F32Add = 0x92, F32Sub, F32Mul, F32Div,
-    F64Neg = 0x9a,
-    F64Sqrt = 0x9f, F64Add, F64Sub, F64Mul, F64Div,
+    F64Abs = 0x99, F64Neg, F64Ceil, F64Floor,
+    F64Nearest = 0x9e, F64Sqrt, F64Add, F64Sub, F64Mul, F64Div,
     I32WrapI64 = 0xa7,
     I64ExtendI32S = 0xac, I64ExtendI32U,
     F32ConvertI32S = 0xb2,
@@ -93,17 +97,68 @@ fn sized(out: &mut Vec<u8>, content: &[u8]) {
 /// Index of a local variable. The parameters are the first.
 pub(crate) type Local = u32;
 
+/// The number of a type of functions, which is the same in all modules.
+pub(crate) fn function_type(params: &[ValType], result: Option<ValType>) -> u32 {
+    let mut types = TYPES.lock();
+    let index = types.iter().position(|t| t.params == params && t.result == result).unwrap_or_else(|| {
+        types.push(FuncType { params: params.to_vec(), result });
+        types.len() - 1
+    });
+    index as u32
+}
+static TYPES: Mutex<Vec<FuncType>> = Mutex::new(vec![]);
+
+/// A function that is called directly, whose number is known once there is the module.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Callee {
+    /// `Functions::body`
+    Body,
+    /// Of `Functions::shared`: that of this kind and type.
+    Shared(Shared, u32),
+}
+
+/// Functions that the methods of a module have in common, so that each is there once.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Shared {
+    /// Calls a method without linked code: (thread, caller, arguments, method).
+    Caller,
+    /// (thread, frame), for a frame whose return address isn't that of its call any more.
+    LeaveFrame,
+    /// (thread, frame, return address, call, x, y): call the VM, and leave the frame.
+    LeaveByVm,
+    /// The same, but it comes back with the bits of the result.
+    CallVm,
+    /// (object, cells). The other one counts nulls as well.
+    ProfileType,
+    ProfileTypeCheck,
+    /// (thread, counter, mask, method, code): count, and tell the policy now and then.
+    CountInvocation,
+}
+
 /// The code of a function.
+#[derive(Default)]
 pub(crate) struct Function {
     ty: u32,
     params: u32,
     locals: Vec<ValType>,
     code: Vec<u8>,
+    /// Where in the code the numbers of these belong.
+    calls: Vec<(usize, Callee)>,
 }
+/// The bytes of such a number, whatever it is.
+const CALLEE_BYTES: usize = 5;
 
 impl Function {
-    pub(crate) fn take_code(&mut self) -> Vec<u8> { std::mem::take(&mut self.code) }
-    pub(crate) fn append_code(&mut self, code: Vec<u8>) { self.code.extend(code); }
+    pub(crate) fn new(params: &[ValType], result: Option<ValType>) -> Self { Function { ty: function_type(params, result), params: params.len() as u32, ..Function::default() } }
+    pub(crate) fn ty(&self) -> u32 { self.ty }
+    /// What runs before the code that there is so far.
+    pub(crate) fn prepend(&mut self, before: impl FnOnce(&mut Self)) {
+        let (code, calls) = (std::mem::take(&mut self.code), std::mem::take(&mut self.calls));
+        before(self);
+        let start = self.code.len();
+        self.calls.extend(calls.into_iter().map(|(at, callee)| (start + at, callee)));
+        self.code.extend(code);
+    }
     pub(crate) fn op(&mut self, op: Op) { self.code.push(op as u8); }
     pub(crate) fn ops(&mut self, ops: &[Op]) { for &op in ops { self.op(op); } }
     fn op_with(&mut self, op: u8, index: u32) {
@@ -135,9 +190,40 @@ impl Function {
         self.code.extend([0xfe, access as u8, access.align() as u8]);
         unsigned(&mut self.code, offset);
     }
+    /// The same as `access`, in one order with all others of these.
+    pub(crate) fn atomic_load(&mut self, access: Access, offset: u32) {
+        let (atomic, then): (_, &[Op]) = match access {
+            Access::I32Load8S => (Atomic::I32Load8U, &[Op::I32Extend8S]),
+            Access::I32Load8U => (Atomic::I32Load8U, &[]),
+            Access::I32Load16S => (Atomic::I32Load16U, &[Op::I32Extend16S]),
+            Access::I32Load16U => (Atomic::I32Load16U, &[]),
+            Access::I32Load => (Atomic::I32Load, &[]),
+            Access::I64Load => (Atomic::I64Load, &[]),
+            Access::F32Load => (Atomic::I32Load, &[Op::F32ReinterpretI32]),
+            Access::F64Load => (Atomic::I64Load, &[Op::F64ReinterpretI64]),
+            _ => unreachable!("{access:?} as a load"),
+        };
+        self.atomic(atomic, offset);
+        self.ops(then);
+    }
+    pub(crate) fn atomic_store(&mut self, access: Access, offset: u32) {
+        let (before, atomic) = match access {
+            Access::I32Store8 => (None, Atomic::I32Store8),
+            Access::I32Store16 => (None, Atomic::I32Store16),
+            Access::I32Store => (None, Atomic::I32Store),
+            Access::I64Store => (None, Atomic::I64Store),
+            Access::F32Store => (Some(Op::I32ReinterpretF32), Atomic::I32Store),
+            Access::F64Store => (Some(Op::I64ReinterpretF64), Atomic::I64Store),
+            _ => unreachable!("{access:?} as a store"),
+        };
+        if let Some(op) = before { self.op(op); }
+        self.atomic(atomic, offset);
+    }
     pub(crate) fn fence(&mut self) { self.code.extend([0xfe, 0x03, 0]); }
     /// (address, byte, length)
     pub(crate) fn fill_memory(&mut self) { self.code.extend([0xfc, 11, 0]); }
+    /// (to, from, length), which may overlap.
+    pub(crate) fn copy_memory(&mut self) { self.code.extend([0xfc, 10, 0, 0]); }
     /// To an integer. What doesn't fit becomes the nearest one, and NaN 0.
     pub(crate) fn truncate(&mut self, truncate: Truncate) { self.code.extend([0xfc, truncate as u8]); }
 
@@ -157,83 +243,102 @@ impl Function {
         for &depth in depths { unsigned(&mut self.code, depth); }
         unsigned(&mut self.code, default);
     }
-    pub(crate) fn call(&mut self, function: u32) { self.op_with(0x10, function); }
+    pub(crate) fn call(&mut self, callee: Callee) {
+        self.code.push(0x10);
+        self.calls.push((self.code.len(), callee));
+        self.code.extend([0; CALLEE_BYTES]);
+    }
     /// The function whose index in the table is on top of the stack.
     pub(crate) fn call_indirect(&mut self, ty: u32) { self.op_with(0x11, ty); self.code.push(0); }
 }
 
-/// It uses the memory and the table of functions of the main module, which it imports as `e.m` and `e.t`.
+/// What a method is compiled to.
 #[derive(Default)]
-pub(crate) struct Module {
-    types: Vec<FuncType>,
-    /// None: not there yet.
-    functions: Vec<Option<Function>>,
+pub(crate) struct Functions {
+    pub(crate) name: String,
+    pub(crate) body: Function,
+    /// For the interpreter.
+    pub(crate) entry: Function,
+    pub(crate) shared: Vec<(Shared, Function)>,
 }
 
-impl Module {
-    pub(crate) fn ty(&mut self, params: &[ValType], result: Option<ValType>) -> u32 {
-        let index = self.types.iter().position(|t| t.params == params && t.result == result).unwrap_or_else(|| {
-            self.types.push(FuncType { params: params.to_vec(), result });
-            self.types.len() - 1
-        });
-        index as u32
-    }
-    pub(crate) fn function(&self, ty: u32) -> Function {
-        Function { ty, params: self.types[ty as usize].params.len() as u32, locals: vec![], code: vec![] }
-    }
-    /// The number of a function that `define` is called for later.
-    pub(crate) fn declare(&mut self) -> u32 {
-        self.functions.push(None);
-        self.functions.len() as u32 - 1
-    }
-    pub(crate) fn define(&mut self, index: u32, function: Function) { self.functions[index as usize] = Some(function); }
+impl Functions {
+    pub(crate) fn len(&self) -> usize { self.body.code.len() + self.entry.code.len() }
+}
 
-    /// Exports the first `exports` functions.
-    pub(crate) fn finish(self, name: &str, exports: u8) -> Vec<u8> {
-        let functions: Vec<_> = self.functions.into_iter().map(|f| f.expect("a function that was declared is defined")).collect();
-        let mut out = b"\0asm\x01\0\0\0".to_vec();
-        let mut section = |id: u8, count: usize, content: &dyn Fn(&mut Vec<u8>)| {
-            let mut bytes = vec![];
-            unsigned(&mut bytes, count as u32);
-            content(&mut bytes);
-            out.push(id);
-            sized(&mut out, &bytes);
-        };
-        section(1, self.types.len(), &|s| for t in &self.types {
-            s.push(0x60);
-            unsigned(s, t.params.len() as u32);
-            s.extend(t.params.iter().map(|&p| p as u8));
-            unsigned(s, t.result.is_some() as u32);
-            s.extend(t.result.map(|r| r as u8));
-        });
-        section(2, 2, &|s| {
-            // Shared, of up to 65536 pages.
-            s.extend(b"\x01e\x01m\x02\x03\x00\x80\x80\x04");
-            s.extend(b"\x01e\x01t\x01\x70\x00\x00");
-        });
-        section(3, functions.len(), &|s| for f in &functions { unsigned(s, f.ty); });
-        section(7, exports as usize, &|s| for i in 0..exports { s.extend([1, b'a' + i, 0, i]); });
-        section(10, functions.len(), &|s| for f in &functions {
-            let mut body = vec![];
-            let groups: Vec<_> = f.locals.chunk_by(|a, b| a == b).collect();
-            unsigned(&mut body, groups.len() as u32);
-            for group in groups {
-                unsigned(&mut body, group.len() as u32);
-                body.push(group[0] as u8);
-            }
-            body.extend(&f.code);
-            body.push(Op::End as u8);
-            sized(s, &body);
-        });
-        // That of function 0, for the tools of browsers.
-        let mut names = vec![1, 0];
+/// A module of several methods. It exports the body and the entry of each, in this order.
+pub(crate) fn module_of_methods(methods: &[&Functions]) -> Vec<u8> {
+    let mut shared: Vec<&(Shared, Function)> = vec![];
+    for s in methods.iter().flat_map(|m| &m.shared) { if shared.iter().all(|known| (known.0, known.1.ty) != (s.0, s.1.ty)) { shared.push(s); } }
+    let exports: Vec<_> = methods.iter().flat_map(|m| [(&m.name[..], &m.body), ("", &m.entry)]).collect();
+    module(&exports, &shared)
+}
+
+/// A module, which uses the memory and the table of functions of the main module: it imports them as `e.m` and
+/// `e.t`. `exports`: with their names, if they have any. An entry comes behind its body.
+pub(crate) fn module(exports: &[(&str, &Function)], shared: &[&(Shared, Function)]) -> Vec<u8> {
+    let functions: Vec<_> = exports.iter().map(|e| e.1).chain(shared.iter().map(|s| &s.1)).collect();
+    let types = TYPES.lock();
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let mut section = |id: u8, count: usize, content: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = vec![];
+        unsigned(&mut bytes, count as u32);
+        content(&mut bytes);
+        out.push(id);
+        sized(&mut out, &bytes);
+    };
+    section(1, types.len(), &|s| for t in &*types {
+        s.push(0x60);
+        unsigned(s, t.params.len() as u32);
+        s.extend(t.params.iter().map(|&p| p as u8));
+        unsigned(s, t.result.is_some() as u32);
+        s.extend(t.result.map(|r| r as u8));
+    });
+    section(2, 2, &|s| {
+        // Shared, of up to 65536 pages.
+        s.extend(b"\x01e\x01m\x02\x03\x00\x80\x80\x04");
+        s.extend(b"\x01e\x01t\x01\x70\x00\x00");
+    });
+    section(3, functions.len(), &|s| for f in &functions { unsigned(s, f.ty); });
+    section(7, exports.len(), &|s| for i in 0..exports.len() {
+        // No numbers: browsers would sort them.
+        sized(s, format!("f{i}").as_bytes());
+        s.push(0);
+        unsigned(s, i as u32);
+    });
+    section(10, functions.len(), &|s| for (number, f) in functions.iter().enumerate() {
+        let mut body = vec![];
+        let groups: Vec<_> = f.locals.chunk_by(|a, b| a == b).collect();
+        unsigned(&mut body, groups.len() as u32);
+        for group in groups {
+            unsigned(&mut body, group.len() as u32);
+            body.push(group[0] as u8);
+        }
+        let start = body.len();
+        body.extend(&f.code);
+        for &(at, callee) in &f.calls {
+            let callee = match callee {
+                Callee::Body => number - 1,
+                Callee::Shared(kind, ty) => exports.len() + shared.iter().position(|s| (s.0, s.1.ty) == (kind, ty)).expect("a function that a method has"),
+            };
+            for (i, byte) in body[start + at..][..CALLEE_BYTES].iter_mut().enumerate() { *byte = (callee >> (7 * i)) as u8 & 0x7f | if i + 1 < CALLEE_BYTES { 0x80 } else { 0 }; }
+        }
+        body.push(Op::End as u8);
+        sized(s, &body);
+    });
+    // For the tools of browsers.
+    let mut names = vec![];
+    let named = || exports.iter().enumerate().filter(|(_, (name, _))| !name.is_empty());
+    unsigned(&mut names, named().count() as u32);
+    for (i, (name, _)) in named() {
+        unsigned(&mut names, i as u32);
         sized(&mut names, name.as_bytes());
-        let mut section = b"\x04name\x01".to_vec();
-        sized(&mut section, &names);
-        out.push(0);
-        sized(&mut out, &section);
-        out
     }
+    let mut section = b"\x04name\x01".to_vec();
+    sized(&mut section, &names);
+    out.push(0);
+    sized(&mut out, &section);
+    out
 }
 
 unsafe extern "C" {

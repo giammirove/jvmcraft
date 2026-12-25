@@ -8,9 +8,10 @@
 //! return address after a call doesn't go on, but leaves its frame through `leave_frame`: for the
 //! interpreter if it has been deoptimized, or else with an exception.
 //!
-//! The code of each method is a module, which each thread has to link for itself on its first
-//! call. Calls find the function in `MachineState::entries`, by the number of the method. Without
-//! one there they go to `call_from_compiled_code`. The functions have the parameters (thread, end
+//! Each thread has to link the code for itself, in modules: one for the methods that it has wanted to
+//! call for some time, because every module takes the browser time and up to 128 KB. Until then the
+//! interpreter runs them. Calls find the function in `MachineState::entries`, by the number of the
+//! method. Without one there they go to `call_from_compiled_code`. The functions have the parameters (thread, end
 //! of the caller's frame, arguments), references as 32-bit addresses, and return the result.
 
 use super::exceptions::enter_vm;
@@ -18,9 +19,9 @@ use super::frames::JavaFrameAnchor;
 use super::vm_calls::{VmCall, ARGUMENTS};
 use super::Environment;
 use crate::class_loader::{class_file::ClassFile, methods::MethodInfo};
-use crate::compiler::asm::wasm::link;
+use crate::compiler::asm::wasm::{link, module_of_methods};
 use crate::compiler::ci::signature::{BasicType, Signature};
-use crate::compiler::{code::cache::CodeCache, code::nmethod::Nmethod, Bailout};
+use crate::compiler::{code::cache::CodeCache, code::nmethod::Nmethod, options::Options, policy, Bailout};
 use crate::runtime::arena::{MAX_TLAB_SLOTS, OBJ_HEADER_SLOTS};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock, types::{Oop, Slot}};
 use crate::utils::ju4;
@@ -86,6 +87,12 @@ impl Nmethod {
 const STACK_SIZE: usize = 340 << 10;
 /// What the functions of the VM take of the browser's stack between two groups of compiled frames.
 const VM_FRAMES: usize = 2 << 10;
+/// In `MachineState::linked`: with the next module.
+const WANTED: u32 = 1;
+/// What a module costs for each one that the thread has already, in calls of the interpreter.
+const COST_PER_MODULE: usize = 8;
+/// A loop has run in the interpreter since it was asked for the last time.
+const OSR_COST: usize = 64;
 /// Compiled code isn't entered with less.
 const MIN_ROOM: usize = 24 << 10;
 
@@ -97,21 +104,25 @@ pub(crate) struct MachineState {
     /// Compiled code doesn't call anything with its frame below this.
     pub(crate) stack_limit: usize,
     stack: Box<[u64]>,
-    /// By number of the nmethod: the index of its function for the interpreter, or 0.
+    /// By number of the nmethod: the index of its function for the interpreter, 0, or `WANTED`.
     linked: Vec<u32>,
+    /// What the next module will have, and what it has cost so far that it isn't there.
+    wanted: Vec<*const Nmethod>,
+    missed: usize,
+    modules: usize,
     /// The pthread that these are for.
     owner: libc::pthread_t,
 }
 
 impl MachineState {
-    pub(super) fn new(_world: &WorldLock) -> Self { MachineState { entries: std::ptr::null_mut(), stack_limit: 0, stack: Box::default(), linked: vec![], owner: 0 as _ } }
+    pub(super) fn new(_world: &WorldLock) -> Self { MachineState { entries: std::ptr::null_mut(), stack_limit: 0, stack: Box::default(), linked: vec![], wanted: vec![], missed: 0, modules: 0, owner: 0 as _ } }
 
     /// Functions are linked for the pthread.
     #[inline(always)]
     pub(crate) fn enter_stack(&mut self) {
         // SAFETY: no preconditions.
         let owner = unsafe { libc::pthread_self() };
-        if self.owner != owner { self.free_entries(); self.linked.clear(); self.owner = owner; }
+        if self.owner != owner { self.free_entries(); self.linked.clear(); self.wanted.clear(); self.owner = owner; }
     }
 
     fn free_entries(&mut self) {
@@ -142,35 +153,61 @@ impl MachineState {
     }
 
     #[inline(always)]
-    pub(super) fn has_room(&self, anchor: *const JavaFrameAnchor) -> bool { self.entries.is_null() || self.stack_end(anchor) >= self.stack_limit + MIN_ROOM }
+    fn has_room(&self, anchor: *const JavaFrameAnchor) -> bool { self.entries.is_null() || self.stack_end(anchor) >= self.stack_limit + MIN_ROOM }
 
     /// Whether code for on-stack replacement can start: once it is deoptimized, the interpreter
     /// runs above its caller. A loop that does so many times must leave the program enough of
     /// the stack.
-    pub(super) fn has_room_for_osr(&self, anchor: *const JavaFrameAnchor) -> bool { self.entries.is_null() || self.stack_end(anchor) >= self.stack_limit + STACK_SIZE / 2 }
+    fn has_room_for_osr(&self, anchor: *const JavaFrameAnchor) -> bool { self.entries.is_null() || self.stack_end(anchor) >= self.stack_limit + STACK_SIZE / 2 }
 
-    /// The index of the code's function for the interpreter.
+    /// Whether the interpreter can call it: there is room, and it is linked.
     #[inline(always)]
-    fn link(&mut self, nmethod: &Nmethod) -> usize {
-        match self.linked.get(nmethod.number()) {
-            Some(&function) if function != 0 => function as usize,
-            _ => self.link_first(nmethod),
+    pub(super) fn can_enter(&mut self, nmethod: &Nmethod, anchor: *const JavaFrameAnchor) -> bool {
+        self.has_room(anchor) && (matches!(self.linked.get(nmethod.number()), Some(&function) if function > WANTED) || self.want(nmethod, 1))
+    }
+    pub(super) fn can_enter_osr(&mut self, nmethod: &Nmethod, anchor: *const JavaFrameAnchor) -> bool {
+        self.has_room_for_osr(anchor) && (matches!(self.linked.get(nmethod.number()), Some(&function) if function > WANTED) || self.want(nmethod, OSR_COST))
+    }
+
+    /// Link it now, or later with others: as soon as the calls in the meantime have cost as much as the
+    /// modules before, so that there are never many. `cost`: in calls of the interpreter.
+    #[cold]
+    #[inline(never)]
+    fn want(&mut self, nmethod: &Nmethod, cost: usize) -> bool {
+        let number = nmethod.number();
+        if self.linked.len() <= number { self.linked.resize(number + 1, 0); }
+        if self.linked[number] != WANTED {
+            self.linked[number] = WANTED;
+            self.wanted.push(nmethod);
+        }
+        self.missed += cost;
+        if !Options::get().batch && self.missed < COST_PER_MODULE * self.modules { return false; }
+        self.link_wanted();
+        true
+    }
+    fn link_wanted(&mut self) {
+        // SAFETY: nmethods stay.
+        let nmethods: Vec<&Nmethod> = std::mem::take(&mut self.wanted).into_iter().map(|n| unsafe { &*n }).collect();
+        // SAFETY: the compiler made them.
+        let first = unsafe { link(&module_of_methods(&nmethods.iter().map(|n| &n.functions).collect::<Vec<_>>())) };
+        self.missed = 0;
+        self.modules += 1;
+        for (i, nmethod) in nmethods.into_iter().enumerate() {
+            self.linked[nmethod.number()] = first + 2 * i as u32 + 1;
+            if self.entries.is_null() { self.initialize(); }
+            self.set_entry(nmethod);
         }
     }
-    #[cold]
-    fn link_first(&mut self, nmethod: &Nmethod) -> usize {
-        // SAFETY: the compiler made it.
-        let function = unsafe { link(nmethod.module()) };
-        if self.linked.len() <= nmethod.number() { self.linked.resize(nmethod.number() + 1, 0); }
-        self.linked[nmethod.number()] = function + 1;
-        if nmethod.osr_bci.is_none() {
-            // SAFETY: a method outlives its code.
-            let number = unsafe { &*nmethod.method }.compilation.number().expect("the method was compiled");
-            let _all = ALL_ENTRIES.lock();
-            // SAFETY: its own. Whoever makes the code not entrant clears them afterwards.
-            if nmethod.is_entrant() { unsafe { Entries(self.entries.cast()).set(number, function); } }
-        }
-        function as usize + 1
+    /// Compiled code of this thread calls it directly from now on, if it is linked.
+    fn set_entry(&mut self, nmethod: &Nmethod) {
+        let Some(&function) = self.linked.get(nmethod.number()).filter(|&&f| f > WANTED && nmethod.osr_bci.is_none()) else { return };
+        // SAFETY: a method outlives its code.
+        let number = unsafe { &*nmethod.method }.compilation.number().expect("the method was compiled");
+        // SAFETY: its own.
+        if unsafe { *self.entries.add(number as usize) } == function - 1 { return; }
+        let _all = ALL_ENTRIES.lock();
+        // SAFETY: as above. Whoever makes the code not entrant clears them afterwards.
+        if nmethod.is_entrant() { unsafe { Entries(self.entries.cast()).set(number, function - 1); } }
     }
 }
 
@@ -190,7 +227,8 @@ impl Nmethod {
         unsafe {
             let state = &mut (*thread).compiled;
             if state.machine.entries.is_null() { state.machine.initialize(); }
-            let function = state.machine.link(self);
+            let function = state.machine.linked[self.number()] as usize;
+            debug_assert!(function > WANTED as usize, "code that isn't linked");
             let end = state.machine.stack_end(state.frame_anchor) as *mut usize;
             // The caller isn't a compiled method.
             *end.sub(1) = 0;
@@ -227,6 +265,9 @@ impl JavaThread {
             // SAFETY: a method stays as long as the VM.
             return self.call_with_compiled_arguments(unsafe { &*target }, args);
         }
+        // Retiring the code before clears the entry too, maybe after this thread has linked the new one.
+        // SAFETY: nmethods stay.
+        if let Some(nmethod) = unsafe { method.compilation.code().as_ref() } { self.compiled.machine.set_entry(nmethod); }
         // SAFETY: an entry stays.
         let signature = unsafe { &*(&raw const vm!(self, compile_broker).as_ref().expect("a compiler").adapters().entry(method).signature) };
         let mut slot = 0;
@@ -327,6 +368,15 @@ pub(crate) unsafe extern "C" fn allocate_array(thread: *mut JavaThread, klass: *
     }
 }
 
+/// CompilationPolicy::event for a call of `method`, which is inlined in the compiled method with the address
+/// `code` or is that itself. It neither waits nor collects.
+pub(crate) unsafe extern "C" fn invocation_event(thread: *mut JavaThread, method: *const MethodInfo, code: usize) {
+    // SAFETY: called by compiled code. Methods stay.
+    let (thread, method) = unsafe { (&*thread, &*method) };
+    let broker = vm!(thread, compile_broker).as_ref().expect("a compiler");
+    policy::compiled_code_event(broker, broker.find_nmethod(code).expect("compiled code"), method, None);
+}
+
 /// ObjectSynchronizer::enter_fast_impl for an object that isn't locked. 0: the VM has to do it.
 pub(crate) unsafe extern "C" fn lock_object(thread: *mut JavaThread, obj: ju4) -> i32 {
     // SAFETY: called by compiled code, with a live object.
@@ -353,6 +403,15 @@ pub(crate) unsafe extern "C" fn unlock_object(thread: *mut JavaThread, obj: ju4)
 /// SharedRuntime::drem and frem
 pub(crate) extern "C" fn drem(x: f64, y: f64) -> f64 { x % y }
 pub(crate) extern "C" fn frem(x: f32, y: f32) -> f32 { x % y }
+
+/// The upper half of the product.
+pub(crate) extern "C" fn multiply_high(x: i64, y: i64) -> i64 { ((x as i128 * y as i128) >> 64) as i64 }
+
+/// Where the caller puts an argument: the nth of the function.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArgLocation(pub(crate) usize);
+impl ArgLocation { pub(crate) fn is_on_stack(self) -> bool { false } }
+pub(crate) fn java_calling_convention(params: &[BasicType]) -> (Vec<ArgLocation>, usize) { ((0..params.len()).map(ArgLocation).collect(), 0) }
 
 /// Words below a frame for the arguments of a call to the VM besides `lengths` lengths.
 pub(crate) fn argument_words(lengths: usize) -> usize { ARGUMENTS + lengths }

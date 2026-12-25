@@ -17,9 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// What a compiler returns.
 #[derive(Default)]
 pub(crate) struct CompiledCode {
-    /// Position-independent machine code. On-stack replacement enters at its start. In
-    /// WebAssembly: a module.
+    /// Position-independent machine code. On-stack replacement enters at its start.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) code: Vec<u8>,
+    #[cfg(target_family = "wasm")]
+    pub(crate) code: crate::compiler::asm::wasm::Functions,
     /// Its address (`reserve_code`), from which the others count.
     #[cfg(target_family = "wasm")]
     pub(crate) begin: usize,
@@ -152,7 +154,7 @@ pub(crate) struct Nmethod {
     pub(crate) osr_link: *const Nmethod,
     pub(super) code: *const u8,
     #[cfg(target_family = "wasm")]
-    pub(super) module: Vec<u8>,
+    pub(crate) functions: crate::compiler::asm::wasm::Functions,
     #[cfg(target_arch = "x86_64")]
     pub(crate) entries: Entries,
     #[cfg(target_arch = "x86_64")]

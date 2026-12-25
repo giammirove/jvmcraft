@@ -204,7 +204,7 @@ impl Graph {
                 (_, t) => match t.as_integer() { Some(v) => Type::Paths([v == 0, v != 0]), None => Type::Paths([true, true]) },
             },
             Op::IfProj(which) => match input(0) { Type::Paths(paths) if paths[which as usize] => Type::Control, _ => Type::Top },
-            Op::Return | Op::Trap | Op::SafePoint | Op::Call | Op::MemBar { .. } => if is_reached(0) { Type::Control } else { Type::Top },
+            Op::Return | Op::Trap | Op::SafePoint | Op::Call | Op::MemBar(_) => if is_reached(0) { Type::Control } else { Type::Top },
             Op::Proj(out) => self.projection_value(n, out),
             Op::CaughtException => if is_reached(0) { declared } else { Type::Top },
             // Those without a base or a state of their own have an input that is none.

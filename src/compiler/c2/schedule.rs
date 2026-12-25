@@ -21,19 +21,31 @@ pub(super) fn schedule(mut m: Matched) -> Result<MachineCode, Bailout> {
     estimate_frequencies(&mut m.blocks, &m.probabilities);
 
     let mut placed = { let users = find_users(&m); place(&mut m, &users)? };
-    let null_checks: Vec<_> = (0..m.blocks.len()).map(|b| implicit_null_check(&mut m, &mut placed, b)).collect();
+    // In WebAssembly nothing faults.
+    let null_checks: Vec<_> = (0..m.blocks.len()).map(|b| if cfg!(target_family = "wasm") { None } else { implicit_null_check(&mut m, &mut placed, b) }).collect();
     let users = find_users(&m);
     let mut members = vec![vec![]; m.blocks.len()];
     for (n, &b) in placed.iter().enumerate() { if !m.nodes[n].machine.inst.is_pinned() { members[b].push(n); } }
     let orders: Vec<_> = (0..m.blocks.len()).map(|b| order_block(&m, &users, &placed, b, &members[b], null_checks[b])).collect();
 
-    let classes = m.nodes.iter().map(|n| n.class.unwrap_or(Class::Int)).collect();
+    #[cfg(target_arch = "x86_64")]
+    let classes = m.nodes.iter().map(|n| n.kind.map_or(Class::Int, Class::of)).collect();
+    #[cfg(target_family = "wasm")]
+    let kinds = m.nodes.iter().map(|n| n.kind.unwrap_or(Kind::Int)).collect();
     let mut nodes: Vec<_> = m.nodes.into_iter().map(|n| Some(n.machine)).collect();
     let mut blocks = m.blocks;
     for (block, order) in blocks.iter_mut().zip(orders) {
         block.code = order.into_iter().map(|n| nodes[n].take().expect("a node in one block")).collect();
     }
-    Ok(MachineCode { blocks, classes, slots: vec![] })
+    Ok(MachineCode {
+        blocks,
+        #[cfg(target_family = "wasm")]
+        kinds,
+        #[cfg(target_arch = "x86_64")]
+        classes,
+        #[cfg(target_arch = "x86_64")]
+        slots: vec![],
+    })
 }
 
 /// Cooper, Harvey and Kennedy's algorithm. HotSpot has Lengauer and Tarjan's.
@@ -200,7 +212,7 @@ fn implicit_null_check(m: &mut Matched, placed: &mut [usize], block: usize) -> O
     let &end = m.pinned[block].last()?;
     let Inst::Branch(Comparison { of: Compared::Signed { w: true }, with: With::Immediate(0) }, test) = m.nodes[end].machine.inst else { return None };
     let tested = m.nodes[end].machine.uses[0].value()?;
-    if m.nodes[tested.idx()].class != Some(Class::Ref) { return None; }
+    if m.nodes[tested.idx()].kind != Some(Kind::Ref) { return None; }
     let null = match test { Test::Eq => 0, Test::Ne => 1, _ => return None };
     let [null_block, object_block] = [null, 1 - null].map(|i| m.blocks[block].succs[i]);
     let ends_with_trap = m.pinned[null_block].last().is_some_and(|&n| matches!(m.nodes[n].machine.inst, Inst::Trap(_)));

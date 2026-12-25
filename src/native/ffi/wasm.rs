@@ -1,7 +1,7 @@
 //! In WebAssembly a call must name the types of the function. So for each list of types there is a
 //! function that makes such calls, in a module of its own, which each thread links for itself.
 
-use crate::compiler::asm::wasm::{link, Access, Function, Module, Op, ValType};
+use crate::compiler::asm::wasm::{function_type, link, module, Access, Function, Op, ValType};
 use color_eyre::eyre::Result;
 use fxhash::FxHashMap;
 use std::cell::RefCell;
@@ -27,10 +27,7 @@ fn val_type(ty: u8) -> Option<ValType> {
 }
 
 fn make_caller(types: &[u8]) -> Caller {
-    let mut module = Module::default();
-    let index = module.declare();
-    let ty = module.ty(&[ValType::I32; 2], Some(ValType::I64));
-    let mut f: Function = module.function(ty);
+    let mut f = Function::new(&[ValType::I32; 2], Some(ValType::I64));
     let (&result, args) = types.split_last().expect("the type of the result");
     let params: Vec<_> = args.iter().map(|&a| val_type(a).expect("the type of an argument")).collect();
     for (i, param) in params.iter().enumerate() {
@@ -39,8 +36,7 @@ fn make_caller(types: &[u8]) -> Caller {
     }
     f.get(0);
     let result = val_type(result);
-    let ty = module.ty(&params, result);
-    f.call_indirect(ty);
+    f.call_indirect(function_type(&params, result));
     match result {
         None => f.i64(0),
         Some(ValType::I32) => f.op(Op::I64ExtendI32U),
@@ -48,10 +44,9 @@ fn make_caller(types: &[u8]) -> Caller {
         Some(ValType::F32) => f.ops(&[Op::I32ReinterpretF32, Op::I64ExtendI32U]),
         Some(ValType::F64) => f.op(Op::I64ReinterpretF64),
     }
-    module.define(index, f);
     let name = format!("call_{}", String::from_utf8_lossy(types));
     // SAFETY: a function of this type.
-    unsafe { std::mem::transmute::<usize, Caller>(link(&module.finish(&name, 1)) as usize) }
+    unsafe { std::mem::transmute::<usize, Caller>(link(&module(&[(&name, &f)], &[])) as usize) }
 }
 
 /// Calls the function of a native method. The types are the first characters of descriptors, that of the

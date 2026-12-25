@@ -153,7 +153,7 @@ fn apply(op: Op, declared: Type, operands: &[Type]) -> u64 {
 
 /// Whether it computes with nothing but its arguments, as far as it is resolved.
 fn is_on_numbers(g: &Graph) -> bool {
-    g.nodes.iter().all(|n| !matches!(n.op, Op::Load(..) | Op::Store(..) | Op::Call | Op::MemBar { .. } | Op::Math(_))
+    g.nodes.iter().all(|n| !matches!(n.op, Op::Load(..) | Op::Store(..) | Op::Call | Op::MemBar(_) | Op::Math(_))
         && !matches!(n.extra, Extra::Trap(TrapReason::Unresolved, _)) && !matches!(n.ty, Type::Ref(_)))
 }
 

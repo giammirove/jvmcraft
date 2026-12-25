@@ -1,20 +1,32 @@
 //! From the ideal graph to machine nodes (share/opto/matcher.cpp), with rules by hand
 //! instead of those of x86_64.ad: an instruction takes in what only it needs.
 
+#[cfg(target_arch = "x86_64")]
 use super::arrays::{EQUAL_PLACES, HASH_PLACES};
-use super::graph::{Activation, Alias, Callee, Cell, Extra, Graph, NodeId, Op, Out, Test, VectorOp};
+use super::graph::{Activation, Alias, Cell, Extra, Graph, NodeId, Op, Out, Test, VectorOp};
+#[cfg(target_arch = "x86_64")]
+use super::graph::Callee;
 use super::machine::*;
 use super::memory::{BASE, CONTROL, MEMORY, OFFSET, VALUE};
 use super::types::{Kind, Type};
-use crate::compiler::asm::x86_64::{Alu, CountBits, Reg, ShiftKind, Sse};
+use crate::compiler::asm::operations::{Alu, CountBits, ShiftKind, Sse};
+#[cfg(target_arch = "x86_64")]
+use crate::compiler::asm::x86_64::Reg;
+#[cfg(target_arch = "x86_64")]
 use crate::compiler::ci::call_site::CallTarget;
 use crate::compiler::ci::intrinsics::BitOp;
 use crate::compiler::ci::signature::BasicType;
-use crate::compiler::runtime::stubs::{java_calling_convention, ArgLocation};
+use crate::compiler::runtime::stubs::ArgLocation;
+#[cfg(target_arch = "x86_64")]
+use crate::compiler::runtime::stubs::java_calling_convention;
+#[cfg(target_arch = "x86_64")]
 use crate::compiler::runtime::call_linking::LINK_TO_MEMBER;
+#[cfg(target_arch = "x86_64")]
 use crate::compiler::runtime::fmod::{drem, frem};
-use crate::compiler::runtime::macro_assembler::{ARRAY_LENGTH_OFFSET, KLASS_OFFSET, PRIMARY_SUPERS_OFFSET};
+use crate::class_loader::class_file::ClassFile;
 use crate::compiler::Bailout;
+use crate::runtime::types::Oop;
+use std::mem::{offset_of, size_of};
 use fxhash::FxHashMap as HashMap;
 
 /// Machine nodes in no order yet, but for those that make up the control flow.
@@ -45,7 +57,7 @@ pub(super) struct Reads { pub(super) state: NodeId, pub(super) alias: Alias }
 /// The value has the index of the node.
 pub(super) struct MachineNode {
     pub(super) machine: Machine,
-    pub(super) class: Option<Class>,
+    pub(super) kind: Option<Kind>,
     /// The block that it has to be below, or for a pinned node the one that it is in.
     pub(super) control: usize,
     /// Those that change the memory before it, and the first block with that state.
@@ -53,6 +65,11 @@ pub(super) struct MachineNode {
     pub(super) earliest: usize,
     pub(super) reads: Option<Reads>,
 }
+
+#[cfg(target_family = "wasm")]
+fn drem() -> usize { crate::compiler::runtime::stubs::drem as usize }
+#[cfg(target_family = "wasm")]
+fn frem() -> usize { crate::compiler::runtime::stubs::frem as usize }
 
 struct Matcher<'a> {
     g: &'a Graph,
@@ -111,7 +128,7 @@ pub(super) fn match_graph(g: &Graph, params: &[ArgLocation]) -> Result<Matched, 
                     let Extra::State(state) = &g.node(c).extra else { unreachable!("{c:?} without a state") };
                     m.with_state(Machine::new(Inst::SafePoint, None, Uses::new()), c, state)
                 }
-                Op::MemBar { is_full } => Machine::new(Inst::MemBar { is_full }, None, Uses::new()),
+                Op::MemBar(bar) => Machine::new(Inst::MemBar(bar), None, Uses::new()),
                 Op::Call => {
                     let (arguments, call) = m.call(c);
                     for a in arguments { pinned[i].push(m.add(a, None, i)); }
@@ -131,7 +148,7 @@ pub(super) fn match_graph(g: &Graph, params: &[ArgLocation]) -> Result<Matched, 
             let n = m.add(node, None, i);
             pinned[i].push(n);
             m.stores.insert(c, n);
-            if matches!(g.op(c), Op::Call | Op::MemBar { .. }) { m.writes(c, Alias::ALL, n, i); }
+            if matches!(g.op(c), Op::Call | Op::MemBar(_)) { m.writes(c, Alias::ALL, n, i); }
         }
         let last = controls[controls.len() - 1];
         if g.op(last) == Op::Call {
@@ -156,11 +173,11 @@ pub(super) fn match_graph(g: &Graph, params: &[ArgLocation]) -> Result<Matched, 
     // First of all the phis and the arguments in registers, which are there from the start.
     for (i, n) in nodes.iter().enumerate() {
         match n.machine.inst {
-            Inst::Phi | Inst::Param(ArgLocation::Int(_) | ArgLocation::Float(_), _) => pinned[n.control].insert(0, i),
-            Inst::Param(ArgLocation::Stack(_), _) => {
+            Inst::Param(place, _) if place.is_on_stack() => {
                 let at = pinned[n.control].iter().position(|&p| !matches!(nodes[p].machine.inst, Inst::Param(..))).expect("an end");
                 pinned[n.control].insert(at, i);
             }
+            Inst::Phi | Inst::Param(..) => pinned[n.control].insert(0, i),
             _ => {}
         }
     }
@@ -178,7 +195,7 @@ fn find_blocks(g: &Graph) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
             let last = controls[controls.len() - 1];
             if matches!(g.op(last), Op::Return | Op::Trap) { return (controls, vec![]); }
             if g.op(last) == Op::Call && !g.node(last).call().is_followed() {
-                let outs = (0..g.node(last).call().handlers.len() as u32).map(Out::Handler);
+                let outs = (0..g.node(last).call().ways_to_handlers() as u32).map(Out::Handler);
                 let normal = g.node(last).call().returns.then_some(Out::Control);
                 let ways = normal.into_iter().chain(outs).map(|out| g.projection(last, out).expect("all ways behind a call")).collect();
                 return (controls, ways);
@@ -213,16 +230,16 @@ const LEAST_LIKELY: f64 = 1e-5;
 fn as_immediate(v: Option<i64>) -> Option<i32> { v.and_then(|v| i32::try_from(v).ok()) }
 
 impl Matcher<'_> {
-    fn add(&mut self, machine: Machine, class: Option<Class>, control: usize) -> usize {
-        self.nodes.push(Some(MachineNode { machine, class, control, after: vec![], earliest: 0, reads: None }));
+    fn add(&mut self, machine: Machine, kind: Option<Kind>, control: usize) -> usize {
+        self.nodes.push(Some(MachineNode { machine, kind, control, after: vec![], earliest: 0, reads: None }));
         self.nodes.len() - 1
     }
     /// The value of an ideal node that stays where it is.
     fn pin(&mut self, n: NodeId, inst: Inst, block: usize) -> usize {
         let v = V(self.nodes.len() as u32);
         self.values[n.idx()] = Some(v);
-        let class = self.g.ty(n).kind().map(Class::of);
-        self.add(Machine::new(inst, Some(v), Uses::new()), class, block)
+        let kind = self.g.ty(n).kind();
+        self.add(Machine::new(inst, Some(v), Uses::new()), kind, block)
     }
 
     /// `node` changes a part of the memory that is an input of the ideal node `n`.
@@ -310,7 +327,15 @@ impl Matcher<'_> {
         (address, uses)
     }
 
+    #[cfg(target_family = "wasm")]
+    fn call(&mut self, n: NodeId) -> (Vec<Machine>, Machine) {
+        let data = self.g.node(n).call();
+        let uses: Uses = self.g.node(n).ins[data.args.clone()].iter().map(|&a| self.register(a)).collect();
+        let machine = Machine { handlers: data.handlers.clone(), ..Machine::new(Inst::Call(data.callee), None, uses) };
+        (vec![], self.with_state(machine, n, &data.state))
+    }
     /// Matcher::match_sfpt: what puts arguments on the stack, and the call.
+    #[cfg(target_arch = "x86_64")]
     fn call(&mut self, n: NodeId) -> (Vec<Machine>, Machine) {
         let g = self.g;
         let data = g.node(n).call();
@@ -451,7 +476,7 @@ impl Matcher<'_> {
         let load = if matches!(node.op, Op::Load(..)) { Some(n) } else { self.folded.take() };
         let control = load.unwrap_or(n);
         let control = self.g.node(control).ins.first().filter(|c| c.is_some()).map_or(0, |c| self.block_of[c.idx()]);
-        self.nodes[v.idx()] = Some(MachineNode { machine: Machine::new(inst, Some(v), uses), class: Some(Class::of(num)), control, after: vec![], earliest: 0, reads: None });
+        self.nodes[v.idx()] = Some(MachineNode { machine: Machine::new(inst, Some(v), uses), kind: Some(num), control, after: vec![], earliest: 0, reads: None });
         if let Some((load, alias)) = load.and_then(|l| if let Op::Load(_, alias) = self.g.op(l) { Some((l, alias)) } else { None }) {
             let state = self.g.memory_at(self.g.input(load, MEMORY), alias);
             self.memory_before(v.idx(), state, alias);
@@ -466,6 +491,8 @@ impl Matcher<'_> {
             MemoryOp::Alu { w, .. } | MemoryOp::Mul { w } => cell == if w { Cell::Long } else { Cell::Int },
             MemoryOp::Float { double, .. } => cell == if double { Cell::Double } else { Cell::Float },
         };
+        // WebAssembly has no such instructions.
+        if cfg!(target_family = "wasm") { return None; }
         let Op::Load(cell, alias) = self.g.op(load) else { return None };
         if !is_right(cell) || !self.g.has_one_user(load) || !self.is_known_before_writers(x, self.g.memory_at(self.g.input(load, MEMORY), alias), alias) { return None; }
         self.folded = Some(load);
@@ -554,12 +581,12 @@ impl Matcher<'_> {
             Op::Param(i) => (Inst::Param(self.params[i as usize], num), vec![]),
             Op::Load(cell, _) => { let (address, uses) = self.address(n); (Inst::Load(cell, address), uses) }
             // Its 32 bits are the address.
-            Op::LoadKlass => (Inst::Load(Cell::Int, Address { base: true, index: false, is_int: false, scale: 0, disp: KLASS_OFFSET as i64 }), vec![self.register(x)]),
+            Op::LoadKlass => (Inst::Load(Cell::Int, Address { base: true, index: false, is_int: false, scale: 0, disp: offset_of!(Oop, klass) as i64 }), vec![self.register(x)]),
             Op::LoadSuper(depth) => {
-                let disp = PRIMARY_SUPERS_OFFSET as i64 + 8 * depth as i64;
+                let disp = (offset_of!(ClassFile, primary_supers) + size_of::<usize>() * depth as usize) as i64;
                 (Inst::Load(Cell::Raw, Address { base: true, index: false, is_int: false, scale: 0, disp }), vec![self.register(x)])
             }
-            Op::ArrayLength => (Inst::Load(Cell::Int, Address { base: true, index: false, is_int: false, scale: 0, disp: ARRAY_LENGTH_OFFSET as i64 }), vec![self.register(x)]),
+            Op::ArrayLength => (Inst::Load(Cell::Int, Address { base: true, index: false, is_int: false, scale: 0, disp: offset_of!(Oop, len) as i64 }), vec![self.register(x)]),
             Op::IsInstance => match g.ty(y) {
                 Type::Raw(Some(class)) => (Inst::IsInstance(Some(class as *const _)), vec![self.register(x)]),
                 _ => (Inst::IsInstance(None), vec![self.register(x), self.register(y)]),

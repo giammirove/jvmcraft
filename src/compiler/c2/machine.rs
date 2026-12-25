@@ -1,30 +1,42 @@
 //! Machine nodes (share/opto/machnode.hpp), what they need of registers (regmask.hpp and the
 //! operand classes of x86_64.ad), and the blocks they are in (block.hpp).
 
-use super::graph::{Callee, Cell, Test, VectorOp};
-use super::types::{Kind, Lane, Type};
+use super::graph::{Bar, Callee, Cell, Test, VectorOp};
+use super::types::{Kind, Type};
+#[cfg(target_arch = "x86_64")]
+use super::types::Lane;
 use crate::compiler::code::nmethod::BoxCache;
 use crate::class_loader::methods::MethodInfo;
-use crate::compiler::asm::x86_64::{has_avx, Alu, CountBits, Reg, ShiftKind, Sse, Xmm};
+use crate::compiler::asm::operations::{Alu, CountBits, ShiftKind, Sse};
+#[cfg(target_arch = "x86_64")]
+use crate::compiler::asm::x86_64::{has_avx, Reg, Xmm};
 use crate::class_loader::class_file::ClassFile;
+#[cfg(target_arch = "x86_64")]
 use super::arrays::EQUAL_PLACES;
 use crate::compiler::ci::intrinsics::Rounding;
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::nmethod::Resume;
-use crate::compiler::runtime::stubs::{ArgLocation, THREAD};
+use crate::compiler::runtime::stubs::ArgLocation;
+#[cfg(target_arch = "x86_64")]
 use crate::compiler::runtime::macro_assembler::{FPU_SCRATCH, SCRATCH};
+#[cfg(target_arch = "x86_64")]
+use crate::compiler::runtime::stubs::THREAD;
 use crate::compiler::runtime::vm_calls::TrapReason;
 
 /// Where `Callee::CopyElements` takes its operands.
+#[cfg(target_arch = "x86_64")]
 pub(super) const COPY_PLACES: [Reg; 5] = [Reg::Rsi, Reg::Rax, Reg::Rdi, Reg::Rcx, Reg::Rdx];
 
 /// Where `Callee::Sort` takes its operands. The last one, if there are seven arguments, is on the stack.
+#[cfg(target_arch = "x86_64")]
 pub(super) const SORT_PLACES: [Reg; 6] = [Reg::Rdi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9, Reg::Rax];
 
 /// A set of registers: the integer ones, and from 16 on the floating-point ones.
+#[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct RegMask(pub(super) u32);
 
+#[cfg(target_arch = "x86_64")]
 impl RegMask {
     pub(super) const NONE: RegMask = RegMask(0);
     pub(super) const INT: RegMask = RegMask(0xffff & !(1 << Reg::Rsp as u32 | 1 << THREAD as u32 | 1 << SCRATCH as u32));
@@ -156,7 +168,7 @@ pub(super) enum Inst {
     Store(Cell, Address, Option<i32>),
     /// Whether the first operand is an instance of this class, or of the one in the second.
     IsInstance(Option<*const ClassFile>),
-    MemBar { is_full: bool },
+    MemBar(Bar),
     /// The nth word of the arguments on the stack, for the call behind it.
     StoreArgument(usize),
     Call(Callee),
@@ -184,11 +196,14 @@ impl Inst {
     pub(super) fn is_access(self) -> bool { matches!(self, Inst::Load(..) | Inst::Store(..) | Inst::WithMemory(..) | Inst::IsInstance(_)) }
     pub(super) fn is_end(self) -> bool { matches!(self, Inst::Branch(..) | Inst::NullCheck { .. } | Inst::Jump | Inst::Return | Inst::Trap(_) | Inst::Catch { .. }) }
     /// What stays where it is among its like.
-    pub(super) fn is_pinned(self) -> bool { self.is_end() || matches!(self, Inst::SafePoint | Inst::Phi | Inst::Param(..) | Inst::MemBar { .. }
+    pub(super) fn is_pinned(self) -> bool { self.is_end() || matches!(self, Inst::SafePoint | Inst::Phi | Inst::Param(..) | Inst::MemBar(_)
             | Inst::StoreArgument(_) | Inst::Call(_) | Inst::CallResult(_) | Inst::CaughtException) }
     /// Something that has to happen, whether or not its value is used.
     pub(super) fn is_effect(self) -> bool { self.is_pinned() || matches!(self, Inst::Store(..)) }
+}
 
+#[cfg(target_arch = "x86_64")]
+impl Inst {
     /// The register that the nth operand has to be in.
     pub(super) fn fixed_use(self, i: usize, class: Class) -> Option<RegMask> {
         match (self, i) {
@@ -256,6 +271,7 @@ impl Inst {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Class {
     Int,
@@ -266,6 +282,7 @@ pub(super) enum Class {
     Vector,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Class {
     pub(super) fn of(num: Kind) -> Self { if let Kind::Vector(..) = num { Class::Vector } else if num.is_float() { Class::Float } else if num == Kind::Ref { Class::Ref } else { Class::Int } }
     pub(super) fn mask(self) -> RegMask { if matches!(self, Class::Float | Class::Vector) { RegMask::FLOAT } else { RegMask::INT } }
@@ -333,6 +350,7 @@ pub(super) struct Machine {
     pub(super) uses: Uses,
     pub(super) operands: usize,
     /// The registers of the operands of a call, by the calling convention.
+    #[cfg(target_arch = "x86_64")]
     pub(super) places: Vec<RegMask>,
     /// The outermost activation first.
     pub(super) state: Vec<Scope>,
@@ -340,17 +358,26 @@ pub(super) struct Machine {
     /// The exception handlers of a call (`CallData::handlers`).
     pub(super) handlers: Vec<(usize, usize)>,
     /// The references that are needed behind it, once there are registers.
+    #[cfg(target_arch = "x86_64")]
     pub(super) oops: Vec<Operand>,
 }
 
 impl Machine {
     pub(super) fn new(inst: Inst, def: Option<V>, uses: impl Into<Uses>) -> Self {
         let uses = uses.into();
-        Machine { inst, def: def.map(Operand::Value), operands: uses.len(), uses, places: vec![], state: vec![], objects: vec![], handlers: vec![], oops: vec![] }
+        Machine {
+            inst, def: def.map(Operand::Value), operands: uses.len(), uses, state: vec![], objects: vec![], handlers: vec![],
+            #[cfg(target_arch = "x86_64")]
+            places: vec![],
+            #[cfg(target_arch = "x86_64")]
+            oops: vec![],
+        }
     }
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn copy(num: Kind, to: Operand, from: Operand) -> Self {
         Machine { def: Some(to), ..Machine::new(Inst::Copy(num), None, Uses::from_iter([from])) }
     }
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn fixed_use(&self, i: usize, class: Class) -> Option<RegMask> { self.places.get(i).copied().or_else(|| self.inst.fixed_use(i, class)) }
     /// Whether it can call the VM, or a method.
     pub(super) fn has_debug_info(&self) -> bool { matches!(self.inst, Inst::Call(callee) if !callee.is_leaf()) || matches!(self.inst, Inst::SafePoint | Inst::Trap(_) | Inst::IsInstance(_)) }
@@ -378,12 +405,18 @@ pub(super) struct Block {
 /// The method on its way to code.
 pub(super) struct MachineCode {
     pub(super) blocks: Vec<Block>,
+    /// By value.
+    #[cfg(target_family = "wasm")]
+    pub(super) kinds: Vec<Kind>,
     /// Of the live ranges.
+    #[cfg(target_arch = "x86_64")]
     pub(super) classes: Vec<Class>,
     /// The words of the frame that spilled values take.
+    #[cfg(target_arch = "x86_64")]
     pub(super) slots: Vec<Class>,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl MachineCode {
     /// With the register of each value (-XX:+PrintOptoAssembly).
     pub(super) fn describe(&self, registers: &[Option<u8>]) -> String {

@@ -157,6 +157,18 @@ pub(super) enum Out {
     HandlerMemory(u32),
 }
 
+/// MemBarNode: what it is there for. The compiler moves no access to memory across any of them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Bar {
+    /// MemBarCPUOrderNode: for the compiler only.
+    Order,
+    /// Fences that the program asks for: `is_full` if a store before it is also seen by others before a load behind it.
+    Fence { is_full: bool },
+    /// The first and second of the two around a volatile load or store.
+    Before,
+    After { is_store: bool },
+}
+
 /// Inputs come in this order, unless said otherwise: control, or none; and the operands.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Op {
@@ -192,10 +204,8 @@ pub(super) enum Op {
     SafePoint,
     /// Control, the memory, the arguments, and the state. All of `Out` comes out of it.
     Call,
-    /// Control and the memory, and both come out of it. `is_full`: a store before it is seen
-    /// by others before a load behind it. It always keeps this compiler from moving accesses
-    /// past it.
-    MemBar { is_full: bool },
+    /// Control and the memory, and both come out of it.
+    MemBar(Bar),
     Proj(Out),
     /// CreateEx: the exception that a handler gets, whose control is the input.
     CaughtException,
@@ -274,10 +284,10 @@ impl Op {
     /// Whether control goes on behind it.
     pub(super) fn is_cfg(self) -> bool {
         matches!(self, Op::Root | Op::Start | Op::Region | Op::Loop | Op::If | Op::IfProj(_) | Op::Return | Op::Trap | Op::SafePoint
-            | Op::Call | Op::MemBar { .. } | Op::Proj(Out::Control | Out::Handler(_)))
+            | Op::Call | Op::MemBar(_) | Op::Proj(Out::Control | Out::Handler(_)))
     }
     /// With the memory as an input, and an effect that stays where it is.
-    pub(super) fn has_memory(self) -> bool { matches!(self, Op::Return | Op::Trap | Op::SafePoint | Op::Call | Op::MemBar { .. }) }
+    pub(super) fn has_memory(self) -> bool { matches!(self, Op::Return | Op::Trap | Op::SafePoint | Op::Call | Op::MemBar(_)) }
     pub(super) fn is_region(self) -> bool { matches!(self, Op::Region | Op::Loop) }
     /// Whether equal ones can be one.
     fn is_shared(self) -> bool { !matches!(self, Op::ParsePredicate | Op::ScalarObject) && !self.is_cfg() }
@@ -378,7 +388,9 @@ pub(super) struct CallData {
 
 impl CallData {
     /// Control only goes on behind the call.
-    pub(super) fn is_followed(&self) -> bool { self.returns && self.handlers.is_empty() }
+    pub(super) fn is_followed(&self) -> bool { self.returns && self.ways_to_handlers() == 0 }
+    /// For WebAssembly there are none: the interpreter runs the handlers.
+    pub(super) fn ways_to_handlers(&self) -> usize { if cfg!(target_family = "wasm") { 0 } else { self.handlers.len() } }
 }
 
 /// What only some nodes have.

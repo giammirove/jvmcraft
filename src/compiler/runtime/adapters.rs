@@ -56,12 +56,12 @@ impl Nmethod {
 impl JavaThread {
     /// Count a call that VM code makes. Returns the method's compiled code to enter if it has
     /// some, maybe because of this call.
-    pub(crate) fn count_call(&self, method: &MethodInfo) -> Option<&'static Nmethod> {
+    pub(crate) fn count_call(&mut self, method: &MethodInfo) -> Option<&'static Nmethod> {
         let broker = vm!(self, compile_broker).as_ref()?;
         let state = &method.compilation;
         if state.code().is_null() && state.invocations.invoked() { policy::invocation_event(broker, method); }
         // SAFETY: compiled code stays.
-        unsafe { state.code().as_ref() }.filter(|_| self.compiled.has_room())
+        unsafe { state.code().as_ref() }.filter(|nmethod| self.compiled.can_enter(nmethod))
     }
 
     /// Call compiled code with arguments from the operand stack, and push the result.

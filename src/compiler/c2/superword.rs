@@ -336,7 +336,7 @@ impl Finder<'_> {
 
 /// None: something in the loop has to be done one by one.
 pub(super) fn plan(g: &Graph, l: &Loops, body: &Body, c: &Counter, vm: &Ci) -> Option<Plan> {
-    if c.stride <= 0 || !std::arch::is_x86_feature_detected!("avx2") { return None; }
+    if c.stride <= 0 || !processor_has!("avx2") { return None; }
     let end = g.input(g.input(body.head, BACK), 0);
     let diamonds = diamonds(g, body, body.head, end)?;
     let branches: Vec<_> = diamonds.values().map(|d| d.0).collect();

@@ -3,7 +3,7 @@
 
 use super::arrays;
 use super::chaitin::Registers;
-use super::graph::{Callee, Cell, Test, VectorOp};
+use super::graph::{Bar, Callee, Cell, Test, VectorOp};
 use super::machine::*;
 use super::new_objects;
 use super::types::{Kind, Lane, Type};
@@ -376,7 +376,7 @@ impl<'a> Output<'a> {
             Inst::Load(cell, address) => self.load(cell, address, def, &m.uses),
             Inst::Store(cell, address, imm) => self.store(cell, address, imm, &m.uses[..m.operands]),
             Inst::IsInstance(class) => self.is_instance(class, m),
-            Inst::MemBar { is_full } => if is_full { self.a.store_load_barrier() },
+            Inst::MemBar(bar) => if let Bar::Fence { is_full: true } | Bar::After { is_store: true } = bar { self.a.store_load_barrier() },
             Inst::StoreArgument(n) => {
                 let to = Mem::new(Reg::Rsp, 8 * n as i32);
                 if self.register(using(0)) < 16 { self.a.store(true, to, self.reg(using(0))) } else { self.a.store_fp(true, to, self.xmm(using(0))) }

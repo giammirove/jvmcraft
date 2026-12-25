@@ -779,7 +779,7 @@ macro_rules! enter_bytecode {
         #[cfg(jit)]
         if COUNT {
             let nmethod = (*cached.method_ptr).compilation.code();
-            if !nmethod.is_null() && (*(*$c).jvm).compiled.has_room() {
+            if !nmethod.is_null() && (*(*$c).jvm).compiled.can_enter(&*nmethod) {
                 become enter_compiled($pc, $sp, std::ptr::null_mut(), $c, $t, nmethod as u64, Ft::uninit(), Dt::uninit())
             }
         }
@@ -1441,7 +1441,7 @@ unsafe fn notify_policy_of_call(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *
         let frame = (*c).frame;
         let method = &*(*frame).method_ptr();
         if let Some(broker) = &vm!(jvm, compile_broker) { crate::compiler::policy::invocation_event(broker, method); }
-        let Some(nmethod) = method.compilation.code().as_ref().filter(|_| jvm.compiled.has_room()) else {
+        let Some(nmethod) = method.compilation.code().as_ref().filter(|nmethod| jvm.compiled.can_enter(nmethod)) else {
             next_in!(V, pc, sp, l, c, t, tos, Ft::uninit(), Dt::uninit())
         };
         let caller = &mut *frame.sub(1);
@@ -1462,10 +1462,10 @@ unsafe fn notify_policy_of_call(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *
 #[cold]
 unsafe fn notify_policy<const STATE: usize>(pc: *const u8, sp: *mut Slot, l: *mut Slot, c: *mut Ctx, t: *const Handler, tos: u64, ft: Ft, dt: Dt) -> Exit {
     unsafe {
-        let (jvm, frame) = (&*(*c).jvm, &*(*c).frame);
+        let (jvm, frame) = (&mut *(*c).jvm, &*(*c).frame);
         if let (Some(broker), Some(method)) = (&vm!(jvm, compile_broker), frame.method_ptr().as_ref()) {
             let nmethod = crate::compiler::policy::back_branch_event(broker, method, pc.offset_from(frame.code_ptr) as usize);
-            if let Some(nmethod) = nmethod.filter(|_| STATE == V && jvm.compiled.has_room_for_osr() && jvm.has_room_for_compiled()) {
+            if let Some(nmethod) = nmethod.filter(|nmethod| STATE == V && jvm.has_room_for_compiled() && jvm.compiled.can_enter_osr(nmethod)) {
                 become replace_on_stack(pc, sp, l, c, t, nmethod as *const _ as u64, ft, dt)
             }
         }

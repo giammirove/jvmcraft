@@ -9,12 +9,11 @@ use crate::class_loader::methods::MethodInfo;
 use crate::compiler::ci::intrinsics::{BitOp, Intrinsic, UnsafeAccess};
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::nmethod::Resume;
-use crate::compiler::runtime::macro_assembler::THREAD_OBJECT_OFFSET;
+#[cfg(target_arch = "x86_64")]
 use crate::compiler::runtime::simd_sort;
 use crate::compiler::runtime::vm_calls::{TrapReason, VmCall};
 use crate::compiler::Bailout;
 use crate::runtime::types::ElemType;
-use std::arch::is_x86_feature_detected;
 use std::mem::offset_of;
 
 const NONE: NodeId = NodeId::NONE;
@@ -42,14 +41,14 @@ impl<'a> Parser<'a> {
         let moved = |p: &mut Self, from, to| p.g.math(Op::Move(from, to), to, &[x]);
         Ok(Some(match intrinsic {
             Intrinsic::Unsafe(access) => return self.unsafe_access(access, args),
-            Intrinsic::Fence { full } => { self.barrier(full); NONE }
+            Intrinsic::Fence { full } => { self.barrier(Bar::Fence { is_full: full }); NONE }
             Intrinsic::Sqrt => self.g.math(Op::Sqrt, Kind::Double, &[x]),
             Intrinsic::Bits { op, is_long } => {
                 // Matcher::match_rule_supported
                 let is_there = match op {
-                    BitOp::LeadingZeros => is_x86_feature_detected!("lzcnt"),
-                    BitOp::TrailingZeros => is_x86_feature_detected!("bmi1"),
-                    BitOp::Count => is_x86_feature_detected!("popcnt"),
+                    BitOp::LeadingZeros => processor_has!("lzcnt"),
+                    BitOp::TrailingZeros => processor_has!("bmi1"),
+                    BitOp::Count => processor_has!("popcnt"),
                     BitOp::ReverseBytes => true,
                 };
                 if !is_there { return Ok(None); }
@@ -69,7 +68,7 @@ impl<'a> Parser<'a> {
                 self.g.math(if is_max { Op::Max(kind) } else { Op::Min(kind) }, kind, args)
             }
             Intrinsic::Round(mode) => {
-                if !is_x86_feature_detected!("sse4.1") { return Ok(None); }
+                if !processor_has!("sse4.1") { return Ok(None); }
                 self.g.math(Op::Round(mode), Kind::Double, &[x])
             }
             Intrinsic::Math(function) => {
@@ -89,7 +88,7 @@ impl<'a> Parser<'a> {
             Intrinsic::ArraySort | Intrinsic::ArrayPartition => return self.array_sort(args, intrinsic == Intrinsic::ArrayPartition),
             Intrinsic::GetClass => self.class_of(x)?,
             Intrinsic::CurrentThread => {
-                let (thread, offset) = (self.g.make(Op::Thread, &[NONE], Type::Raw(None)), self.g.integer(Kind::Long, THREAD_OBJECT_OFFSET as i64));
+                let (thread, offset) = (self.g.make(Op::Thread, &[NONE], Type::Raw(None)), self.g.integer(Kind::Long, offset_of!(crate::runtime::jvm::JavaThread, thread_obj) as i64));
                 let ty = self.vm.loaded_class("java/lang/Thread").map_or(Type::OBJECT, |c| not_null(instance_of(c, false)));
                 self.load(Cell::Wide, Alias::RAW, NONE, thread, offset, ty)
             }
@@ -137,7 +136,7 @@ impl<'a> Parser<'a> {
         let offset = self.g.integer(Kind::Long, field.offset() as i64);
         let referent = self.load(Cell::Narrow, alias, NONE, reference, offset, Type::any(Kind::Ref));
         // Loads on both sides of a safepoint stay two: the collector can clear it there.
-        self.barrier(false);
+        self.barrier(Bar::Order);
         Some((referent, alias, offset))
     }
     /// LibraryCallKit::inline_reference_clear0
@@ -172,7 +171,7 @@ impl<'a> Parser<'a> {
     /// With a short constant the loop in Java is better: it is unrolled, and the other array may not
     /// even have to be made.
     fn arrays_equal(&mut self, args: &[NodeId], elem: ElemType, can_be_null: bool) -> Result<Option<NodeId>, Bailout> {
-        if !is_x86_feature_detected!("avx2") || !can_be_null && self.traps_too_often(TrapReason::NullCheck) { return Ok(None); }
+        if !processor_has!("avx2") || !can_be_null && self.traps_too_often(TrapReason::NullCheck) { return Ok(None); }
         let is_short_constant = |v: &NodeId| self.g.ty(*v).as_object().and_then(|c| self.vm.array_length(c)).is_some_and(|n| n <= MOST_COPIED as usize);
         if args.iter().any(is_short_constant) { return Ok(None); }
         let mut arrays = [args[0], args[1]];
@@ -190,7 +189,7 @@ impl<'a> Parser<'a> {
             Some(10) => ElemType::Int,
             _ => return Ok(None),
         };
-        if !is_x86_feature_detected!("avx2") || self.traps_too_often(TrapReason::NullCheck) { return Ok(None); }
+        if !processor_has!("avx2") || self.traps_too_often(TrapReason::NullCheck) { return Ok(None); }
         let array = self.null_check(args[0])?;
         if self.is_stopped() { return Ok(Some(self.g.top)); }
         self.call_leaf(Callee::ArrayHash(elem), &[array, args[1], args[2], args[3]], Some(Type::any(Kind::Int))).map(Some)
@@ -202,7 +201,7 @@ impl<'a> Parser<'a> {
         let is_array = self.g.ty(args[1]).as_reference().and_then(|r| r.class()).is_some_and(|c| c.is_array_klass);
         let (Some(class), true, Some(offset)) = (class, is_array, self.g.constant(args[2]).and_then(|o| i32::try_from(o).ok())) else { return Ok(None) };
         let elem = class.array_elem;
-        let Some(function) = (if is_partition { simd_sort::array_partition(elem) } else { simd_sort::array_sort(elem) }) else { return Ok(None) };
+        let Some(function) = sort_function(elem, is_partition) else { return Ok(None) };
         let Some(pivots) = self.vm.loaded_class("[I") else { return Ok(None) };
         if self.traps_too_often(TrapReason::NullCheck) { return Ok(None); }
         let array = self.null_check(args[1])?;
@@ -373,18 +372,20 @@ impl<'a> Parser<'a> {
         let bit = |p: &mut Self, v| if cell == Cell::Bool { let one = p.g.int(1); p.g.math(Op::And(Kind::Int), Kind::Int, &[v, one]) } else { v };
         Ok(Some(match access {
             UnsafeAccess::Get { volatile, .. } => {
-                if volatile || is_anywhere { self.barrier(false); }
+                let around = |bar| if volatile { Some(bar) } else { is_anywhere.then_some(Bar::Order) };
+                if let Some(bar) = around(Bar::Before) { self.barrier(bar); }
                 // A boolean can be any byte there.
                 let from = if cell == Cell::Bool { Cell::Byte } else { cell };
                 let v = self.load(from, alias, self.map.control, base, offset, from.ty());
-                if volatile || is_anywhere { self.barrier(false); }
+                if let Some(bar) = around(Bar::After { is_store: false }) { self.barrier(bar); }
                 if cell == Cell::Bool { let zero = self.g.int(0); self.condition(Op::Cmp(Kind::Int), Test::Ne, v, zero) } else { v }
             }
             UnsafeAccess::Put { volatile, .. } => {
+                let around = |bar| if volatile { Some(bar) } else { is_anywhere.then_some(Bar::Order) };
                 let value = bit(self, args[3]);
-                if volatile || is_anywhere { self.barrier(false); }
+                if let Some(bar) = around(Bar::Before) { self.barrier(bar); }
                 self.store(cell, alias, base, offset, value);
-                if volatile || is_anywhere { self.barrier(volatile); }
+                if let Some(bar) = around(Bar::After { is_store: true }) { self.barrier(bar); }
                 NONE
             }
             UnsafeAccess::CompareAndSet(_) => {
@@ -451,3 +452,9 @@ impl<'a> Parser<'a> {
         true
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn sort_function(elem: ElemType, is_partition: bool) -> Option<usize> { if is_partition { simd_sort::array_partition(elem) } else { simd_sort::array_sort(elem) } }
+/// WebAssembly has no vectors of the size that it needs.
+#[cfg(target_family = "wasm")]
+fn sort_function(_elem: ElemType, _is_partition: bool) -> Option<usize> { None }

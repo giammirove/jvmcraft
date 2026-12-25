@@ -34,11 +34,11 @@ impl CompiledState {
     pub(crate) fn new(world: &WorldLock) -> Self {
         CompiledState { machine: MachineState::new(world), frame_anchor: std::ptr::null(), exception_oop: 0, unpacked_frames: vec![], unpacked_objects: vec![], vm_calls: 0, unwinding: None }
     }
-    /// Whether there is enough of the stack to enter compiled code. Otherwise the interpreter runs
-    /// a method, even if it is compiled.
+    /// Whether there is enough of the stack to enter compiled code, and the thread has linked it if it has to.
+    /// Otherwise the interpreter runs the method.
     #[inline(always)]
-    pub(crate) fn has_room(&self) -> bool { self.machine.has_room(self.frame_anchor) }
-    pub(crate) fn has_room_for_osr(&self) -> bool { self.machine.has_room_for_osr(self.frame_anchor) }
+    pub(crate) fn can_enter(&mut self, nmethod: &Nmethod) -> bool { self.machine.can_enter(nmethod, self.frame_anchor) }
+    pub(crate) fn can_enter_osr(&mut self, nmethod: &Nmethod) -> bool { self.machine.can_enter_osr(nmethod, self.frame_anchor) }
 }
 
 /// Where the youngest frame of a group is: its stack pointer before the call to Rust

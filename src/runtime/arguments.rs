@@ -108,7 +108,7 @@ flags! {
   /// C1 first. Without: C2 compiles what the interpreter found hot, and C1 only what C2 can't.
   TieredCompilation: bool = true;
   /// 0: the interpreter, 1 to 3: C1, 4: C2 too
-  TieredStopAtLevel: u32 = if cfg!(target_family = "wasm") { 1 } else { 4 }, 0..=4;
+  TieredStopAtLevel: u32 = 4, 0..=4;
   /// How often a method branches back in the interpreter before a loop is replaced by compiled code.
   Tier3BackEdgeThreshold: u32 = 60000;
   Inline: bool = true;

@@ -251,7 +251,7 @@ impl Memory<'_> {
                 Op::Proj(Out::Memory | Out::HandlerMemory(_)) => {
                     let maker = g.input(state, 0);
                     if maker == self.object.call { return Some(g.con(Type::of_bits(field.cell.kind(), 0))); }
-                    if !matches!(g.op(maker), Op::Call | Op::MemBar { .. }) { return None; }
+                    if !matches!(g.op(maker), Op::Call | Op::MemBar(_)) { return None; }
                     state = g.input(maker, MEMORY);
                 }
                 Op::Phi => return self.phi(g, state, field),

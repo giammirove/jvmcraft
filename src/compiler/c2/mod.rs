@@ -1,7 +1,15 @@
 //! C2, the server compiler: a port of HotSpot's share/opto (compile.cpp).
 
+/// Whether there are these instructions. WebAssembly has all but those for vectors, which aren't used.
+#[cfg(target_family = "wasm")]
+macro_rules! processor_has { ($name:tt) => { !matches!($name.as_bytes(), b"avx2") } }
+#[cfg(target_arch = "x86_64")]
+macro_rules! processor_has { ($name:tt) => { std::arch::is_x86_feature_detected!($name) } }
+
+#[cfg(target_arch = "x86_64")]
 mod arrays;
 mod boxes;
+#[cfg(target_arch = "x86_64")]
 mod chaitin;
 mod constants;
 mod escape;
@@ -17,6 +25,7 @@ mod memory;
 mod merge_stores;
 mod new_objects;
 mod objects;
+#[cfg(target_arch = "x86_64")]
 mod output;
 mod parse;
 mod schedule;
@@ -26,9 +35,12 @@ mod switch;
 mod tests;
 mod types;
 mod unroll;
+#[cfg(target_family = "wasm")]
+mod wasm_generator;
 
 use super::ci::signature::Signature;
 use super::code::nmethod::CompiledCode;
+#[cfg(target_arch = "x86_64")]
 use super::options::Options;
 use super::runtime::{stubs::java_calling_convention, Environment};
 use super::{Bailout, CompLevel, Compiler};
@@ -56,15 +68,26 @@ impl Compiler for C2 {
         graph.verify();
         // Compile::Code_Gen
         let (params, _) = java_calling_convention(&Signature::of_code(method, osr_bci).params);
-        let mut code = schedule::schedule(matcher::match_graph(&graph, &params)?)?;
-        let registers = chaitin::allocate_registers(&mut code)?;
-        chaitin::leave_vectors(&mut code);
-        if Options::get().print_lir { eprintln!("{}{}:\n{}", method.get_name(), method.get_descriptor(), code.describe(&registers)); }
-        let compiled = output::output(method, osr_bci.is_some(), &code, &registers, env);
-        if Options::get().print_assembly {
-            let hex: String = compiled.code.iter().map(|b| format!("{b:02x}")).collect();
-            eprintln!("Code of {}{}: {hex}", method.get_name(), method.get_descriptor());
-        }
-        Ok(CompiledCode { dependencies, objects, ..compiled })
+        let code = schedule::schedule(matcher::match_graph(&graph, &params)?)?;
+        Ok(CompiledCode { dependencies, objects, ..generate(method, osr_bci, code, env)? })
     }
+}
+
+#[cfg(target_family = "wasm")]
+fn generate(method: &MethodInfo, osr_bci: Option<usize>, code: machine::MachineCode, env: &Environment) -> Result<CompiledCode, Bailout> {
+    wasm_generator::generate(method, osr_bci, &code, env)
+}
+
+/// PhaseChaitin and PhaseOutput
+#[cfg(target_arch = "x86_64")]
+fn generate(method: &MethodInfo, osr_bci: Option<usize>, mut code: machine::MachineCode, env: &Environment) -> Result<CompiledCode, Bailout> {
+    let registers = chaitin::allocate_registers(&mut code)?;
+    chaitin::leave_vectors(&mut code);
+    if Options::get().print_lir { eprintln!("{}{}:\n{}", method.get_name(), method.get_descriptor(), code.describe(&registers)); }
+    let compiled = output::output(method, osr_bci.is_some(), &code, &registers, env);
+    if Options::get().print_assembly {
+        let hex: String = compiled.code.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("Code of {}{}: {hex}", method.get_name(), method.get_descriptor());
+    }
+    Ok(compiled)
 }

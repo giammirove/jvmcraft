@@ -1,4 +1,4 @@
-//! The compiled methods, as WebAssembly modules (HotSpot's CodeCache). The addresses of their code are
+//! The compiled methods, as functions of WebAssembly (HotSpot's CodeCache). The addresses of their code are
 //! numbers that nothing is at: `MAX_CALLS` for each method, one for each call that can return.
 
 use super::debug_info::DebugInformation;
@@ -49,7 +49,7 @@ impl CodeCache {
             osr_link: std::ptr::null(),
             code: code.begin as *const u8,
             size: code.code.len(),
-            module: code.code,
+            functions: code.code,
             debug_info: DebugInformation::new(&code.debug_info),
             frame_size: code.frame_size,
             unwind: code.unwind,
@@ -76,5 +76,4 @@ impl CodeCache {
 
 impl Nmethod {
     pub(crate) fn number(&self) -> usize { self.code_begin() / MAX_CALLS }
-    pub(crate) fn module(&self) -> &[u8] { &self.module }
 }

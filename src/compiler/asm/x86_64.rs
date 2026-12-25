@@ -1,5 +1,7 @@
 //! x86-64 assembler (HotSpot's cpu/x86/assembler_x86). Destination first.
 
+pub(crate) use super::operations::*;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Reg { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
@@ -32,24 +34,6 @@ impl From<Reg> for Rm { fn from(r: Reg) -> Self { Rm::Reg(r as u8) } }
 impl From<Xmm> for Rm { fn from(x: Xmm) -> Self { Rm::Reg(x.0) } }
 impl From<Mem> for Rm { fn from(m: Mem) -> Self { Rm::Mem(m) } }
 impl From<Label> for Rm { fn from(l: Label) -> Self { Rm::Rip(l) } }
-
-/// Integer operations with a register or immediate: the opcode extension.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Alu { Add = 0, Or = 1, And = 4, Sub = 5, Xor = 6, Cmp = 7 }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum ShiftKind { Shl = 4, Shr = 5, Sar = 7 }
-
-/// Scalar operations: the opcode after 0f.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Sse { Sqrt = 0x51, Add = 0x58, Mul = 0x59, Sub = 0x5c, Div = 0x5e }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum CountBits { Ones = 0xb8, TrailingZeros = 0xbc, LeadingZeros = 0xbd }
 
 /// Condition codes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

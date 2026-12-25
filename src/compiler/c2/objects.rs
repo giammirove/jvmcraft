@@ -135,8 +135,8 @@ impl<'a> Parser<'a> {
         self.map.memory = self.g.with_memory(self.map.memory, alias, store);
     }
     /// GraphKit::insert_mem_bar
-    pub(super) fn barrier(&mut self, is_full: bool) {
-        let bar = self.g.add(Op::MemBar { is_full }, &[self.map.control, self.map.memory], Type::Control);
+    pub(super) fn barrier(&mut self, bar: Bar) {
+        let bar = self.g.add(Op::MemBar(bar), &[self.map.control, self.map.memory], Type::Control);
         self.map.control = self.g.add(Op::Proj(Out::Control), &[bar], Type::Control);
         self.map.memory = self.g.add(Op::Proj(Out::Memory), &[bar], Type::Memory(Alias::ALL));
     }
@@ -241,9 +241,9 @@ impl<'a> Parser<'a> {
             self.declared_type(&descriptor)
         } else { cell.ty() };
         let (alias, at) = (self.g.alias(Place::Static(address as usize)), self.g.integer(Kind::Long, address as i64));
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::Before); }
         let v = self.load(cell, alias, if e.is_volatile { self.map.control } else { NONE }, NONE, at, ty);
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::After { is_store: false }); }
         self.push_typed(v, kind);
         Ok(())
     }
@@ -254,13 +254,13 @@ impl<'a> Parser<'a> {
         let kind = Kind::of(BasicType::of_state(e.tos_state)).ok_or("field without a type")?;
         let value = self.pop()?;
         let (alias, at) = (self.g.alias(Place::Static(address)), self.g.integer(Kind::Long, address as i64));
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::Before); }
         self.store(static_cell(kind), alias, NONE, at, value);
         if kind == Kind::Ref {
             let (flag, one) = (self.g.integer(Kind::Long, holder.modified_oops.as_ptr() as i64), self.g.int(1));
             self.store(Cell::Byte, Alias::RAW, NONE, flag, one);
         }
-        if e.is_volatile { self.barrier(true); }
+        if e.is_volatile { self.barrier(Bar::After { is_store: true }); }
         Ok(())
     }
 
@@ -307,9 +307,9 @@ impl<'a> Parser<'a> {
         let obj = self.null_check(obj)?;
         if self.is_stopped() { return Ok(()); }
         let ty = if cell == Cell::Narrow { self.declared_type(descriptor) } else { cell.ty() };
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::Before); }
         let v = self.load(cell, alias, if e.is_volatile { self.map.control } else { NONE }, obj, offset, ty);
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::After { is_store: false }); }
         self.push_typed(v, cell.kind());
         Ok(())
     }
@@ -322,9 +322,9 @@ impl<'a> Parser<'a> {
         let obj = self.null_check(obj)?;
         if self.is_stopped() { return Ok(()); }
         if cell == Cell::Bool { let one = self.g.int(1); value = self.g.math(Op::And(Kind::Int), Kind::Int, &[value, one]); }
-        if e.is_volatile { self.barrier(false); }
+        if e.is_volatile { self.barrier(Bar::Before); }
         self.store(cell, alias, obj, offset, value);
-        if e.is_volatile { self.barrier(true); }
+        if e.is_volatile { self.barrier(Bar::After { is_store: true }); }
         Ok(())
     }
 
@@ -663,7 +663,8 @@ impl<'a> Parser<'a> {
         self.g.nodes[n.idx()].extra = Extra::Call(Box::new(data));
         let root = self.g.root;
         self.g.add_input(root, n);
-        for (i, (depth, bci)) in handlers.into_iter().enumerate() {
+        let ways = self.g.node(n).call().ways_to_handlers();
+        for (i, (depth, bci)) in handlers.into_iter().take(ways).enumerate() {
             let control = self.g.add(Op::Proj(Out::Handler(i as u32)), &[n], Type::Control);
             let memory = self.g.add(Op::Proj(Out::HandlerMemory(i as u32)), &[n], Type::Memory(Alias::ALL));
             let exception = self.g.add(Op::CaughtException, &[control], Type::OBJECT);

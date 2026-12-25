@@ -1,13 +1,11 @@
 //! Compilers and what they share.
 
-// WebAssembly has C1 without profiles only.
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 pub(crate) mod asm;
 pub(crate) mod bit_set;
 pub(crate) mod broker;
 pub(crate) mod c1;
-#[cfg(target_arch = "x86_64")]
 pub(crate) mod c2;
 pub(crate) mod ci;
 pub(crate) mod code;
@@ -16,6 +14,8 @@ pub(crate) mod method_data;
 pub(crate) mod options;
 pub(crate) mod policy;
 pub(crate) mod runtime;
+#[cfg(target_family = "wasm")]
+pub(crate) mod wasm;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
 

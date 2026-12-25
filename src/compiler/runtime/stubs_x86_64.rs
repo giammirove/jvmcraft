@@ -51,6 +51,8 @@ pub(crate) enum ArgLocation {
     Stack(usize),
 }
 
+impl ArgLocation { pub(crate) fn is_on_stack(self) -> bool { matches!(self, ArgLocation::Stack(_)) } }
+
 /// SharedRuntime::java_calling_convention: the places of the arguments, and the
 /// number of words on the stack.
 pub(crate) fn java_calling_convention(params: &[BasicType]) -> (Vec<ArgLocation>, usize) {
@@ -278,12 +280,12 @@ impl MachineState {
 
     /// Compiled code itself checks its stack.
     #[inline(always)]
-    pub(super) fn has_room(&self, _anchor: *const JavaFrameAnchor) -> bool { true }
+    pub(super) fn can_enter(&mut self, _nmethod: &Nmethod, _anchor: *const JavaFrameAnchor) -> bool { true }
 
     /// Whether code for on-stack replacement can start. Unlike in HotSpot it runs above the
     /// frame that it replaces, and that again above it once the code is deoptimized. A loop
     /// that does so many times must leave the program enough of the stack.
-    pub(super) fn has_room_for_osr(&self, _anchor: *const JavaFrameAnchor) -> bool {
+    pub(super) fn can_enter_osr(&mut self, _nmethod: &Nmethod, _anchor: *const JavaFrameAnchor) -> bool {
         let here = 0u8;
         &raw const here as usize > self.osr_limit
     }

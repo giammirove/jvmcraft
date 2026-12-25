@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A JVM in Rust: threaded interpreter, ports of HotSpot's C1 and C2 (x86-64), and a generational collector. It runs the class library of JDK 25 from class files in `runtime/java_modules-25/`. `scripts/setup-jdk.sh` makes that folder and `runtime/openjdk-25/`.
+A JVM in Rust: threaded interpreter, ports of HotSpot's C1 and C2 (x86-64 and WebAssembly), and a generational collector. It runs the class library of JDK 25 from class files in `runtime/java_modules-25/`. `scripts/setup-jdk.sh` makes that folder and `runtime/openjdk-25/`.
 
 ## Where Things Go
 
