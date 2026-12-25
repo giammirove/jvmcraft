@@ -74,6 +74,7 @@ impl<'a> ConstantPool<'a> {
                 "linkToSpecial" => link_to(Linker::Special),
                 "linkToVirtual" => link_to(Linker::Virtual),
                 "linkToInterface" => link_to(Linker::Interface),
+                "linkToNative" => site(CallTarget::Method(self.vm.link_to_native(class, &desc))),
                 _ => self.method_handle_call_site(index, signature),
             };
         }

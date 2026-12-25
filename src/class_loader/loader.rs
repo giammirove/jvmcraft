@@ -131,9 +131,14 @@ impl ClassLoader {
     /// linkTo* method if it `is_static`, for this basic signature.
     pub(crate) fn method_handle_intrinsic(&mut self, name: &str, basic_signature: &str, is_static: bool) -> Result<*const MethodInfo> {
         let holder: *const ClassFile = self.get("java/lang/invoke/MethodHandle")?;
+        Ok(self.method_handle_intrinsic_of(holder, name, basic_signature, is_static))
+    }
+
+    /// The same with MethodHandle as the `holder`, for who has it.
+    pub(crate) fn method_handle_intrinsic_of(&self, holder: *const ClassFile, name: &str, basic_signature: &str, is_static: bool) -> *const MethodInfo {
         let key = (self.intern(name), self.intern(basic_signature));
-        Ok(&**self.method_handle_intrinsics.entry(key)
-            .or_insert_with(|| Box::new(MethodInfo::method_handle_intrinsic(name, basic_signature, is_static, holder))) as *const _)
+        &**self.method_handle_intrinsics.entry(key)
+            .or_insert_with(|| Box::new(MethodInfo::method_handle_intrinsic(name, basic_signature, is_static, holder)))
     }
 
     /// Get (opening + caching on first use) the ZipArchive for a jar location.

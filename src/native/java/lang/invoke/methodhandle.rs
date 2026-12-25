@@ -530,6 +530,11 @@ impl JavaThread {
     Err(eyre!("foreign downcalls are unavailable on this platform"))
   }
 
+  #[cfg(all(jit, not(any(all(target_os = "linux", target_arch = "x86_64"), target_family = "wasm"))))]
+  pub(crate) fn link_to_native(&mut self, _: &str, _: &[u64]) -> Result<types::Slot> {
+    Err(eyre!("foreign downcalls are unavailable on this platform"))
+  }
+
   /// Live-stack overlap for the operand-stack-native linkTo* route (a literal
   /// `MethodHandle.linkTo*` call, where the MemberName was the top stack slot
   /// and is already popped). The `total_param_slots` args are STILL the live

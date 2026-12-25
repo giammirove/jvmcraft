@@ -91,6 +91,11 @@ impl JavaThread {
         // SAFETY: the holder outlives its method.
         let class = || unsafe { method.holder().as_ref() }.map_or("?", |c| c.get_name());
         let (name, descriptor) = (method.get_name(), method.get_descriptor());
+        // MethodHandles::jump_to_native_invoker
+        if method.is_link_to_native() {
+            let values: SmallVec<[u64; 16]> = args.map(|(_, value)| value.0).collect();
+            return Ok(self.link_to_native(descriptor, &values)?.0);
+        }
         if method.is_native() {
             let receiver = if method.is_static() { None } else { args.next().map(|a| a.1.as_ref()) };
             // Filled where it stays: a copy right after the writes would have to wait for them.

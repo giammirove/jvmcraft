@@ -8,13 +8,13 @@ use crate::compiler::{ci::signature::Signature, options::Options, runtime::{adap
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-/// -XX:ReservedCodeCacheSize with -XX:TieredStopAtLevel=1. The kernel provides the
-/// pages as they are used.
-const RESERVED_SIZE: usize = 48 << 20;
-/// -XX:CodeCacheSegmentSize of such a VM: what is allocated starts and ends with a segment.
+/// -XX:CodeCacheSegmentSize: what is allocated starts and ends with a segment.
 const SEGMENT_SIZE: usize = 64;
-const SEGMENTS: usize = RESERVED_SIZE / SEGMENT_SIZE;
-const MAPPING_SIZE: usize = RESERVED_SIZE + SEGMENTS * size_of::<AtomicPtr<Nmethod>>();
+
+/// ReservedCodeCacheSize. The kernel provides the pages as they are used.
+fn reserved_size() -> usize { Options::get().reserved_code_cache_size }
+fn segments() -> usize { reserved_size() / SEGMENT_SIZE }
+fn mapping_size() -> usize { reserved_size() + segments() * size_of::<AtomicPtr<Nmethod>>() }
 
 pub(crate) struct CodeCache {
     /// The code, and behind it the owner of each segment.
@@ -27,7 +27,7 @@ pub(crate) struct CodeCache {
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 /// How many bytes compiled code and stubs have, and how many they can have.
-pub(crate) fn usage() -> (usize, usize) { (USED.load(Ordering::Relaxed), RESERVED_SIZE) }
+pub(crate) fn usage() -> (usize, usize) { (USED.load(Ordering::Relaxed), reserved_size()) }
 
 #[derive(Default)]
 struct Allocated {
@@ -46,7 +46,7 @@ impl CodeCache {
     pub(crate) fn reserve() -> std::io::Result<Self> {
         // SAFETY: a new anonymous mapping.
         let base = unsafe {
-            libc::mmap(std::ptr::null_mut(), MAPPING_SIZE, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::mmap(std::ptr::null_mut(), mapping_size(), libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0)
         };
         if base == libc::MAP_FAILED { return Err(std::io::Error::last_os_error()); }
@@ -56,7 +56,7 @@ impl CodeCache {
     /// The compiled method in each segment, null for other code (CodeHeap's segment map).
     fn owners(&self) -> &[AtomicPtr<Nmethod>] {
         // SAFETY: within the mapping, which starts out as zeros, and only used here.
-        unsafe { std::slice::from_raw_parts(self.base.add(RESERVED_SIZE).cast(), SEGMENTS) }
+        unsafe { std::slice::from_raw_parts(self.base.add(reserved_size()).cast(), segments()) }
     }
 
     /// Copy position-independent code into the cache.
@@ -64,7 +64,7 @@ impl CodeCache {
 
     fn copy(&self, allocated: &mut Allocated, code: &[u8]) -> Result<*const u8, Bailout> {
         let start = allocated.bytes.next_multiple_of(SEGMENT_SIZE);
-        if start + code.len() > RESERVED_SIZE { return Err("CodeCache is full"); }
+        if start + code.len() > reserved_size() { return Err("CodeCache is full"); }
         USED.fetch_add(start + code.len() - allocated.bytes, Ordering::Relaxed);
         allocated.bytes = start + code.len();
         crate::runtime::memory_service::track_code_cache();
@@ -128,6 +128,6 @@ impl Drop for CodeCache {
         super::signals::remove(self);
         // SAFETY: the mapping made by `reserve`; the VM, and all its Java threads,
         // are gone.
-        unsafe { libc::munmap(self.base as *mut libc::c_void, MAPPING_SIZE); }
+        unsafe { libc::munmap(self.base as *mut libc::c_void, mapping_size()); }
     }
 }

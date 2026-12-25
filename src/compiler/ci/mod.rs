@@ -72,6 +72,13 @@ impl Ci {
         unsafe { &*self.loader }.find_loaded_class(name)
     }
 
+    /// What a call of MethodHandle.linkToNative calls: `class` is MethodHandle.
+    pub(crate) fn link_to_native(&self, class: &ClassFile, descriptor: &str) -> *const MethodInfo {
+        let signature = crate::native::java::lang::invoke::methodhandle::basic_type_signature(descriptor, true);
+        // SAFETY: as above.
+        unsafe { &*self.loader }.method_handle_intrinsic_of(class, "linkToNative", &signature, true)
+    }
+
     /// Whether code may use a class without initializing it first.
     pub(crate) fn is_initialized(&self, class: &ClassFile) -> bool {
         // SAFETY: as above.

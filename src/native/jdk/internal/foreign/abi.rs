@@ -213,15 +213,26 @@ impl JavaThread {
         for (i, ty) in types.iter().enumerate().rev() {
             values[i] = if ty.is_two_slots() { self.pop_stack_cat2()? } else { self.pop_stack()? }.0;
         }
-        let entry_point = *values.last().ok_or_else(|| eyre!("linkToNative without arguments"))?;
-        let stub = vm!(self, heap).get_obj_view(entry_point)?.get_field("downcallStubAddress")?.as_long() as *const DowncallStub;
-        // SAFETY: the stub stays as long as its entry point, which the caller has.
-        let value = unsafe { (*stub).call(self, &types, &values, result)? };
+        let value = self.call_native_entry_point(&types, &values, result)?;
         match result {
             Type::Void => {}
             ty if ty.is_two_slots() => self.push_stack_cat2(value)?,
             _ => self.push_stack(value)?,
         }
         Ok(None)
+    }
+
+    /// The same with the arguments in `values`, the NativeEntryPoint last.
+    #[cfg(jit)]
+    pub(crate) fn link_to_native(&mut self, descriptor: &str, values: &[u64]) -> Result<Slot> {
+        let (types, result) = types_of(descriptor);
+        self.call_native_entry_point(&types, values, result)
+    }
+
+    fn call_native_entry_point(&mut self, types: &[Type], values: &[u64], result: Type) -> Result<Slot> {
+        let entry_point = *values.last().ok_or_else(|| eyre!("linkToNative without arguments"))?;
+        let stub = vm!(self, heap).get_obj_view(entry_point)?.get_field("downcallStubAddress")?.as_long() as *const DowncallStub;
+        // SAFETY: the stub stays as long as its entry point, which the caller has.
+        unsafe { (*stub).call(self, types, values, result) }
     }
 }

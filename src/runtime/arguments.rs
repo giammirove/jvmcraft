@@ -172,6 +172,8 @@ flags! {
   Tier3BackEdgeThreshold: u32 = 60000;
   /// How many calls and jumps back make a method hot, relative to the usual; 0: as -Xint.
   CompileThresholdScaling: f64 = 1.0, 0.0..=1.7976931348623157e308;
+  /// The memory for compiled code: 240 MB with both compilers, else 48 MB.
+  ReservedCodeCacheSize: Option<usize> = None;
   Inline: bool = true;
   UseC1Optimizations: bool = true;
   /// Of the commands there are `exclude` and `compileonly`.
@@ -502,6 +504,22 @@ impl Arguments {
     Ok(())
   }
 
+  /// -XX:ReservedCodeCacheSize, with the checks of CompilerConfig::check_args_consistency
+  fn set_code_cache_size(&mut self, size: &str, flag: &str) -> Result<(), Refusal> {
+    const INITIAL_SIZE: usize = 2496 << 10;
+    const LIMIT: usize = 2 << 30;
+    let size = parse_memory_size(size).filter(|&n| n > 0)
+      .ok_or_else(|| Refusal::invalid(format!("Invalid maximum code cache size: -XX:{flag}.")))?;
+    if size < INITIAL_SIZE {
+      return Err(Refusal::invalid(format!("Invalid ReservedCodeCacheSize: {}K. Must be at least InitialCodeCacheSize={}K.", size >> 10, INITIAL_SIZE >> 10)));
+    }
+    if size > LIMIT {
+      return Err(Refusal::invalid(format!("Invalid ReservedCodeCacheSize={}M. Must be at most {}M.", size >> 20, LIMIT >> 20)));
+    }
+    self.flags.ReservedCodeCacheSize = Some(size);
+    Ok(())
+  }
+
   /// Arguments::process_argument
   fn set_flag(&mut self, text: &str) -> Result<(), Refusal> {
     let sign = text.chars().next().filter(|c| matches!(c, '+' | '-'));
@@ -521,6 +539,7 @@ impl Arguments {
         let size = parse_memory_size(size).ok_or_else(|| Refusal::invalid(format!("Invalid maximum heap size: -XX:{argument}")))?;
         self.set_max_heap(size)
       }
+      (false, None, Some(size)) if name == "ReservedCodeCacheSize" => self.set_code_cache_size(size, text),
       (false, None, Some(value)) => {
         self.flags.set(name, value).map_err(improper)?;
         self.check_methods(name, value)

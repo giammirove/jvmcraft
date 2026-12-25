@@ -518,6 +518,10 @@ impl MethodInfo {
   /// Is it such a method for MethodHandle.invokeBasic?
   pub(crate) fn is_invoke_basic(&self) -> bool { self.has_polymorphic_signature && self.is_native() && self.get_name() == "invokeBasic" }
 
+  /// And for MethodHandle.linkToNative?
+  #[cfg(jit)]
+  pub(crate) fn is_link_to_native(&self) -> bool { self.has_polymorphic_signature && self.is_native() && self.get_name() == "linkToNative" }
+
   fn generated(name: &str, descriptor: &str, access_flags: ju2, attributes: Attributes) -> Self {
     let receiver = if access_flags & 0x0008 == 0 { 1 } else { 0 };
     MethodInfo {

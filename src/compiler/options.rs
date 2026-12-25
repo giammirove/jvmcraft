@@ -14,6 +14,8 @@ pub(crate) struct Options {
     pub(crate) threshold_scaling: f64,
     pub(crate) stop_at_level: CompLevel,
     pub(crate) tiered: bool,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) reserved_code_cache_size: usize,
     pub(crate) inline: bool,
     pub(crate) optimize: bool,
     /// The interval, if they are to.
@@ -66,6 +68,10 @@ impl Options {
                     _ => CompLevel::FullOptimization,
                 },
                 tiered: flags.TieredCompilation,
+                // CompilerConfig::set_compilation_policy_flags: tiered compiles a lot more.
+                reserved_code_cache_size: flags.ReservedCodeCacheSize
+                    .unwrap_or(if flags.TieredCompilation && flags.TieredStopAtLevel == 4 { 240 << 20 } else { 48 << 20 })
+                    .next_multiple_of(4096),
                 inline: flags.Inline,
                 optimize: flags.UseC1Optimizations,
                 deoptimize_a_lot: flags.DeoptimizeALot.then_some(flags.DeoptimizeALotInterval.max(1)),
