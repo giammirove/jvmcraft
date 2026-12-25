@@ -6,7 +6,7 @@ use super::nmethod::{CompiledCode, Nmethod};
 use crate::class_loader::methods::MethodInfo;
 use crate::compiler::{ci::signature::Signature, options::Options, runtime::{adapters::AdapterLibrary, call_linking::CallStubs}, Bailout, CompLevel};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 /// -XX:ReservedCodeCacheSize with -XX:TieredStopAtLevel=1. The kernel provides the
 /// pages as they are used.
@@ -22,6 +22,12 @@ pub(crate) struct CodeCache {
     allocated: Mutex<Allocated>,
     pub(crate) call_stubs: Mutex<CallStubs>,
 }
+
+/// By all VMs of the process.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many bytes compiled code and stubs have, and how many they can have.
+pub(crate) fn usage() -> (usize, usize) { (USED.load(Ordering::Relaxed), RESERVED_SIZE) }
 
 #[derive(Default)]
 struct Allocated {
@@ -59,7 +65,9 @@ impl CodeCache {
     fn copy(&self, allocated: &mut Allocated, code: &[u8]) -> Result<*const u8, Bailout> {
         let start = allocated.bytes.next_multiple_of(SEGMENT_SIZE);
         if start + code.len() > RESERVED_SIZE { return Err("CodeCache is full"); }
+        USED.fetch_add(start + code.len() - allocated.bytes, Ordering::Relaxed);
         allocated.bytes = start + code.len();
+        crate::runtime::memory_service::track_code_cache();
         // SAFETY: within the mapping (checked above) and not given out yet.
         unsafe {
             let entry = self.base.add(start);

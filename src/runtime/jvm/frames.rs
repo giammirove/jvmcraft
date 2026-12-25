@@ -966,7 +966,7 @@ impl JavaThread {
         };
         self.frames.last_mut().unwrap().sync_obj_ref = mon_ref;
         if let Some(monitor) = self.monitor_try_enter(mon_ref) {
-            self.monitor_enter_blocked(&monitor);
+            self.monitor_enter_blocked(&monitor, mon_ref);
         }
     }
 

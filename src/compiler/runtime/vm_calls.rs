@@ -179,7 +179,7 @@ impl VmCall {
             VmCall::Throw if x == 0 => thread.throw("java/lang/NullPointerException", None),
             VmCall::Throw => { thread.pending_exception = Some(x); 0 }
             VmCall::MonitorEnter => {
-                if let Some(monitor) = thread.monitor_try_enter(x) { thread.monitor_enter_blocked(&monitor); }
+                if let Some(monitor) = thread.monitor_try_enter(x) { thread.monitor_enter_blocked(&monitor, x); }
                 0
             }
             VmCall::MonitorExit if thread.monitor_exit(x) => 0,

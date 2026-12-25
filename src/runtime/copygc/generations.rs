@@ -215,7 +215,7 @@ impl ContiguousSpace {
         self.top = self.bottom;
     }
 
-    /// Walk the objects. Only for spaces without TLABs (survivors, old).
+    /// Walk the objects. In eden all TLABs must have been retired.
     pub fn for_each_object(&self, mut f: impl FnMut(usize)) {
         let mut p = self.bottom;
         while p < self.top {
@@ -454,8 +454,7 @@ impl GenHeap {
         p as *mut Oop
     }
 
-    /// Reserve a TLAB of `n` slots in eden. Its memory is not cleared, and eden
-    /// is never walked, so the unused tail needs no filler.
+    /// Reserve a TLAB of `n` slots in eden. Its memory is not cleared.
     pub fn reserve_slab(&mut self, _token: &AllocToken<'_>, n: usize) -> *mut Slot {
         let p = self.eden.allocate(n * SLOT);
         self.note_growth();
@@ -475,6 +474,11 @@ impl GenHeap {
             [survivor(self.new_size), self.from.used(), self.survivor_capacity.max(self.from.used()), survivor(self.max_new_size)],
             [self.old_size, self.old.space.used(), self.old.capacity.max(self.old.space.used()), self.max_old_size],
         ]
+    }
+
+    /// SerialHeap::object_iterate: also the dead ones. The world is stopped, and all TLABs are retired.
+    pub(crate) fn object_iterate(&self, mut f: impl FnMut(usize)) {
+        for space in [&self.eden, &self.from, &self.old.space] { space.for_each_object(&mut f); }
     }
 
     /// SerialHeap::capacity: eden, one survivor space and the old generation.

@@ -59,7 +59,7 @@ mod tests {
         let mut jvm = in_frame(JVM::mock_no_threads("tests/classes/", vec![], true));
         let weak = jvm.call_and_resolve_method("TestReferences", "weakTo", "(Ljava/lang/ref/ReferenceQueue;)Ljava/lang/ref/WeakReference;", &[Slot::NULL]).unwrap();
         let weak = jvm.gc_root(weak.as_ref());
-        jvm.do_gc_stw(Collection::Full);
+        jvm.do_gc_stw(Collection::Full, crate::runtime::gc::Cause::SystemGc);
         let field = |jvm: &mut JVM, object, name: &str| vm!(jvm, heap).get_obj_view(object).unwrap().get_field(name).unwrap().as_ref();
         assert_eq!(field(&mut jvm, weak.get(), "referent"), 0);
         // Those of the class library can be there too.

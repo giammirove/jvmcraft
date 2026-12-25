@@ -202,7 +202,7 @@ impl JavaThread {
         let is_locked = vm!(self, heap).get_obj_view(loader.get())?.get_field("parallelLockMap")?.is_null();
         if is_locked {
             let monitor = self.inflate(loader.get());
-            if !monitor.try_enter() { self.monitor_enter_blocked(&monitor); }
+            if !monitor.try_enter() { self.monitor_enter_blocked(&monitor, loader.get()); }
         }
         let found = match dictionary.find(name) {
             Some(known) => Ok(Some(known)),

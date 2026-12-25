@@ -34,6 +34,11 @@ pub(crate) fn reserve_code() -> Result<usize, Bailout> {
     if number < MAX_METHODS { Ok(number * MAX_CALLS) } else { Err("CodeCache is full") }
 }
 
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many bytes compiled code has, and how many it can have, which the browser decides (-1).
+pub(crate) fn usage() -> (usize, usize) { (USED.load(Ordering::Relaxed), usize::MAX) }
+
 impl CodeCache {
     pub(crate) fn reserve() -> std::io::Result<Self> {
         Ok(CodeCache { nmethods: (0..MAX_METHODS).map(|_| AtomicPtr::default()).collect(), owned: Mutex::default() })
@@ -63,7 +68,9 @@ impl CodeCache {
         });
         let address: *mut Nmethod = &mut *nmethod;
         self.nmethods[nmethod.number()].store(address, Ordering::Release);
+        USED.fetch_add(nmethod.size, Ordering::Relaxed);
         self.owned.lock().push(nmethod);
+        crate::runtime::memory_service::track_code_cache();
         Ok(address)
     }
 

@@ -17,8 +17,8 @@ pub(crate) enum VFrame<'a> {
     #[cfg(jit)]
     /// `depth`: how many methods are inlined in this one, down to the call.
     Compiled { method: &'a MethodInfo, bci: usize, frame: CompiledFrame<'a>, depth: usize },
-    /// A native method: class, name and descriptor.
-    Native([&'a str; 3]),
+    /// A native method: class, name and descriptor. `lock`: what a synchronized one has locked, or 0.
+    Native { method: [&'a str; 3], lock: crate::utils::ju4 },
 }
 
 impl<'a> VFrame<'a> {
@@ -29,7 +29,7 @@ impl<'a> VFrame<'a> {
             VFrame::Interpreted(f) => unsafe { f.method_ptr().as_ref() },
             #[cfg(jit)]
             VFrame::Compiled { method, .. } => Some(method),
-            VFrame::Native(_) => None,
+            VFrame::Native { .. } => None,
         }
     }
     pub(crate) fn class_name(&self) -> &'a str {
@@ -38,7 +38,7 @@ impl<'a> VFrame<'a> {
             // SAFETY: the holder outlives its method.
             #[cfg(jit)]
             VFrame::Compiled { method, .. } => unsafe { (*method.holder()).get_name() },
-            VFrame::Native([class, ..]) => class,
+            VFrame::Native { method: [class, ..], .. } => class,
         }
     }
     pub(crate) fn method_name(&self) -> &'a str {
@@ -46,7 +46,7 @@ impl<'a> VFrame<'a> {
             VFrame::Interpreted(f) => f.get_method_name(),
             #[cfg(jit)]
             VFrame::Compiled { method, .. } => method.get_name(),
-            VFrame::Native([_, name, _]) => name,
+            VFrame::Native { method: [_, name, _], .. } => name,
         }
     }
     pub(crate) fn descriptor(&self) -> &'a str {
@@ -54,7 +54,7 @@ impl<'a> VFrame<'a> {
             VFrame::Interpreted(f) => f.get_method_type(),
             #[cfg(jit)]
             VFrame::Compiled { method, .. } => method.get_descriptor(),
-            VFrame::Native([.., desc]) => desc,
+            VFrame::Native { method: [.., desc], .. } => desc,
         }
     }
     pub(crate) fn bci(&self) -> usize {
@@ -62,10 +62,10 @@ impl<'a> VFrame<'a> {
             VFrame::Interpreted(f) => f.pc,
             #[cfg(jit)]
             VFrame::Compiled { bci, .. } => bci,
-            VFrame::Native(_) => 0,
+            VFrame::Native { .. } => 0,
         }
     }
-    pub(crate) fn is_native(&self) -> bool { matches!(self, VFrame::Native(_)) }
+    pub(crate) fn is_native(&self) -> bool { matches!(self, VFrame::Native { .. }) }
 }
 
 /// `Class.method(descriptor):bci`
@@ -106,8 +106,8 @@ impl<'a> Iterator for VframeStream<'a> {
         // SAFETY: a NativeFrame outlives the native call it describes.
         if let Some(native) = unsafe { self.native.as_ref() }.filter(|n| n.depth >= self.remaining) {
             self.native = native.prev;
-            // SAFETY: a LinkedNative and its strings live as long as the VM.
-            return Some(VFrame::Native(unsafe { (*native.linked).method.map(|s| &*s) }));
+            // SAFETY: a LinkedNative and its strings live as long as the VM, and the lock as long as the frame.
+            return Some(unsafe { VFrame::Native { method: (*native.linked).method.map(|s| &*s), lock: native.lock.as_ref().map_or(0, |lock| lock.get()) } });
         }
         self.remaining = self.remaining.checked_sub(1)?;
         Some(VFrame::Interpreted(&self.thread.frames[self.remaining]))

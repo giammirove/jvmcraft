@@ -235,6 +235,8 @@ pub struct LinkedNative {
     pub method: [*const str; 3],
     /// What a call through JNI needs, once there was one.
     pub(crate) jni: std::sync::OnceLock<JniSignature>,
+    /// ACC_SYNCHRONIZED, once there was a call.
+    pub(crate) is_synchronized: std::sync::OnceLock<bool>,
 }
 
 /// The types of a function for JNI, and the class that it gets if it is static.
@@ -256,6 +258,8 @@ pub(crate) struct NativeFrame {
     pub(crate) linked: *const LinkedNative,
     /// Number of Java frames below this call.
     pub(crate) depth: usize,
+    /// What a synchronized one has locked. Null for others.
+    pub(crate) lock: *const crate::runtime::jvm::GcRoot,
     pub(crate) prev: *const NativeFrame,
 }
 
@@ -266,6 +270,7 @@ impl LinkedNative {
             sig: NativeSignature::parse(descriptor),
             method: [class_name, name, descriptor].map(crate::runtime::frame::pool_str),
             jni: Default::default(),
+            is_synchronized: Default::default(),
         }
     }
 }
@@ -449,9 +454,10 @@ impl JavaThread {
     /// `("java/lang/Runtime", "availableProcessors", "()I")`
     #[allow(unused_variables, unreachable_code)]
     pub(crate) fn nat_runtime_available_processors(&mut self, _args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, descriptor: &str) -> Result<Slot> {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        #[cfg(target_os = "linux")]
+        let cpus = crate::runtime::os_container::active_processor_count();
+        #[cfg(not(target_os = "linux"))]
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Slot::int(cpus as i32))
     }
 
@@ -461,9 +467,9 @@ impl JavaThread {
         // 1:1 JVM_MaxMemory: report the real -Xmx.
         // Programs SIZE THEMSELVES off this — e.g. the JUC
         // Runtime.maxMemory = the max heap (-Xmx or HotSpot's ergonomic
-        // MaxHeapSize). BasicCancelTest schedules maxMemory()/32 tasks, so a
+        // MaxHeapSize) without a survivor space. BasicCancelTest schedules maxMemory()/32 tasks, so a
         // made-up value makes it misbehave.
-        Ok(Slot::long(crate::runtime::gc::gc_threshold() as i64))
+        Ok(Slot::long(vm_mut!(self, heap).max_capacity() as i64))
     }
 
     /// `("java/lang/Runtime", "totalMemory", "()J")`
@@ -1307,6 +1313,20 @@ impl JavaThread {
         Ok(Slot::obj_ref(clazz_ref))
     }
 
+    /// `("jdk/internal/misc/Unsafe", "getLoadAverage0", "([DI)I")`
+    pub(crate) fn nat_unsafe_get_load_average0(&mut self, args: &NativeArgs, _: &str, _: &str, _: &str) -> Result<Slot> {
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut averages = [0f64; 3];
+        // SAFETY: room for three.
+        #[cfg(not(target_family = "wasm"))]
+        let count = unsafe { libc::getloadavg(averages.as_mut_ptr(), args.params[1].as_int().min(3)) };
+        #[cfg(target_family = "wasm")]
+        let count = -1;
+        let array = vm!(self, heap).get_array_view(args.params[0].as_ref())?;
+        for (i, &average) in averages.iter().enumerate().take(count.max(0) as usize) { array.set(i, Slot::double(average))?; }
+        Ok(Slot::int(count))
+    }
+
     /// `("jdk/internal/misc/Unsafe", "allocateMemory0", "(J)J")`
     #[allow(unused_variables, unreachable_code)]
     pub(crate) fn nat_unsafe_allocate_memory0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, descriptor: &str) -> Result<Slot> {
@@ -1519,9 +1539,12 @@ impl JavaThread {
         use crate::native::native_dispatcher::java_thread_status as jts;
         let status = if time == 0 && !is_absolute { jts::PARKED } else { jts::PARKED_TIMED };
         self.set_thread_status(status);
+        use crate::runtime::thread_statistics::WaitKind;
+        self.statistics.begin(WaitKind::Park, 0);
         self.transition_to_native(true);
         self.sync.parker.park(is_absolute, time);
         self.transition_from_native();
+        self.statistics.end(WaitKind::Park);
         self.unwind_if_shut_down();
         self.set_thread_status(jts::RUNNABLE);
         if self.sync.is_shutdown() {

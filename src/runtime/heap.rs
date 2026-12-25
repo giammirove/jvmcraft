@@ -100,6 +100,7 @@ pub struct Heap {
     /// Populated once via init_prim_array_klasses; alloc_array_primitive indexes
     /// this table instead of resolving through the ClassLoader on every alloc.
     prim_array_klasses: [types::KlassPtr; 8],
+    object_klass: types::KlassPtr,
     /// Klass of Object[]; null until first used.
     object_array_klass: types::KlassPtr,
     /// Raw pointer to the ClassLoader (lives in SharedJVM, stable for process
@@ -228,6 +229,21 @@ impl Heap {
         oop_ptr as ju4
     }
 
+    /// CollectedHeap::fill_with_object: makes the unused memory from `start` to `end` a dead int[], or an Object
+    /// if it is too small for an array's header.
+    pub(crate) fn fill_with_object(&self, start: *mut types::Slot, end: *mut types::Slot) {
+        if start == end { return; }
+        let (klass, elem) = self.array_klass_and_elem("int");
+        let bytes = end as usize - start as usize;
+        let is_array = bytes >= elem.array_slots(0) * size_of::<types::Slot>();
+        let oop = start as *mut types::Oop;
+        // SAFETY: unused memory of the caller's, which has room for the header.
+        unsafe {
+            types::Oop::init_header(oop, if is_array { klass } else { self.object_klass });
+            if is_array { (*oop).len = ((bytes - elem.base_offset()) / size_of::<i32>()) as u32; }
+        }
+    }
+
     /// The array klass for `element_classname` and its element type.
     fn array_klass_and_elem(&self, element_classname: &str) -> (types::KlassPtr, types::ElemType) {
         let klass = self.resolve_array_klass(element_classname);
@@ -331,6 +347,7 @@ impl Heap {
             has_compiler: false,
             oop_storage,
             prim_array_klasses: [types::KlassPtr::null(); 8],
+            object_klass: types::KlassPtr::null(),
             object_array_klass: types::KlassPtr::null(),
             loader_ptr: std::ptr::null_mut(),
         }
@@ -374,6 +391,9 @@ impl Heap {
 
     /// Initial size, used, committed and maximum of eden, a survivor space and the old generation.
     pub(crate) fn pool_usage(&mut self) -> [[usize; 4]; 3] { self.with_alloc_lock(|heap, _| heap.field_arena.pool_usage()) }
+
+    /// SerialHeap::max_capacity: one survivor space is always empty.
+    pub(crate) fn max_capacity(&mut self) -> usize { self.pool_usage().iter().map(|[.., max]| max).sum() }
 
     pub(crate) fn memory_usage(&mut self) -> (usize, usize) {
         self.with_alloc_lock(|heap, _| {
@@ -472,7 +492,7 @@ impl Heap {
     /// are references (frame::oops_interpreted_do).
     ///
     /// MUST run with the world stopped.
-    pub fn collect(&mut self, what: super::gc::Collection, thread_roots: &mut Vec<*mut ju4>,
+    pub(crate) fn collect(&mut self, what: super::gc::Collection, cause: super::gc::Cause, thread_roots: &mut Vec<*mut ju4>,
                    oop_keys: &[ju4],
                    conservative: &[*mut ju4],
                    missed_out: &mut Vec<(*mut ju4, ju4, ju4)>) -> Vec<(ju4, Option<ju4>)> {
@@ -509,6 +529,7 @@ impl Heap {
 
         let heap = &mut self.field_arena;
         heap.set_max(self.gc.max);
+        super::memory_service::collection_begins(full as usize, heap.pool_usage());
         heap.prologue();
         if self.gc.verify_before { heap.verify_remembered_set(); }
         let used = heap.used_ranges();
@@ -586,6 +607,7 @@ impl Heap {
             self.gc.used_at_last_gc = heap.used_bytes();
         }
         if clears_soft_references { self.gc.clear_count += 1; }
+        super::memory_service::collection_ends(full as usize, cause.name(), heap.pool_usage());
         if self.gc.verify_after { heap.verify_heap(valid_klass); }
         if self.gc.trace {
             eprintln!("[COPYGC] #{} {} live={}KB {} roots={} ({:.2}ms) {:.2}ms",
@@ -690,6 +712,8 @@ impl Heap {
                 .unwrap_or_else(|e| panic!("init_prim_array_klasses: failed to load {}: {}", desc, e));
             self.prim_array_klasses[i] = types::KlassPtr::from_ref(klass);
         }
+        let object = loader.get("java/lang/Object").unwrap_or_else(|e| panic!("java/lang/Object: {e}"));
+        self.object_klass = types::KlassPtr::from_ref(object);
     }
 
     /// Allocate a string

@@ -11,6 +11,7 @@ use super::jni_handles::{resolve, JObject};
 use super::jvm::{vm, vm_direct, vm_mut, JavaThread, RegisteredThread};
 use super::oopstorage::StorageId;
 use super::sync::{ThreadSync, VmState};
+use super::thread_statistics::OsThread;
 use super::types::Slot;
 use crate::native::native_dispatcher::java_thread_status;
 use crate::utils::ju4;
@@ -47,6 +48,7 @@ impl JavaThread {
             loading_supers: Vec::new(),
             jni_handles: Default::default(),
             lock_stack: super::sync::LockStack::new(),
+            statistics: Default::default(),
             heap_access: std::cell::Cell::new(None),
         }
     }
@@ -65,6 +67,8 @@ impl JavaThread {
         // The rest of the buffer must be filled while no collection can run: afterwards one
         // could do it at the same time.
         self.retire_tlab_tail();
+        super::thread_statistics::EXITED_ALLOCATED_BYTES.fetch_add(self.statistics.allocated_bytes, std::sync::atomic::Ordering::Relaxed);
+        vm_direct!(self, thread_registry).thread_exiting(self.vm_id);
         // ensure_join. The object is only safe to touch in Java, but a wait for its monitor is
         // not.
         let monitor = (self.thread_obj.as_ref() != 0).then(|| {
@@ -80,7 +84,7 @@ impl JavaThread {
             let _ = monitor.exit();
         }
         // Threads::remove, before the memory of the thread is freed.
-        vm_direct!(self, thread_registry).unregister(self.vm_id);
+        vm_direct!(self, thread_registry).unregister(&self.vm.world.lock_threads(), self.vm_id);
     }
 
     /// To the thread's UncaughtExceptionHandler, which prints it if the program has no other.
@@ -150,11 +154,11 @@ impl RegisteredThread {
     /// A thread for the java.lang.Thread `thread_obj`, on the list of threads. It has to change
     /// to Java before it does anything there: until then a collection doesn't wait for it, but
     /// sees what it has.
-    pub(crate) fn register(vm: &Arc<VmState>, thread_obj: ju4, stack_size: usize) -> RegisteredThread {
+    pub(crate) fn register(vm: &Arc<VmState>, thread_obj: ju4, stack_size: usize, is_daemon: bool) -> RegisteredThread {
         let mut thread = RegisteredThread::new(JavaThread::new(vm, stack_size));
         thread.thread_obj = Slot::obj_ref(thread_obj);
         thread.sync.set_state(super::sync::thread_state::BLOCKED);
-        vm.thread_registry.register(thread.vm_id, thread_obj, thread.sync.clone());
+        vm.thread_registry.register(&vm.world.lock_threads(), thread.vm_id, thread_obj, thread.sync.clone(), is_daemon);
         vm.thread_registry.set_self_ptr(thread.vm_id, thread.addr());
         thread
     }
@@ -179,9 +183,28 @@ impl RegisteredThread {
         is_set.is_ok().then_some(thread)
     }
 
+    /// Start a thread of the VM that runs `run`, in native code, and wait until it is on the list of threads.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn start_system(starter: &mut JavaThread, name: &'static str, run: impl FnOnce(&mut JavaThread) + Send + 'static) -> std::io::Result<()> {
+        let vm = starter.vm.clone();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let is_started = started.clone();
+        std::thread::Builder::new().name(name.into()).stack_size(super::native_stack::native_size(0)).spawn(move || {
+            let thread = RegisteredThread::attach_system(&vm, name);
+            is_started.wait();
+            if let Some(mut thread) = thread { run(&mut thread); }
+        })?;
+        // The new thread can need a collection, which waits for all that are in Java.
+        starter.transition_to_native(true);
+        started.wait();
+        starter.transition_from_native();
+        Ok(())
+    }
+
     /// `group`: null for the main one.
     fn attach(vm: &Arc<VmState>, name: Option<&str>, group: impl FnOnce(&JavaThread) -> Result<ju4>, is_daemon: bool) -> Option<RegisteredThread> {
-        let mut thread = RegisteredThread::register(vm, 0, 0);
+        let mut thread = RegisteredThread::register(vm, 0, 0, is_daemon);
+        thread.statistics.os_thread = Some(OsThread::current());
         if !is_daemon { vm.thread_registry.add_attached(); }
         thread.transition_from_native();
         let result = group(&thread).and_then(|group| thread.allocate_thread_obj(name, group, is_daemon));

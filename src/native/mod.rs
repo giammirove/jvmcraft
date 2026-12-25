@@ -1,3 +1,4 @@
+mod com;
 pub mod java;
 pub mod jdk;
 pub mod native_args;

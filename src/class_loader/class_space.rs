@@ -16,14 +16,14 @@ const HIGHEST: usize = u32::MAX as usize;
 const STEP: usize = 1 << 28;
 
 /// All VMs of the process have one.
-struct ClassSpace { top: usize, end: usize, free: Vec<usize> }
+struct ClassSpace { used: usize, top: usize, end: usize, free: Vec<usize> }
 
 impl ClassSpace {
     fn reserve() -> Self {
         // As in HotSpot, first where machine code has it as an immediate of 31 bits.
         for base in (LOWEST..HIGHEST - SIZE).step_by(STEP) {
             let Some(at) = os_memory::reserve(base, SIZE, Access::ReadWrite) else { continue };
-            if at <= HIGHEST - SIZE { return ClassSpace { top: at, end: at + SIZE, free: vec![] }; }
+            if at <= HIGHEST - SIZE { return ClassSpace { used: 0, top: at, end: at + SIZE, free: vec![] }; }
             // SAFETY: just reserved.
             unsafe { os_memory::release(at, SIZE); }
         }
@@ -31,10 +31,14 @@ impl ClassSpace {
     }
 
     fn allocate(&mut self, layout: Layout) -> Option<usize> {
-        if let Some(at) = self.free.pop() { return Some(at); }
+        if let Some(at) = self.free.pop() {
+            self.used += layout.size();
+            return Some(at);
+        }
         let at = self.top.next_multiple_of(layout.align());
         if at + layout.size() > self.end { return None; }
         self.top = at + layout.size();
+        self.used += layout.size();
         Some(at)
     }
 }
@@ -43,6 +47,9 @@ fn class_space() -> &'static Mutex<ClassSpace> {
     static SPACE: OnceLock<Mutex<ClassSpace>> = OnceLock::new();
     SPACE.get_or_init(|| Mutex::new(ClassSpace::reserve()))
 }
+
+/// How many bytes classes have, and how many they can have.
+pub(crate) fn usage() -> (usize, usize) { (class_space().lock().unwrap().used, SIZE) }
 
 /// Metaspace::global_initialize
 pub(crate) fn initialize() { class_space(); }
@@ -56,6 +63,7 @@ impl ClassBox {
             .ok_or_else(|| eyre!("java.lang.OutOfMemoryError: Compressed class space"))? as *mut ClassFile;
         // SAFETY: room for one, which nobody else has.
         unsafe { at.write(class); }
+        crate::runtime::memory_service::track_metaspace();
         Ok(ClassBox(at))
     }
 }
@@ -79,7 +87,9 @@ impl Drop for ClassBox {
     fn drop(&mut self) {
         // SAFETY: the owner is gone. All that is in the space has the same size.
         unsafe { self.0.drop_in_place(); }
-        class_space().lock().unwrap().free.push(self.0 as usize);
+        let mut space = class_space().lock().unwrap();
+        space.free.push(self.0 as usize);
+        space.used -= size_of::<ClassFile>();
     }
 }
 

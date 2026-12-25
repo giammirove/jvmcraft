@@ -179,10 +179,15 @@ pub(crate) struct Nmethod {
     pub(super) _objects: Vec<ObjectConstant>,
 }
 
+/// NMethodState_lock: for what a method has as its code and as its entry, which must fit together. Otherwise
+/// code that is invalidated as soon as it can be entered could become the entry afterwards.
+pub(crate) static NMETHOD_STATE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 impl Nmethod {
     pub(crate) fn is_entrant(&self) -> bool { !self.not_entrant.load(Ordering::Acquire) }
     /// nmethod::make_not_entrant: nothing calls it any more. Frames that it has go on.
     pub(crate) fn make_not_entrant(&self) {
+        let _lock = NMETHOD_STATE_LOCK.lock();
         if self.not_entrant.swap(true, Ordering::AcqRel) { return; }
         // SAFETY: a method outlives its code.
         unsafe { &*self.method }.compilation.code_was_invalidated(self);

@@ -14,7 +14,7 @@ use color_eyre::eyre::{eyre, Result};
 use log::debug;
 
 use super::class_space::ClassBox;
-use super::dictionary::{namesake, Dictionary};
+use super::dictionary::{namesake, symbolic_name, Dictionary};
 use super::{
     class_file::{ClassFile, MethodHandleResolved},
     fields::FieldInfo,
@@ -34,6 +34,9 @@ const ACC_ABSTRACT: i32 = 0x0400;
 /// Modifiers of primitive/void mirrors and of primitive-element arrays
 /// (HotSpot create_basic_type_mirror / TypeArrayKlass): PUBLIC | FINAL | ABSTRACT.
 pub const BASIC_TYPE_MIRROR_MODIFIERS: i32 = ACC_PUBLIC | ACC_FINAL | ACC_ABSTRACT;
+
+/// ClassLoadingService::set_verbose
+pub(crate) static LOGS_LOADED_CLASSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Class, name, descriptor.
 type MethodName = (Arc<str>, Arc<str>, Arc<str>);
@@ -208,6 +211,10 @@ impl ClassLoader {
         classname: &str,
         class_file: ClassBox,
     ) -> Result<()> {
+        if LOGS_LOADED_CLASSES.load(std::sync::atomic::Ordering::Relaxed) && !class_file.is_array_klass {
+            let seconds = crate::runtime::time::elapsed_millis() as f64 / 1000.0;
+            println!("[{seconds:.3}s][info][class,load] {}", symbolic_name(classname).replace('/', "."));
+        }
         let id = self.publish(classname.to_string(), class_file);
         let _ = self.build_vtable(classname);
         if self.event_subclass_needs_transform(classname) {
@@ -223,6 +230,9 @@ impl ClassLoader {
 
     /// Collect all ClassFile heap addresses (for GC's Metaspace::contains equivalent).
     pub fn class_count(&self) -> usize { self.classes.read().unwrap().len() }
+
+    /// ClassLoadingService::loaded_class_count: without arrays
+    pub(crate) fn instance_class_count(&self) -> usize { self.classes.read().unwrap().iter().filter(|class| !class.is_array_klass).count() }
 
     pub fn collect_klass_addrs(&self) -> fxhash::FxHashSet<usize> {
         self.classes.read().unwrap().iter().map(|b| &**b as *const ClassFile as usize).collect()

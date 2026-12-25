@@ -134,7 +134,7 @@ macro_rules! flags {
         match name { $(stringify!($name) => Some(<$type as Value>::IS_BOOL),)* _ => None }
       }
 
-      const NAMES: &[&str] = &[$(stringify!($name),)*];
+      pub(crate) const NAMES: &[&str] = &[$(stringify!($name),)*];
 
       /// JVMFlag::find_flag
       pub(crate) fn get(&self, name: &str) -> Option<FlagValue> {
@@ -234,6 +234,8 @@ flags! {
 
   /// The only collector there is; it works as Serial does.
   UseSerialGC: bool = true;
+  /// The limits of the container are those of the computer. Only on Linux.
+  UseContainerSupport: bool = true;
   /// Virtual threads that give their carrier back: there are none, so each has a thread of its own.
   VMContinuations: bool = false;
   /// The natives of jdk.test.whitebox.WhiteBox, for tests of the VM.

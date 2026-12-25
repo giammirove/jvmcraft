@@ -70,7 +70,7 @@ impl JavaThread {
         let vframes = unsafe { &*(self as *const Self) }.vframes();
         for vframe in vframes {
             if total == MAX_STACK_TRACE_DEPTH { break; }
-            if !past_fill && matches!(vframe, VFrame::Native([_, "fillInStackTrace", _])) { continue; }
+            if !past_fill && matches!(vframe, VFrame::Native { method: [_, "fillInStackTrace", _], .. }) { continue; }
             let (method, bci) = self.method_and_bci(&vframe);
             if method.is_null() { continue; }
             // SAFETY: MethodInfos are Box-pinned for the VM's lifetime.
@@ -106,7 +106,7 @@ impl JavaThread {
     /// The method may be null. The bytecode is the call or throw in progress.
     pub(crate) fn method_and_bci(&mut self, frame: &VFrame) -> (*const MethodInfo, usize) {
         match *frame {
-            VFrame::Native([class, name, desc]) => (vm!(self, class_loader).resolve_method_ptr(class, name, desc, true).unwrap_or(std::ptr::null()), 0),
+            VFrame::Native { method: [class, name, desc], .. } => (vm!(self, class_loader).resolve_method_ptr(class, name, desc, true).unwrap_or(std::ptr::null()), 0),
             // pc is past its opcode, but not past the instruction.
             VFrame::Interpreted(f) => (f.method_ptr(), f.pc.saturating_sub(1)),
             #[cfg(jit)]
@@ -261,7 +261,7 @@ impl JavaThread {
     }
 
     /// The methods that this thread runs, which waits meanwhile.
-    fn java_stack(&mut self, with_hidden: bool) -> Vec<(*const MethodInfo, usize)> {
+    pub(crate) fn java_stack(&mut self, with_hidden: bool) -> Vec<(*const MethodInfo, usize)> {
         // Stopped at a poll, it is before the instruction at its pc, and not in it.
         let next = self.is_at_poll.then(|| self.frames.last().map(|f| f as *const frame::Frame)).flatten();
         // SAFETY: nothing here changes the frames.
@@ -275,7 +275,7 @@ impl JavaThread {
     }
 
     /// ThreadStackTrace::allocate_fill_stack_trace_element_array
-    fn new_stack_trace(&mut self, stack: &[(*const MethodInfo, usize)]) -> Result<ju4> {
+    pub(crate) fn new_stack_trace(&mut self, stack: &[(*const MethodInfo, usize)]) -> Result<ju4> {
         let mut elements = Vec::with_capacity(stack.len());
         for &(method, bci) in stack {
             let element = vm!(self, heap).alloc_obj(vm_mut!(self, class_loader), "java/lang/StackTraceElement")?;

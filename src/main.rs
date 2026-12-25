@@ -100,11 +100,17 @@ fn prepare(words: Vec<String>) -> Result<(launcher::Launch, LogFilter)> {
 }
 
 fn jvm_main(launch: launcher::Launch, log_filter: LogFilter) -> Result<std::convert::Infallible> {
+  // The uptime counts from here.
+  runtime::time::elapsed_millis();
   let mut jvm = runtime::jvm::JVM::build(vec![])?;
   #[cfg(jit)]
   if compiler::options::is_enabled() { jvm.start_compiler()?; }
   jvm.set_logging_handle(log_filter);
   #[cfg(not(target_family = "wasm"))]
-  runtime::signals::start_dispatcher(&jvm.shared)?;
+  {
+    runtime::signals::start_dispatcher(&mut jvm)?;
+    runtime::notification_thread::start(&mut jvm)?;
+  }
+  runtime::time::record_init_done();
   std::process::exit(launch.run(&mut jvm))
 }

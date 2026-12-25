@@ -130,6 +130,11 @@ impl CompileBroker {
     }
 }
 
+/// CompileBroker::total_compilation_ticks
+static COMPILATION_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn total_compilation_time() -> Duration { Duration::from_nanos(COMPILATION_NANOS.load(Ordering::Relaxed)) }
+
 /// CompileBroker::compilation_is_complete: there is the code, or there will never be.
 fn compilation_is_complete(method: &MethodInfo, level: CompLevel, osr_bci: Option<usize>) -> bool {
     let state = &method.compilation;
@@ -207,7 +212,9 @@ impl Shared {
         let CompileTask { level, osr_bci, .. } = task;
         // Asked for again just before the last compilation was done.
         if compilation_is_complete(method, level, osr_bci) { return Self::finish(station, method); }
+        let start = std::time::Instant::now();
         let installed = self.compile_and_install(&*station.compiler, method, level, osr_bci);
+        COMPILATION_NANOS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if Options::get().print {
             // SAFETY: the holder outlives its method.
             let class = unsafe { method.holder().as_ref() }.map_or("?", |c| c.get_name());

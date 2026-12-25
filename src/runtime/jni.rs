@@ -522,7 +522,7 @@ unsafe extern "C" fn monitor_enter(_: Env, object: JObject) -> i32 {
         // ObjectSynchronizer::jni_enter: such a lock isn't on the lock stack, since it need
         // not be released in order.
         let monitor = jt.inflate(resolve(object));
-        if !monitor.try_enter() { jt.monitor_enter_blocked(&monitor); }
+        if !monitor.try_enter() { jt.monitor_enter_blocked(&monitor, resolve(object)); }
         Ok(JNI_OK)
     }) }
 }

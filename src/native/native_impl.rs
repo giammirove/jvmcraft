@@ -120,9 +120,11 @@ impl JavaThread {
 
     let mut strings: Vec<types::Slot> = vec![];
 
+    // JVM_GetProperties
+    let compiler = (cfg!(jit) && crate::runtime::arguments::flags().UseCompiler).then_some(("sun.management.compiler", "HotSpot 64-Bit Tiered Compilers"));
     // Those of the command line last: they replace the others.
     let command_line = arguments().properties.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-    for (k, v) in kv.into_iter().chain(command_line) {
+    for (k, v) in kv.into_iter().chain(compiler).chain(command_line) {
       let key = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), k)?;
 
       let value = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), v)?;
@@ -594,8 +596,11 @@ impl JavaThread {
     // Blocked, for a collection, until its closure runs: that of a deferred thread only does
     // after bootstrap.
     let holder = vm!(self, heap).get_obj_view(thread_ref)?.get_field("holder")?.as_ref();
-    let stack_size = vm!(self, heap).get_obj_view(holder)?.get_field("stackSize")?.as_long().max(0) as usize;
-    let mut new_thread = crate::runtime::jvm::RegisteredThread::register(&self.vm, thread_ref, stack_size);
+    let holder = vm!(self, heap).get_obj_view(holder)?;
+    let stack_size = holder.get_field("stackSize")?.as_long().max(0) as usize;
+    // DestroyJavaVM only waits for the others.
+    let is_daemon = holder.get_field("daemon")?.as_int() != 0;
+    let mut new_thread = crate::runtime::jvm::RegisteredThread::register(&self.vm, thread_ref, stack_size, is_daemon);
     // Thread.isAlive()
     new_thread.set_eetop(1)?;
 
@@ -607,20 +612,6 @@ impl JavaThread {
       log::warn!("[THREAD] Failed to push run frame for {}: {}", class_name, e);
       return Ok(types::Slot::NONE);
     }
-
-    // Daemon flag (Thread.holder.daemon in JDK 23). HotSpot's DestroyJavaVM
-    // waits only for NON-daemon threads to finish; daemon threads (Reference
-    // Handler, Common-Cleaner, Finalizer) are abandoned at VM exit. We mirror
-    // that by only registering a JoinHandle (which join_all waits on) for
-    // non-daemon threads. Read before the spawn closure moves new_thread; the
-    // daemon field is finalized by the time start0 runs.
-    let is_daemon = (|| -> Option<bool> {
-      let obj = vm!(self, heap).get_obj_view(thread_ref).ok()?;
-      let holder_ref = obj.get_field("holder").ok()?.as_ref();
-      if holder_ref == 0 { return None; }
-      let holder = vm!(self, heap).get_obj_view(holder_ref).ok()?;
-      Some(holder.get_field("daemon").ok()?.as_int() != 0)
-    })().unwrap_or(false);
 
     // HotSpot os::create_thread (os_bsd.cpp): the PARENT blocks on a monitor
     // until the child signals INITIALIZED from thread_native_entry — "Wait
@@ -643,6 +634,7 @@ impl JavaThread {
     let spawn_fn = move || {
       if new_thread.sync.is_shutdown() { return; }
       new_thread.unwind_if_shut_down();
+      new_thread.statistics.os_thread = Some(crate::runtime::thread_statistics::OsThread::current());
       // Signal INITIALIZED (HotSpot thread_native_entry: set_state(INITIALIZED)
       // + sync->notify_all()). Done last, so that the thread is able to run Java
       // the moment the parent resumes.

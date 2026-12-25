@@ -8,14 +8,21 @@ const G: usize = 1024 * M;
 
 /// os::physical_memory (Linux): physical pages * page size.
 #[cfg(target_pointer_width = "32")]
-fn physical_memory() -> usize { 4 * (G - 1) }
+pub(crate) fn memory_of_host() -> usize { 4 * (G - 1) }
 
 #[cfg(target_pointer_width = "64")]
-fn physical_memory() -> usize {
+pub(crate) fn memory_of_host() -> usize {
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if pages <= 0 || page <= 0 { return 4 * G; }
     pages as usize * page as usize
+}
+
+/// os::physical_memory: what the container may use, or all there is.
+fn physical_memory() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = super::os_container::memory_limit() { return limit; }
+    memory_of_host()
 }
 
 /// The memory heap ergonomics size against (Arguments::set_heap_size): MaxRAM, or all there is,
@@ -86,6 +93,22 @@ pub enum Collection {
     Full,
     /// The last one before an OutOfMemoryError: soft references go too.
     FullClearingSoftReferences,
+}
+
+/// GCCause
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause { AllocationFailure, SystemGc, ScavengeALot, FullGcALot }
+
+impl Cause {
+    /// GCCause::to_string
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Cause::AllocationFailure => "Allocation Failure",
+            Cause::SystemGc => "System.gc()",
+            Cause::ScavengeALot => "ScavengeAlot",
+            Cause::FullGcALot => "FullGCAlot",
+        }
+    }
 }
 
 /// Shared GC state: when to collect, and counters.

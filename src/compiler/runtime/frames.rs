@@ -98,6 +98,23 @@ impl<'a> CompiledFrame<'a> {
         }).collect()
     }
 
+    /// The object that a synchronized method has locked, `depth` as above; or 0
+    pub(crate) fn synchronized_object(&self, depth: usize) -> u64 {
+        // SAFETY: a slot of the frame.
+        self.info.locks().get(depth).copied().flatten().map_or(0, |offset| unsafe { *(self.sp.byte_offset(offset as isize) as *const u64) })
+    }
+
+    /// The first of some locals that the frame has; or 0
+    pub(crate) fn first_reference_of(&self, depth: usize, locals: &[usize]) -> u64 {
+        let states = self.info.unpack().states;
+        let Some(state) = states.get(depth) else { return 0 };
+        locals.iter().find_map(|&local| match state.locals.get(local).cloned().flatten()? {
+            // SAFETY: as above.
+            (BasicType::Object, ValueSource::Frame(offset)) => Some(unsafe { *(self.sp.byte_offset(offset as isize) as *const u64) }),
+            _ => None,
+        }).unwrap_or(0)
+    }
+
     /// frame::oops_do: where it has references.
     fn oops(&self) -> impl Iterator<Item = *mut u64> + 'a {
         let sp = self.sp;

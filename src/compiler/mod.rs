@@ -131,7 +131,7 @@ impl MethodState {
     pub(crate) fn is_optimistic(&self) -> bool { !self.predicate_failed.load(Ordering::Relaxed) }
     pub(crate) fn is_invalidated_too_often(&self) -> bool { self.decompilations.load(Ordering::Relaxed) > RECOMPILATION_CUTOFF }
     /// Method::unlink_code: calls don't enter `code` any more. A method that this happens
-    /// to again and again isn't worth it.
+    /// to again and again isn't worth it. The caller has the lock for it.
     fn code_was_invalidated(&self, code: &Nmethod) {
         if self.decompilations.fetch_add(1, Ordering::Relaxed) == RECOMPILATION_CUTOFF {
             self.set_not_compilable(code.level, false);
@@ -139,9 +139,8 @@ impl MethodState {
         }
         let code = code as *const Nmethod as *mut Nmethod;
         if self.code.load(Ordering::Acquire) != code { return; }
-        // In this order: nobody compiles the method again before it is without code.
         self.from_compiled_entry.clear();
-        let _ = self.code.compare_exchange(code, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+        self.code.store(std::ptr::null_mut(), Ordering::Release);
     }
     fn not_compilable(&self, level: CompLevel, is_osr: bool) -> &AtomicBool {
         &(if is_osr { &self.not_osr_compilable } else { &self.not_compilable })[level.compiler() as usize]
@@ -157,6 +156,7 @@ impl MethodState {
     /// Method::set_code. Calls that are linked to earlier code link themselves anew.
     pub(crate) fn set_code(&self, code: &Nmethod) {
         self.was_compiled.store(true, Ordering::Relaxed);
+        let _lock = code::nmethod::NMETHOD_STATE_LOCK.lock();
         let old = self.code.swap(code as *const Nmethod as *mut Nmethod, Ordering::AcqRel);
         self.from_compiled_entry.set(code);
         // SAFETY: nmethods live as long as the code cache.

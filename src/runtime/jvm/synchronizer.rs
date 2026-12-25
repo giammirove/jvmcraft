@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use super::JavaThread;
 use crate::runtime::sync::ObjectMonitor;
+use crate::runtime::thread_statistics::WaitKind;
 use crate::runtime::types::Oop;
 use crate::utils::ju4;
 
@@ -46,12 +47,14 @@ impl JavaThread {
     /// until this thread owns it. Thread.getState() reports BLOCKED meanwhile
     /// (JavaThreadBlockedOnMonitorEnterState). A collection may move objects.
     #[inline(never)]
-    pub(crate) fn monitor_enter_blocked(&mut self, monitor: &ObjectMonitor) {
+    pub(crate) fn monitor_enter_blocked(&mut self, monitor: &ObjectMonitor, obj: ju4) {
         use crate::native::native_dispatcher::java_thread_status::BLOCKED_ON_MONITOR_ENTER;
         let old = self.set_thread_status(BLOCKED_ON_MONITOR_ENTER);
+        self.statistics.begin(WaitKind::Enter, obj);
         self.transition_to_native(true);
         monitor.enter();
         self.transition_from_native();
+        self.statistics.end(WaitKind::Enter);
         self.set_thread_status(old);
     }
 

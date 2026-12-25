@@ -1,12 +1,10 @@
 //! The thread "Signal Dispatcher", which runs the handlers of Java
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use super::{NAMES, PENDING, WAKE};
 use crate::runtime::arguments::flags;
 use crate::runtime::jvm::{vm, JavaThread, RegisteredThread};
-use crate::runtime::sync::VmState;
 use crate::runtime::types::Slot;
 
 impl JavaThread {
@@ -23,7 +21,7 @@ impl JavaThread {
 }
 
 /// os::initialize_jdk_signal_support
-pub(crate) fn start_dispatcher(vm: &Arc<VmState>) -> std::io::Result<()> {
+pub(crate) fn start_dispatcher(starter: &mut JavaThread) -> std::io::Result<()> {
     if flags().ReduceSignalUsage { return Ok(()); }
     let mut ends = [0; 2];
     // SAFETY: room for two descriptors.
@@ -35,16 +33,7 @@ pub(crate) fn start_dispatcher(vm: &Arc<VmState>) -> std::io::Result<()> {
     }
     // SAFETY: as above.
     unsafe { libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK); }
-    let vm = vm.clone();
-    let started = Arc::new(std::sync::Barrier::new(2));
-    let is_started = started.clone();
-    std::thread::Builder::new().name("Signal Dispatcher".into()).stack_size(crate::runtime::native_stack::native_size(0)).spawn(move || {
-        let thread = RegisteredThread::attach_system(&vm, "Signal Dispatcher");
-        is_started.wait();
-        if let Some(mut thread) = thread { run_dispatcher(&mut thread, ends[0]); }
-    })?;
-    started.wait();
-    Ok(())
+    RegisteredThread::start_system(starter, "Signal Dispatcher", move |thread| run_dispatcher(thread, ends[0]))
 }
 
 /// signal_thread_entry

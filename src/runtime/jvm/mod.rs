@@ -27,7 +27,7 @@ use crate::{
     },
     utils::*,
 };
-use super::gc::Collection;
+use super::gc::{Cause, Collection};
 use super::oopmap::bytecodes::fast;
 use color_eyre::eyre::{eyre, OptionExt, Result};
 use fxhash::FxHashMap as HashMap;
@@ -203,6 +203,7 @@ pub struct JavaThread {
     /// Objects this thread holds fast-locked (HotSpot JavaThread::_lock_stack).
     /// See synchronizer.rs.
     pub(crate) lock_stack: super::sync::LockStack,
+    pub(crate) statistics: super::thread_statistics::ThreadStatistics,
     /// Type-enforced "I am running Java" token (runtime::safepoint). Held for the
     /// duration of bytecode execution; a safepoint poll drops+reacquires it,
     /// which is mutually exclusive with the collector's `StoppedWorld`. `None`
@@ -364,6 +365,7 @@ impl JavaThread {
         // (reserve_slab asserts n <= CHUNK_SLOTS). Route to the locked big-object
         // allocator, which has a dedicated big-chunk path.
         if size > super::arena::MAX_TLAB_SLOTS {
+            self.statistics.allocated_bytes += need_bytes as u64;
             return vm!(self, heap).alloc_big_oop(klass, size, None);
         }
 
@@ -399,6 +401,7 @@ impl JavaThread {
         // Oversized array (> a chunk): route to the locked big-object allocator
         // (TLAB slabs cap at CHUNK_SLOTS). len = element count; zero the payload.
         if size > super::arena::MAX_TLAB_SLOTS {
+            self.statistics.allocated_bytes += need_bytes as u64;
             return vm!(self, heap).alloc_big_oop(klass, size, Some(elem_count as u32));
         }
 
@@ -497,9 +500,14 @@ impl JavaThread {
         self.tlab_alloc(klass, size)
     }
 
-    /// Give up the current TLAB. Its unused tail needs no filler: eden is never
-    /// walked.
-    pub(crate) fn retire_tlab_tail(&mut self) { self.tlab = super::arena::Tlab::empty(); }
+    /// ThreadLocalAllocBuffer::retire: gives up the current TLAB, and fills its unused tail with a dead
+    /// object, so that eden can be walked.
+    pub(crate) fn retire_tlab_tail(&mut self) {
+        let tlab = std::mem::replace(&mut self.tlab, super::arena::Tlab::empty());
+        if tlab.top.is_null() { return; }
+        self.statistics.allocated_bytes += tlab.top as u64 - tlab.start as u64;
+        vm!(self, heap).fill_with_object(tlab.top, tlab.end);
+    }
 
     /// Collect GC roots from all frame locals + operand stack slots + per-thread
     /// caches. Returns raw pointers to each Slot's u64 value in the FrameArena.
@@ -551,6 +559,9 @@ impl JavaThread {
         }
         if self.async_exception.0 != 0 {
             roots.push(&mut self.async_exception.0 as *mut u64);
+        }
+        for monitor in [&mut self.statistics.pending_monitor, &mut self.statistics.waiting_monitor] {
+            if *monitor != 0 { roots.push(monitor); }
         }
         // Scratch roots: heap refs held in native Rust locals across safepoints
         // (e.g. invokedynamic bootstrap args). See `scratch_roots` field.
@@ -605,7 +616,7 @@ impl JavaThread {
     fn safepoint_in_interpreter(&mut self) {
         self.at_poll(|thread| {
             if vm_direct!(thread, world).is_gc_pending() { thread.safepoint_park(); }
-            if thread.poll_gc_needed() { thread.do_gc_stw(Collection::Young); }
+            if thread.poll_gc_needed() { thread.do_gc_stw(Collection::Young, Cause::AllocationFailure); }
         });
     }
 
@@ -614,7 +625,7 @@ impl JavaThread {
     /// variable then fails each time, and not once in a thousand runs.
     #[inline]
     pub(crate) fn may_collect(&mut self) {
-        if vm!(self, heap).gc.stress_waits && self.has_heap_access() { self.do_gc_stw(Collection::Young); }
+        if vm!(self, heap).gc.stress_waits && self.has_heap_access() { self.do_gc_stw(Collection::Young, Cause::AllocationFailure); }
     }
 
     /// PRECISE frame roots for the copying (moving) collector — only the slots
@@ -771,6 +782,9 @@ impl JavaThread {
         }
         if self.async_exception.0 != 0 {
             roots.push(&mut self.async_exception.0 as *mut u64);
+        }
+        for monitor in [&mut self.statistics.pending_monitor, &mut self.statistics.waiting_monitor] {
+            if *monitor != 0 { roots.push(monitor); }
         }
         for v in self.scratch_roots.iter_mut() {
             if *v != 0 { roots.push(v as *mut ju4); }
@@ -1083,7 +1097,7 @@ impl JavaThread {
         if vm_direct!(self, world).is_gc_pending() {
             self.safepoint_park();
         } else if vm!(self, heap).gc.stress_compiled || self.poll_gc_needed() {
-            self.do_gc_stw(Collection::Young);
+            self.do_gc_stw(Collection::Young, Cause::AllocationFailure);
         }
     }
 
@@ -1156,7 +1170,7 @@ impl JavaThread {
                 })),
                 #[cfg(jit)]
                 VFrame::Compiled { frame, depth, .. } => frame.local_references(depth).contains(&session),
-                VFrame::Native(_) => false,
+                VFrame::Native { .. } => false,
             };
         }
         false
@@ -1262,7 +1276,7 @@ impl JavaThread {
         let saved_pc = f.pc;
         if is_at_poll { f.pc = f.last_opcode_pc; }
         let collect = |thread: &mut Self, what: Collection| {
-            if is_at_poll { thread.at_poll(|thread| thread.do_gc_stw(what)) } else { thread.do_gc_stw(what) }
+            if is_at_poll { thread.at_poll(|thread| thread.do_gc_stw(what, Cause::AllocationFailure)) } else { thread.do_gc_stw(what, Cause::AllocationFailure) }
         };
         // HotSpot SerialHeap::satisfy_failed_allocation: a young collection, then
         // a full one, and as the last resort one that clears the soft references.
@@ -1340,7 +1354,7 @@ impl JavaThread {
     /// Stop-the-world GC: request all mutators to park, collect their roots,
     /// collect what is asked for, then resume. Matches HotSpot's VM_Operation::doit() for
     /// GC — the triggering thread acts as the GC coordinator.
-    pub(crate) fn do_gc_stw(&mut self, what: Collection) {
+    pub(crate) fn do_gc_stw(&mut self, what: Collection, cause: Cause) {
         if !vm!(self, bootstrap_complete).load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -1469,7 +1483,12 @@ impl JavaThread {
         }
         let mut missed: Vec<(*mut ju4, ju4, ju4)> = Vec::new();
         let what = if what == Collection::Young && vm!(self, heap).gc.stress_full { Collection::Full } else { what };
-        let moved = vm!(self, heap).collect(what, &mut roots, &monitor_keys, &conservative, &mut missed);
+        let cause = match cause {
+            Cause::AllocationFailure if vm!(self, heap).gc.stress_full => Cause::FullGcALot,
+            Cause::AllocationFailure if vm!(self, heap).gc.stress => Cause::ScavengeALot,
+            cause => cause,
+        };
+        let moved = vm!(self, heap).collect(what, cause, &mut roots, &monitor_keys, &conservative, &mut missed);
         // MISSED-ROOT DETECTOR (JVMCRAFT_STW_MISSED_ROOT_CHECK=1): frame slots
         // naming a live object that the precise oop maps did not mark.
         if !missed.is_empty() {
@@ -1560,7 +1579,7 @@ impl std::ops::DerefMut for RegisteredThread {
 impl Drop for RegisteredThread {
     fn drop(&mut self) {
         let vm_id = self.0.vm_id;
-        vm_direct!(self.0, thread_registry).unregister(vm_id);
+        vm_direct!(self.0, thread_registry).unregister(&self.0.vm.world.lock_threads(), vm_id);
     }
 }
 
@@ -1614,7 +1633,7 @@ impl Drop for JVM {
             self.main_thread.transition_from_native();
             self.main_thread.retire_tlab_tail();
             let vm_id = self.main_thread.vm_id;
-            self.shared.thread_registry.unregister(vm_id);
+            self.shared.thread_registry.unregister(&self.shared.world.lock_threads(), vm_id);
             self.main_thread.drop_heap_access();
         }
     }
@@ -1841,7 +1860,8 @@ impl JavaThread {
         self.init_class("java/lang/System")?;
 
         self.thread_obj = self.create_main_thread("main")?;
-        vm_direct!(self, thread_registry).register(self.vm_id, self.thread_obj.as_ref(), self.sync.clone());
+        vm_direct!(self, thread_registry).register(&self.vm.world.lock_threads(), self.vm_id, self.thread_obj.as_ref(), self.sync.clone(), false);
+        self.statistics.os_thread = Some(super::thread_statistics::OsThread::current());
         // Publish our address together with the registration (HotSpot: a thread on
         // the Threads list is fully walkable). Otherwise jt_ptr stays 0 until main's
         // first native transition / run_dispatch, and every collection coordinated
@@ -2715,7 +2735,7 @@ impl JavaThread {
                             if let Some(monitor) = self.monitor_try_enter(obj_ref) {
                                 frame.pc = lpc;
                                 frame.stack_top = sp.index(arena_ptr);
-                                self.monitor_enter_blocked(&monitor);
+                                self.monitor_enter_blocked(&monitor, obj_ref);
                                 self.unwind_if_shut_down();
                             }
                         } else {

@@ -10,6 +10,14 @@ pub(crate) fn elapsed_millis() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+static INIT_DONE_MILLIS: OnceLock<i64> = OnceLock::new();
+
+/// Management::record_vm_init_completed
+pub(crate) fn record_init_done() { INIT_DONE_MILLIS.get_or_init(|| since_epoch().as_millis() as i64); }
+
+/// Management::vm_init_done_time
+pub(crate) fn init_done_millis() -> i64 { *INIT_DONE_MILLIS.get_or_init(|| since_epoch().as_millis() as i64) }
+
 fn since_epoch() -> Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
 
 /// Unlike the time of day, nobody sets this clock, so it never goes back.

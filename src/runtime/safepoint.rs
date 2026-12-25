@@ -46,8 +46,8 @@
 
 
 use std::sync::Arc;
-use parking_lot::{RwLock, RawRwLock};
-use parking_lot::lock_api::{ArcRwLockReadGuard, ArcRwLockWriteGuard};
+use parking_lot::{Mutex, RawMutex, RawRwLock, RwLock};
+use parking_lot::lock_api::{ArcMutexGuard, ArcRwLockReadGuard, ArcRwLockWriteGuard};
 
 /// The world lock. One per VM, shared via `Arc` so guards can be `'static`
 /// (owned) and stored in per-thread state without lifetime entanglement.
@@ -98,7 +98,13 @@ impl SafepointPoll {
     }
 }
 
+/// Whoever has it may change the list of threads (Threads_lock).
+pub struct ThreadsLock { _guard: ArcMutexGuard<RawMutex, ()> }
+
 pub struct WorldLock {
+    /// Also held while the world is stopped: a thread that is in native code can come or go at any
+    /// time otherwise, and the collector has pointers into the list.
+    threads: Arc<Mutex<()>>,
     lock: Arc<RwLock<()>>,
     /// Armed by `stop_the_world` and by
     /// allocation crossing the GC threshold (GenHeap::note_growth); the
@@ -125,12 +131,14 @@ pub struct HeapAccess {
 /// can mint one, and it blocks until every `HeapAccess` is dropped.
 pub struct StoppedWorld {
     _guard: ArcRwLockWriteGuard<RawRwLock, ()>,
+    _threads: ThreadsLock,
     world: Arc<WorldLock>,
 }
 
 impl WorldLock {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            threads: Arc::default(),
             lock: Arc::new(RwLock::new(())),
             poll: SafepointPoll::new(),
             gc_pending: std::sync::atomic::AtomicBool::new(false),
@@ -154,6 +162,9 @@ impl WorldLock {
 
     /// True if a collector is requesting / holds the world. Cheap relaxed load;
     /// the mutator poll fast-path.
+    /// Nothing that can wait for a safepoint may happen while the caller has it.
+    pub fn lock_threads(&self) -> ThreadsLock { ThreadsLock { _guard: self.threads.lock_arc() } }
+
     #[inline]
     pub fn is_gc_pending(&self) -> bool {
         self.gc_pending.load(std::sync::atomic::Ordering::Relaxed)
@@ -201,7 +212,7 @@ impl WorldLock {
         } else {
             self.lock.write_arc()
         };
-        StoppedWorld { _guard: guard, world: Arc::clone(self) }
+        StoppedWorld { _guard: guard, _threads: self.lock_threads(), world: Arc::clone(self) }
     }
 }
 

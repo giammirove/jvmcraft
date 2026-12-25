@@ -1,4 +1,5 @@
 use color_eyre::eyre::{eyre, Result};
+use crate::runtime::thread_statistics::WaitKind;
 use log::warn;
 
 use crate::native::sun::nio::ch::{IOS_INTERRUPTED, IOS_UNAVAILABLE, IOS_UNSUPPORTED_CASE};
@@ -89,11 +90,60 @@ impl JavaThread {
     name: &str,
     type_str: &str,
   ) -> Result<types::Slot> {
+    let is_synchronized = *linked.is_synchronized.get_or_init(|| {
+      // SAFETY: methods stay as long as the VM.
+      vm!(self, class_loader).resolve_method_ptr(class_name, name, type_str, true).is_some_and(|method| unsafe { &*method }.is_synchronized())
+    });
+    if is_synchronized { return self.run_synchronized_native(linked, args, class_name, name, type_str); }
+    self.run_native_with(linked, args, class_name, name, type_str, std::ptr::null())
+  }
+
+  /// lock_method and unlock_method of InterpreterGenerator::generate_native_entry
+  #[cold]
+  fn run_synchronized_native(
+    &mut self,
+    linked: &crate::native::native_args::LinkedNative,
+    args: &crate::native::native_args::NativeArgs,
+    class_name: &str,
+    name: &str,
+    type_str: &str,
+  ) -> Result<types::Slot> {
+    let _scope = self.scratch_scope();
+    let object = match args.receiver {
+      Some(receiver) => receiver,
+      None => vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), class_name)?,
+    };
+    let lock = self.gc_root(object);
+    // It can have to wait.
+    let mut roots = vec![];
+    for (i, ty) in crate::runtime::jni::parameter_types(type_str).into_iter().enumerate() {
+      if matches!(ty, b'L' | b'[') { roots.push((i, self.gc_root(args.params[i].as_ref()))); }
+    }
+    if let Some(monitor) = self.monitor_try_enter(object) { self.monitor_enter_blocked(&monitor, object); }
+    let mut args = crate::native::native_args::NativeArgs { receiver: args.receiver.map(|_| lock.get()), params: args.params.clone() };
+    for (i, root) in &roots { args.params[*i] = types::Slot::obj_ref(root.get()); }
+    let result = self.run_native_with(linked, &args, class_name, name, type_str, &lock);
+    if !self.monitor_exit(lock.get()) && result.is_ok() && !self.has_pending() {
+      return Err(self.alloc_exception("java/lang/IllegalMonitorStateException").into());
+    }
+    result
+  }
+
+  #[inline(always)]
+  fn run_native_with(
+    &mut self,
+    linked: &crate::native::native_args::LinkedNative,
+    args: &crate::native::native_args::NativeArgs,
+    class_name: &str,
+    name: &str,
+    type_str: &str,
+    lock: *const crate::runtime::jvm::GcRoot,
+  ) -> Result<types::Slot> {
     use crate::native::native_args::NativeEntry;
     match linked.entry {
-      NativeEntry::Native(f) => self.in_native_frame(linked, |jvm| f(jvm, args, class_name, name, type_str)),
+      NativeEntry::Native(f) => self.in_native_frame(linked, lock, |jvm| f(jvm, args, class_name, name, type_str)),
       NativeEntry::Intrinsic(_) => Err(eyre!("{class_name}.{name}{type_str} takes its arguments from the operand stack")),
-      NativeEntry::Jni => self.in_native_frame(linked, |jvm| match jvm.try_jni_dispatch(linked, args)? {
+      NativeEntry::Jni => self.in_native_frame(linked, lock, |jvm| match jvm.try_jni_dispatch(linked, args)? {
         Some(v) => Ok(v),
         None => Self::lookup_builtin_native(class_name, name, type_str)(jvm, args, class_name, name, type_str),
       }),
@@ -106,9 +156,10 @@ impl JavaThread {
   fn in_native_frame(
     &mut self,
     linked: &crate::native::native_args::LinkedNative,
+    lock: *const crate::runtime::jvm::GcRoot,
     f: impl FnOnce(&mut Self) -> Result<types::Slot>,
   ) -> Result<types::Slot> {
-    let frame = crate::native::native_args::NativeFrame { linked, depth: self.frames.len(), prev: self.native_frame };
+    let frame = crate::native::native_args::NativeFrame { linked, depth: self.frames.len(), lock, prev: self.native_frame };
     self.native_frame = &frame;
     let result = f(self).map_err(|e| self.report_to_exception(&e).into());
     self.native_frame = frame.prev;
@@ -184,6 +235,9 @@ impl JavaThread {
     if let Some(native) = Self::lookup_host_names(class_name, name) { return native; }
     if let Some(native) = Self::lookup_zip(class_name, name) { return native; }
     if let Some(native) = Self::lookup_management(class_name, name) { return native; }
+    if let Some(native) = Self::lookup_management_extensions(class_name, name) { return native; }
+    #[cfg(target_os = "linux")]
+    if let Some(native) = Self::lookup_cgroup_metrics(class_name, name) { return native; }
     #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_family = "wasm"))]
     if let Some(native) = Self::lookup_foreign(class_name, name) { return native; }
     #[cfg(any(target_os = "linux", target_os = "emscripten"))]
@@ -430,6 +484,7 @@ impl JavaThread {
        "(Ljava/lang/reflect/Field;)Ljava/lang/Object;") => Self::nat_unsafe_static_field_base0,
 
       // ── Native memory ─────────────────────────────────────────────
+      ("jdk/internal/misc/Unsafe", "getLoadAverage0", "([DI)I") => Self::nat_unsafe_get_load_average0,
       ("jdk/internal/misc/Unsafe", "allocateMemory0", "(J)J") => Self::nat_unsafe_allocate_memory0,
       ("jdk/internal/misc/Unsafe", "freeMemory0", "(J)V") => Self::nat_unsafe_free_memory0,
 
@@ -526,15 +581,6 @@ impl JavaThread {
       #[cfg(target_os = "macos")]
       ("sun/nio/ch/KQueue", "poll", "(IJIJ)I") => Self::nat_k_queue_poll,
       (_, "registerNatives", "()V") => Self::nat_register_natives,
-      ("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;") => Self::nat_vm_management_get_version0,
-      ("sun/management/VMManagementImpl", "initOptionalSupportFields", "()V") => Self::nat_vm_management_init_optional_support_fields,
-      ("sun/management/VMManagementImpl", "getStartupTime", "()J") => Self::nat_vm_management_get_startup_time,
-      ("sun/management/VMManagementImpl", "getVmArguments0", "()[Ljava/lang/String;") => Self::nat_vm_management_get_vm_arguments0,
-      ("sun/management/VMManagementImpl", "getTotalClassCount", "()J") | ("sun/management/VMManagementImpl", "getUnloadedClassCount", "()J") | ("sun/management/VMManagementImpl", "getTotalThreadCount", "()J") | ("sun/management/VMManagementImpl", "getUptime0", "()J") | ("sun/management/VMManagementImpl", "getTotalCompileTime", "()J") => Self::nat_vm_management_long_zero,
-      ("sun/management/VMManagementImpl", "getLiveThreadCount", "()I") | ("sun/management/VMManagementImpl", "getPeakThreadCount", "()I") | ("sun/management/VMManagementImpl", "getDaemonThreadCount", "()I") | ("sun/management/VMManagementImpl", "getAvailableProcessors", "()I") => Self::nat_vm_management_int_one,
-      ("sun/management/VMManagementImpl", "isThreadCpuTimeEnabled", "()Z") | ("sun/management/VMManagementImpl", "isThreadAllocatedMemoryEnabled", "()Z") => Self::nat_vm_management_thread_attr_enabled,
-      ("sun/management/VMManagementImpl", "isThreadContentionMonitoringEnabled", "()Z") => Self::nat_vm_management_is_thread_contention_monitoring_enabled,
-      ("sun/management/VMManagementImpl", _, _) => Self::nat_vm_management_impl,
       (_, "platformProperties", _) => Self::nat_platform_properties,
       ("jdk/internal/util/SystemProps$Raw", "vmProperties", "()[Ljava/lang/String;") => Self::nat_system_props_raw_vm_properties,
       ("java/lang/Object", "hashCode", "()I") => Self::nat_object_hash_code,
@@ -586,7 +632,6 @@ impl JavaThread {
       ("jdk/internal/loader/RawNativeLibraries", "unload0", "(Ljava/lang/String;J)V") => Self::nat_raw_native_libraries_unload0,
       ("jdk/internal/loader/NativeLibrary", "findEntry0", "(JLjava/lang/String;)J") |
       ("jdk/internal/loader/RawNativeLibraries$RawNativeLibraryImpl", "findEntry0", "(JLjava/lang/String;)J") => Self::nat_native_library_find_entry0,
-      ("sun/management/MemoryImpl", "getMemoryUsage0", "(Z)Ljava/lang/management/MemoryUsage;") => Self::nat_memory_impl_get_memory_usage0,
       ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => Self::nat_thread_current_thread,
       ("java/security/AccessController", "isPrivileged", "()Z") => Self::nat_access_controller_is_privileged,
       (
@@ -628,7 +673,7 @@ impl JavaThread {
         "(Ljava/lang/Module;)V",
       ) => Self::nat_boot_loader_set_boot_loader_unnamed_module0,
       ("jdk/internal/loader/BootLoader", "getSystemPackageNames", "()[Ljava/lang/String;") => |jt, _, _, _, _| jt.system_package_names(),
-      ("jdk/internal/misc/VM", "getRuntimeArguments", "()[Ljava/lang/String;") => Self::nat_vm_management_get_vm_arguments0,
+      ("jdk/internal/misc/VM", "getRuntimeArguments", "()[Ljava/lang/String;") => |jt, _, _, _, _| jt.string_array(crate::runtime::arguments::arguments().options()),
       (
         "jdk/internal/loader/BootLoader",
         "getSystemPackageLocation",
@@ -960,69 +1005,6 @@ impl JavaThread {
     Ok(types::Slot::NONE)
   }
 
-  /// `("sun/management/VMManagementImpl", "getVersion0", "()Ljava/lang/String;")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_get_version0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let str = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), "2.0")?;
-    Ok(types::Slot::obj_ref(str))
-  }
-
-  /// `("sun/management/VMManagementImpl", "initOptionalSupportFields", "()V")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_init_optional_support_fields(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/management/VMManagementImpl", "getStartupTime", "()J")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_get_startup_time(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::long(
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64 - 1000
-    ))
-  }
-
-  /// `("sun/management/VMManagementImpl", "getVmArguments0", "()[Ljava/lang/String;")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_get_vm_arguments0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.string_array(crate::runtime::arguments::arguments().options())
-  }
-
-  /// `("sun/management/VMManagementImpl", "getTotalClassCount", "()J") | ("sun/management/VMManagementImpl", "getUnloadedClassCount", "()J") | ("sun/management/VMManagementImpl", "getTotalThreadCount", "()J") | ("sun/management/VMManagementImpl", "getUptime0", "()J") | ("sun/management/VMManagementImpl", "getTotalCompileTime", "()J")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_long_zero(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::long(0))
-  }
-
-  /// `("sun/management/VMManagementImpl", "getLiveThreadCount", "()I") | ("sun/management/VMManagementImpl", "getPeakThreadCount", "()I") | ("sun/management/VMManagementImpl", "getDaemonThreadCount", "()I") | ("sun/management/VMManagementImpl", "getAvailableProcessors", "()I")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_int_one(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(1))
-  }
-
-  /// jmm_GetBoolAttribute (management.cpp): ThreadService defaults are
-  /// cpu_time=true (os::is_thread_cpu_time_supported), allocated_memory=true,
-  /// monitoring_contention=false (threadService.cpp init).
-  /// `("sun/management/VMManagementImpl", "isThreadCpuTimeEnabled", "()Z") | ("sun/management/VMManagementImpl", "isThreadAllocatedMemoryEnabled", "()Z")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_thread_attr_enabled(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(1))
-  }
-
-  /// `("sun/management/VMManagementImpl", "isThreadContentionMonitoringEnabled", "()Z")`
-  #[allow(unused_variables)]
-  fn nat_vm_management_is_thread_contention_monitoring_enabled(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Ok(types::Slot::int(0))
-  }
-
-  /// `("sun/management/VMManagementImpl", _, _)`
-  #[allow(unused_variables)]
-  fn nat_vm_management_impl(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Err(Self::native_miss(class_name, name, type_str))
-  }
-
   /// `(_, "platformProperties", _)`
   #[allow(unused_variables, unreachable_code)]
   fn nat_platform_properties(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -1108,7 +1090,7 @@ impl JavaThread {
     let _recv = args.recv().as_ref();
     {
       let jvm_ptr = self as *mut Self;
-      unsafe { (*jvm_ptr).do_gc_stw(crate::runtime::gc::Collection::Full); }
+      unsafe { (*jvm_ptr).do_gc_stw(crate::runtime::gc::Collection::Full, crate::runtime::gc::Cause::SystemGc); }
     }
     Ok(types::Slot::NONE)
   }
@@ -1307,29 +1289,6 @@ impl JavaThread {
     Ok(types::Slot::long(address))
   }
 
-  /// `("sun/management/MemoryImpl", "getMemoryUsage0", "(Z)Ljava/lang/management/MemoryUsage;")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_memory_impl_get_memory_usage0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let is_heap = args.params[0].as_int() != 0;
-    let _receiver = args.recv();
-    let (used, committed, max) = if is_heap {
-      let (used, committed) = vm!(self, heap).memory_usage();
-      let committed = committed.max(used);
-      let max = crate::runtime::gc::gc_threshold().max(committed) as i64;
-      (used as i64, committed as i64, max)
-    } else {
-      // The VM does not account for non-heap pools.
-      (0, 0, -1)
-    };
-    let usage_ref = self.new_instance("java/lang/management/MemoryUsage")?;
-    let usage = vm!(self, heap).get_obj_view(usage_ref)?;
-    usage.put_field("init", types::Slot::long(-1))?;
-    usage.put_field("used", types::Slot::long(used))?;
-    usage.put_field("committed", types::Slot::long(committed))?;
-    usage.put_field("max", types::Slot::long(max))?;
-    Ok(types::Slot::obj_ref(usage_ref))
-  }
-
   /// `("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_thread_current_thread(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
@@ -1499,6 +1458,7 @@ impl JavaThread {
       self.sync.sleep_event.reset();
       // Publish SLEEPING (HotSpot JavaThreadSleepState) for getState().
       self.set_thread_status(java_thread_status::SLEEPING);
+      self.statistics.begin(WaitKind::Sleep, 0);
       // Safepoint-safe region: a sleeping thread's frames are stable, so a
       // GC coordinator can scan them via jt_ptr without waiting on us.
       self.transition_to_native(true);
@@ -1518,6 +1478,7 @@ impl JavaThread {
         prev = now;
       };
       self.transition_from_native();
+      self.statistics.end(WaitKind::Sleep);
       self.unwind_if_shut_down();
       self.set_thread_status(java_thread_status::RUNNABLE);
       // Woke via interrupt? Clear the flag and throw (JVM_SleepNanos).
@@ -1607,9 +1568,11 @@ impl JavaThread {
       let status = if timeout_ms == 0 { java_thread_status::IN_OBJECT_WAIT }
                    else { java_thread_status::IN_OBJECT_WAIT_TIMED };
       self.set_thread_status(status);
+      self.statistics.begin(WaitKind::Wait, obj_ref);
       self.transition_to_native(true);
       monitor.wait(timeout_ms);
       self.transition_from_native();
+      self.statistics.end(WaitKind::Wait);
       self.unwind_if_shut_down();
       self.set_thread_status(java_thread_status::RUNNABLE);
       // Woken by interrupt? Clear the flag and throw (ObjectMonitor::wait

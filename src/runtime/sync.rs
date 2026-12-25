@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use super::safepoint::ThreadsLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
@@ -632,6 +633,14 @@ impl MonitorTable {
         }
     }
 
+    /// The objects whose monitor knows its owner, and that
+    pub(crate) fn owners(&self) -> Vec<(ju4, ThreadId)> {
+        self.monitors.iter().filter_map(|entry| match entry.value().inner.lock().unwrap().owner {
+            Owner::Thread(owner) => Some((*entry.key(), owner)),
+            _ => None,
+        }).collect()
+    }
+
     /// ObjectSynchronizer::release_monitors_owned_by_thread
     pub(crate) fn release_owned_by_current(&self) {
         for monitor in self.monitors.iter() { while monitor.exit() {} }
@@ -817,6 +826,7 @@ pub struct ThreadRegistry {
     daemon_handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// How many threads that aren't daemons native code has attached.
     attached: Mutex<usize>,
+    counts: Mutex<ThreadCounts>,
     detached: Condvar,
 }
 
@@ -834,7 +844,14 @@ pub struct ThreadEntry {
     /// this oop; it stays valid across GCs because the entry is keyed by the
     /// move-stable vm_id, and this field is updated by collect_gc_roots.
     pub thread_obj: ju4,
+    is_daemon: bool,
+    /// ThreadService::current_thread_exiting was called.
+    is_exiting: bool,
 }
+
+/// Of ThreadService. The compilers' threads aren't Java threads here.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ThreadCounts { pub(crate) started: usize, pub(crate) live: usize, pub(crate) peak: usize, pub(crate) daemons: usize }
 
 impl std::fmt::Debug for ThreadRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -850,6 +867,7 @@ impl ThreadRegistry {
             handles: Mutex::new(Vec::new()),
             daemon_handles: Mutex::new(Vec::new()),
             attached: Mutex::new(0),
+            counts: Default::default(),
             detached: Condvar::new(),
         }
     }
@@ -899,7 +917,7 @@ impl ThreadRegistry {
 
     /// Register a thread under its STABLE vm_id. `thread_obj` is the current
     /// Thread-mirror oop (stored as a rooted value, updated on GC moves).
-    pub fn register(&self, vm_id: u64, thread_obj: ju4, sync: Arc<ThreadSync>) {
+    pub fn register(&self, _lock: &ThreadsLock, vm_id: u64, thread_obj: ju4, sync: Arc<ThreadSync>, is_daemon: bool) {
         // Claim any DEFERRED unpark permit for this mirror ref before publishing —
         // an unpark that arrived before we registered must not be lost (HotSpot
         // records the permit regardless of registration order). If one is pending,
@@ -907,7 +925,45 @@ impl ThreadRegistry {
         if thread_obj != 0 && self.pending_unparks.lock().unwrap().remove(&thread_obj) {
             sync.parker.unpark();
         }
-        self.threads.lock().unwrap().insert(vm_id, ThreadEntry { sync, jt_ptr: 0, thread_obj });
+        self.threads.lock().unwrap().insert(vm_id, ThreadEntry { sync, jt_ptr: 0, thread_obj, is_daemon, is_exiting: false });
+        // ThreadService::add_thread
+        let mut counts = self.counts.lock().unwrap();
+        counts.started += 1;
+        counts.live += 1;
+        counts.daemons += is_daemon as usize;
+        counts.peak = counts.peak.max(counts.live);
+    }
+
+    /// ThreadService::current_thread_exiting
+    pub(crate) fn thread_exiting(&self, vm_id: u64) {
+        if let Some(entry) = self.threads.lock().unwrap().get_mut(&vm_id) {
+            if !std::mem::replace(&mut entry.is_exiting, true) { self.count_exit(entry.is_daemon); }
+        }
+    }
+
+    /// ThreadService::decrement_thread_counts
+    fn count_exit(&self, is_daemon: bool) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.live -= 1;
+        counts.daemons -= is_daemon as usize;
+    }
+
+    pub(crate) fn counts(&self) -> ThreadCounts { *self.counts.lock().unwrap() }
+
+    /// ThreadService::reset_peak_thread_count
+    pub(crate) fn reset_peak(&self) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.peak = counts.live;
+    }
+
+    /// Calls `f` with the threads and their java.lang.Thread, oldest first. None of them ends meanwhile, but they
+    /// run: only what may be read at the same time is safe.
+    pub(crate) fn with_threads<T>(&self, f: impl FnOnce(&[(ju4, *mut super::jvm::JavaThread)]) -> T) -> T {
+        let threads = self.threads.lock().unwrap();
+        let mut list: Vec<_> = threads.iter().filter(|(_, e)| e.thread_obj != 0 && e.jt_ptr != 0 && !e.is_exiting).collect();
+        list.sort_unstable_by_key(|(id, _)| **id);
+        let list: Vec<_> = list.into_iter().map(|(_, e)| (e.thread_obj, e.jt_ptr as *mut super::jvm::JavaThread)).collect();
+        f(&list)
     }
 
     // NOTE: rehash_after_gc DELETED. The registry is keyed by the move-stable
@@ -919,8 +975,9 @@ impl ThreadRegistry {
     /// Remove a thread from the registry (called as the thread exits, once it
     /// will no longer execute Java or be scanned). Critical: its `JavaThread`
     /// is about to be dropped, so the stale `jt_ptr` must not remain scannable.
-    pub fn unregister(&self, vm_id: u64) {
-        self.threads.lock().unwrap().remove(&vm_id);
+    pub fn unregister(&self, _lock: &ThreadsLock, vm_id: u64) {
+        let entry = self.threads.lock().unwrap().remove(&vm_id);
+        if let Some(entry) = entry.filter(|entry| !entry.is_exiting) { self.count_exit(entry.is_daemon); }
     }
 
     /// Publish this thread's stable `JavaThread` address so the GC coordinator
@@ -1215,7 +1272,7 @@ mod unpark_tests {
         reg.unpark_by_ref(thread_ref);
 
         // Now the thread registers; the deferred permit must arm its Parker.
-        reg.register(vm_id, thread_ref, sync.clone());
+        reg.register(&crate::runtime::safepoint::WorldLock::new().lock_threads(), vm_id, thread_ref, sync.clone(), false);
 
         // The thread parks: it must return immediately (permit present), not hang.
         let sync2 = sync.clone();
@@ -1241,7 +1298,7 @@ mod unpark_tests {
     fn test_unpark_registered_delivers_and_permit_is_oneshot() {
         let reg = Arc::new(ThreadRegistry::new());
         let sync = Arc::new(ThreadSync::new());
-        reg.register(7, 0x2000, sync.clone());
+        reg.register(&crate::runtime::safepoint::WorldLock::new().lock_threads(), 7, 0x2000, sync.clone(), false);
         // Registered target: delivered directly, park returns.
         reg.unpark_by_ref(0x2000);
         sync.parker.park(false, 0); // consumes the permit; would hang if lost
