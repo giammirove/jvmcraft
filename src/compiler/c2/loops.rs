@@ -88,6 +88,7 @@ pub(super) fn optimize(g: &mut Graph, vm: &Ci) -> Result<(), Bailout> {
         if !changed { changed = l.split_loads(g); }
         // The inner ones first, as a store can leave several.
         if !changed { for i in (0..l.loops.len()).rev() { changed |= l.move_stores_behind(g, i); } }
+        if !changed { for i in 0..l.loops.len() { changed |= l.reassociate_invariants(g, i); } }
         if !changed {
             // iteration_split, of each loop once.
             let mut is_stale = false;
@@ -448,6 +449,62 @@ impl Loops {
         g.replace(load, phi);
         self.early.clear();
         true
+    }
+
+    /// IdealLoopTree::reassociate_invariants, of the inner loops that count: from `(x + a) + b` to `x + (a + b)`, if
+    /// only `x` changes in the loop. Copies of an iteration often add the same again and again. Constants
+    /// aren't moved, as `ideal_add` keeps them outermost.
+    fn reassociate_invariants(&mut self, g: &mut Graph, index: usize) -> bool {
+        if self.loops.iter().any(|l| l.parent == Some(index)) || counter(g, self.loops[index].head).is_none() { return false; }
+        let mut changed = false;
+        for n in (0..g.nodes.len() as u32).map(NodeId) { changed |= self.reassociate(g, n, index); }
+        changed
+    }
+    /// IdealLoopTree::reassociate
+    fn reassociate(&mut self, g: &mut Graph, n: NodeId, index: usize) -> bool {
+        let op = g.op(n);
+        let (Op::Add(num) | Op::Sub(num) | Op::Mul(num) | Op::And(num) | Op::Or(num) | Op::Xor(num)) = op else { return false };
+        if !num.is_integer() || g.outs(n).is_empty() || self.is_invariant(g, n, index) { return false; }
+        let (add, sub) = (Op::Add(num), Op::Sub(num));
+        let is_sum = |op| op == add || op == sub;
+        let Some(at) = self.find_invariant(g, n, index) else { return false };
+        let inner = g.input(n, 3 - at);
+        if g.op(inner) != op && !(is_sum(op) && is_sum(g.op(inner))) { return false; }
+        let Some(inner_at) = self.find_invariant(g, inner, index) else { return false };
+        let (a, b, x) = (g.input(inner, inner_at), g.input(n, at), g.input(inner, 3 - inner_at));
+        let new = if is_sum(op) {
+            // reassociate_add_sub_cmp: which of the three are subtracted.
+            let is_negative = |g: &Graph, n: NodeId, at: usize| g.op(n) == sub && at == 2;
+            let is_inner_negative = is_negative(g, n, 3 - at);
+            let [no_x, no_a] = [3 - inner_at, inner_at].map(|i| is_negative(g, inner, i) != is_inner_negative);
+            let no_b = is_negative(g, n, at);
+            let sum = match (no_a, no_b) {
+                (false, true) => g.math(sub, num, &[a, b]),
+                (true, false) => g.math(sub, num, &[b, a]),
+                _ => g.math(add, num, &[a, b]),
+            };
+            match (no_x, no_a && no_b) {
+                (false, false) => g.math(add, num, &[x, sum]),
+                (false, true) => g.math(sub, num, &[x, sum]),
+                (true, false) => g.math(sub, num, &[sum, x]),
+                (true, true) => {
+                    let zero = g.integer(num, 0);
+                    let sum = g.math(sub, num, &[zero, sum]);
+                    g.math(sub, num, &[sum, x])
+                }
+            }
+        } else {
+            let both = g.math(op, num, &[a, b]);
+            g.math(op, num, &[x, both])
+        };
+        if new == n { return false; }
+        g.replace(n, new);
+        true
+    }
+    /// The only input that doesn't change in the loop, if it isn't a constant.
+    fn find_invariant(&mut self, g: &Graph, n: NodeId, index: usize) -> Option<usize> {
+        let at = match [1, 2].map(|i| self.is_invariant(g, g.input(n, i), index)) { [true, false] => 1, [false, true] => 2, _ => return None };
+        g.constant(g.input(n, at)).is_none().then_some(at)
     }
 
     /// PhaseIdealLoop::try_move_store_after_loop, for the last store to a part of the memory in an iteration.
