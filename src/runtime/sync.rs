@@ -133,6 +133,34 @@ impl VmState {
 /// single-threaded). See benchmarks/bench.py --threads.
 pub struct ReentrantMutex {
     inner: parking_lot::ReentrantMutex<()>,
+    rank: Rank,
+}
+
+/// Mutex::Rank: a thread that has a lock may only take one that comes before it here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    /// Allocation
+    Heap,
+    /// Finding and defining classes, which can allocate their mirrors.
+    Classes,
+}
+
+/// Mutex::check_rank, in tests and debug builds: how often this thread has the locks of each rank.
+#[cfg(any(test, debug_assertions))]
+mod held {
+    use super::Rank;
+    use std::cell::Cell;
+
+    thread_local! { static HELD: [Cell<usize>; 2] = const { [Cell::new(0), Cell::new(0)] }; }
+
+    pub(super) fn add(rank: Rank) {
+        HELD.with(|held| {
+            let has_it = held[rank as usize].get() > 0;
+            assert!(has_it || held[..rank as usize].iter().all(|lower| lower.get() == 0), "{rank:?} is locked after a lock of a lower rank");
+            held[rank as usize].set(held[rank as usize].get() + 1);
+        });
+    }
+    pub(super) fn remove(rank: Rank) { HELD.with(|held| held[rank as usize].set(held[rank as usize].get() - 1)); }
 }
 
 impl std::fmt::Debug for ReentrantMutex {
@@ -142,19 +170,23 @@ impl std::fmt::Debug for ReentrantMutex {
 }
 
 impl ReentrantMutex {
-    pub fn new() -> Self {
-        ReentrantMutex {
-            inner: parking_lot::ReentrantMutex::new(()),
-        }
-    }
+    pub(crate) fn new(rank: Rank) -> Self { ReentrantMutex { inner: parking_lot::ReentrantMutex::new(()), rank } }
 
     pub fn lock(&self) -> ReentrantGuard<'_> {
-        ReentrantGuard { _guard: self.inner.lock() }
+        #[cfg(any(test, debug_assertions))]
+        held::add(self.rank);
+        ReentrantGuard { _guard: self.inner.lock(), _rank: self.rank }
     }
 }
 
 pub struct ReentrantGuard<'a> {
     _guard: parking_lot::ReentrantMutexGuard<'a, ()>,
+    _rank: Rank,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for ReentrantGuard<'_> {
+    fn drop(&mut self) { held::remove(self._rank); }
 }
 
 /// Per-thread Parker (matches HotSpot Parker in os_posix.cpp).

@@ -4,7 +4,6 @@ use std::{
 };
 
 use color_eyre::eyre::Result;
-use walkdir::WalkDir;
 
 use crate::runtime::*;
 
@@ -323,35 +322,6 @@ pub(crate) fn get_argument_classnames(descriptor: &str) -> Vec<String> {
   let types = parse_parameter_types(param_str);
 
   types.into_iter().map(descriptor_to_classname).collect()
-}
-
-// Relative internal-form names of all files under a classpath location. Handles
-// both a directory (walk the tree) and a jar (read its central directory) — the
-// two forms a classpath entry can take, matching the real JVM.
-pub(crate) fn get_classnames_in_module(root: &str) -> Vec<String> {
-  if root.ends_with(".jar") {
-    // Jar entry: enumerate .class names from the archive index.
-    return match crate::class_loader::zip::ZipArchive::open(root) {
-      Ok(z) => z.class_names(),
-      Err(_) => vec![],
-    };
-  }
-
-  let mut files = vec![];
-
-  for entry in WalkDir::new(root)
-    .into_iter()
-    .filter_map(|e| e.ok())
-    .filter(|e| e.file_type().is_file())
-  {
-    let path = entry.path();
-
-    let real_path = path.strip_prefix(root).unwrap().to_str().unwrap();
-
-    files.push(real_path.replace(".class", "").to_string());
-  }
-
-  files
 }
 
 #[inline]

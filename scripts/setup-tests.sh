@@ -41,12 +41,13 @@ fetch() { # fetch <url> <dest>
 # A few TestMc*/TestJna* files reference Minecraft's bundled classes (JNA,
 # joptsimple, ...) and only compile when the Minecraft jars are present (see
 # README "Minecraft" — built locally from Mojang's server.jar, never committed).
-# run_minecraft.sh gets it, and jvmcraft unpacks its jars to local/minecraft/bundler;
+# run_minecraft.sh gets it, and it unpacks its jars when it starts;
 # append them so those fixtures compile. Compile per-file so they don't
 # block the rest on a fresh clone.
 echo "== [1/3] main-suite tests (tests/classes)"
 CP="tests/classes"
-[ -d local/minecraft/bundler ] && CP="$CP:$(find local/minecraft/bundler -name '*.jar' | paste -sd: -)"
+SERVER=local/minecraft/server
+[ -d $SERVER/libraries ] && CP="$CP:$(find $SERVER/versions $SERVER/libraries -name '*.jar' | paste -sd: -)"
 FAILED=""
 for f in tests/classes/*.java tests/classes/programs/*.java; do
     [ -f "$f" ] || continue

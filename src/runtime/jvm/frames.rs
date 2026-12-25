@@ -713,17 +713,6 @@ impl JavaThread {
         vm!(self, heap)
             .alloc_class_obj( vm_mut!(self, class_loader), class_name)?;
 
-        // Mirror HotSpot ClassLoader::postDefineClass (ClassLoader.java:933): once a
-        // class is defined, its package is registered in the DEFINING loader's
-        // `packages` map via getNamedPackage(pkgName, module). Our VM loads app
-        // classes through the native Rust loader, bypassing Java's defineClass1/2 →
-        // postDefineClass, so the app loader's `packages` map would stay empty and
-        // ClassLoader.getPackage/getDefinedPackage return null for user packages
-        // (boot packages still resolve via BootLoader.getDefinedPackage). Register
-        // the package now, 1:1 with postDefineClass. Best-effort: a failure here
-        // must not derail class init (matches postDefineClass being side-effect-only).
-        self.register_class_package(class_name);
-
         let has_clinit = vm!(self, class_loader)
             .get(class_name)?
             .has_function("<clinit>", "()V");
@@ -902,72 +891,6 @@ impl JavaThread {
         vm!(self, class_loader).get(class_name)?.mark_fully_initialized();
 
         Ok(())
-    }
-
-    /// Mirror HotSpot ClassLoader::postDefineClass → getNamedPackage: register a
-    /// just-defined user class's package into its DEFINING loader's `packages` map
-    /// by invoking `ClassLoader.definePackage(String, Module)`. This is what makes
-    /// `ClassLoader.getPackage`/`getDefinedPackage` return non-null for user
-    /// packages. Only applies to user classes with a real app loader + named
-    /// module; array/primitive/boot classes are handled elsewhere (BootLoader).
-    /// Best-effort — any failure is swallowed so class init is never derailed.
-    fn register_class_package(&mut self, class_name: &str) {
-        // Skip synthetic/array/primitive and default (unnamed) packages.
-        if class_name.starts_with('[') || types::is_primitive(class_name) {
-            return;
-        }
-        let slash = match class_name.rfind('/') {
-            Some(p) => p,
-            None => return, // default package — nothing to register
-        };
-        // ClassLoader.definePackage isn't called for a hidden class.
-        if vm!(self, class_loader).find_loaded_class(class_name).is_none_or(|c| c.is_hidden_class) { return; }
-        // Only user classes get an app loader; JDK/boot classes resolve via BootLoader.
-        let is_user_class = vm!(self, class_loader)
-            .modulemanager
-            .get_module_by_class(class_name)
-            .map(|m| crate::runtime::modulemanager::is_classpath_module(m.get_name()))
-            .unwrap_or(false);
-        if !is_user_class {
-            return;
-        }
-        // The app ClassLoader instance (ClassLoader.scl static).
-        let app_cl = vm!(self, class_loader)
-            .get("java/lang/ClassLoader")
-            .ok()
-            .and_then(|c| c.get_static_field("scl").ok().copied());
-        let app_cl = match app_cl {
-            Some(cl) if cl.as_ref() != 0 => cl,
-            _ => return,
-        };
-        // The class's Module oop (definePackage(String, Module)).
-        let module_ref = match vm!(self, class_loader).modulemanager.get_module_by_class(class_name) {
-            Ok(m) => m.get_obj_ref(),
-            Err(_) => return,
-        };
-        if module_ref == 0 {
-            return;
-        }
-        // Package name in dotted form (java/lang/ClassLoader → java.lang.ClassLoader → gnu.testlet...).
-        let pkg_internal = &class_name[..slash];
-        let pkg_dotted = pkg_internal.replace('/', ".");
-        let pkg_ref = match vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &pkg_dotted) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        // Invoke ClassLoader.definePackage(String, Module) on the app loader. This
-        // does getNamedPackage internally (packages.compute), the exact registration
-        // postDefineClass performs. Ignore the result/exception (best-effort).
-        let _ = self.call_and_resolve_method(
-            "java/lang/ClassLoader",
-            "definePackage",
-            "(Ljava/lang/String;Ljava/lang/Module;)Ljava/lang/Package;",
-            &[app_cl, types::Slot::obj_ref(pkg_ref), types::Slot::obj_ref(module_ref)],
-        );
-        // definePackage may leave a pending exception on failure; clear it so we
-        // don't leak a spurious error into the class-init path (postDefineClass is
-        // side-effect-only from init's perspective).
-        self.pending_exception = None;
     }
 
     /// Validates that arena.cursor() == top_frame.stack_end (or 0 with no

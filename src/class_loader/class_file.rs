@@ -1769,6 +1769,8 @@ impl ClassFile {
     self.this_class_name = name;
   }
 
+  pub(crate) fn raw_type_annotations(&self) -> Option<&[u8]> { self.attributes.raw_type_annotations() }
+
   pub fn get_raw_annotations(&self) -> Option<&[u8]> {
     self.raw_annotations.as_deref()
       .or_else(|| self.attributes.raw_annotations())
@@ -1845,6 +1847,18 @@ impl ClassFile {
 
   pub fn get_bootstrap_method(&self, index: usize) -> &attributes::BootstrapMethod {
     self.get_bootstrap_methods().get(index)
+  }
+
+  pub(crate) fn is_public(&self) -> bool { self.access_flags & 0x0001 != 0 }
+
+  pub(crate) fn is_final(&self) -> bool { self.access_flags & 0x0010 != 0 }
+
+  /// InstanceKlass::permitted_subclasses. None: the class isn't sealed.
+  pub(crate) fn permitted_subclasses(&self) -> Option<Vec<std::sync::Arc<str>>> {
+    const JAVA_17: ju2 = 61;
+    if self.major_version < JAVA_17 { return None; }
+    let classes = self.attributes.permitted_subclasses()?;
+    Some(classes.iter().filter_map(|&index| self.constant_pool.resolve_class_name(index).ok()).map(|name| name.as_str().into()).collect())
   }
 
   pub fn is_interface(&self) -> bool {

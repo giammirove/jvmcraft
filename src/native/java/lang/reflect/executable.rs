@@ -7,6 +7,16 @@ use crate::runtime::jvm::{vm, vm_mut, JavaThread};
 use crate::runtime::types::Slot;
 
 impl JavaThread {
+    /// `getTypeAnnotationBytes0()[B` (JVM_GetMethodTypeAnnotations)
+    pub(crate) fn nat_executable_get_type_annotation_bytes0(&mut self, args: &NativeArgs, _: &str, _: &str, _: &str) -> Result<Slot> {
+        let heap = vm!(self, heap);
+        let view = heap.get_obj_view(args.recv().as_ref())?;
+        let slot = view.get_field("slot")?.as_int() as usize;
+        // SAFETY: a mirror's class isn't unloaded while the mirror is reachable.
+        let class = unsafe { &*heap.mirror_klass(view.get_field("clazz")?.as_ref())? };
+        self.bytes_or_null(class.get_methods().get(slot).and_then(|method| method.raw_type_annotations()))
+    }
+
     /// `getParameters0()[Ljava/lang/reflect/Parameter;` (JVM_GetMethodParameters)
     pub(crate) fn nat_executable_get_parameters0(&mut self, args: &NativeArgs, _: &str, _: &str, _: &str) -> Result<Slot> {
         let [executable] = self.init_class_with("java/lang/reflect/Parameter", [args.recv().as_ref()])?;

@@ -8,7 +8,7 @@ use crate::compiler::{code::nmethod::Nmethod, policy};
 use crate::native::native_args::NativeArgs;
 use crate::runtime::jvm::JavaThread;
 use crate::runtime::types::Slot;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use color_eyre::eyre::Result;
 use parking_lot::Mutex;
 use smallvec::SmallVec;

@@ -3,7 +3,7 @@ use super::compressed_oops::NarrowOop;
 use std::fmt;
 
 use color_eyre::eyre::{eyre, Result};
-use log::{debug, warn};
+use log::debug;
 
 use super::arena::AllocToken;
 /// The object spaces: HotSpot Serial's generations when there is a collector,
@@ -72,6 +72,8 @@ pub struct Heap {
     /// (HotSpot `out_of_memory_errors()->obj_at(_oom_java_heap)`): thrown once
     /// the preallocated ones are used up, never carries a backtrace.
     oome_default_slots: [std::sync::Mutex<Option<u32>>; 2],
+    /// Of the boot loader; an OopStorage slot.
+    boot_unnamed_module: Option<u32>,
     /// InstanceKlass::_initialization_error_table: the VmGlobal slots of the errors.
     initialization_errors: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     /// Linked VarHandle access-mode call sites (HotSpot: the invokehandle CP
@@ -316,6 +318,7 @@ impl Heap {
             klass_addrs: Default::default(),
             verify_no_stale_roots: std::env::var("JVMCRAFT_STW_MISSED_ROOT_CHECK").as_deref() == Ok("1"),
             oome_prealloc_avail: std::sync::atomic::AtomicI32::new(4),
+            boot_unnamed_module: None,
             oome_default_slots: [const { std::sync::Mutex::new(None) }; 2],
             initialization_errors: Default::default(),
             varhandle_links: DashMap::default(),
@@ -323,7 +326,7 @@ impl Heap {
             static_classes: DashMap::with_capacity(4096),
             strings: DashMap::with_capacity(8192),
             pending_references,
-            alloc_lock: crate::runtime::sync::ReentrantMutex::new(),
+            alloc_lock: crate::runtime::sync::ReentrantMutex::new(crate::runtime::sync::Rank::Heap),
             #[cfg(jit)]
             has_compiler: false,
             oop_storage,
@@ -409,7 +412,7 @@ impl Heap {
         if !self.loader_ptr.is_null() {
             let loader = unsafe { &mut *self.loader_ptr };
             // Module objects (live as long as the VM lives)
-            loader.modulemanager.collect_gc_roots(roots);
+            loader.collect_module_roots(roots);
         }
         let first = roots.len();
         if !self.loader_ptr.is_null() {
@@ -827,12 +830,12 @@ impl Heap {
     }
 
     fn alloc_with_layout_of(&mut self, loader: &mut ClassLoader, classname: &str) -> Result<ju4> {
-        let lock_ptr = &self.alloc_lock as *const crate::runtime::sync::ReentrantMutex;
-        let _guard = unsafe { &*lock_ptr }.lock();
         loader.field_layout(classname)?;
         let class = loader.get(classname)?;
         let size = class.field_layout().size;
         let klass = types::KlassPtr::from_ref(class);
+        let lock_ptr = &self.alloc_lock as *const crate::runtime::sync::ReentrantMutex;
+        let _guard = unsafe { &*lock_ptr }.lock();
 
         // Arena allocation (bump pointer — matches HotSpot TLAB fast path)
         // alloc_lock is held by `_guard` above; safe to mint an AllocToken.
@@ -946,42 +949,19 @@ impl Heap {
             obj_mod.new_field(f.0, f.1)?;
         }
 
-        let app_cl = loader
-            .get("java/lang/ClassLoader")
-            .ok()
-            .and_then(|c| c.get_static_field("scl").ok().copied());
-        let is_user_class = !classname.starts_with("[")
-            && !types::is_primitive(classname)
-            && loader
-                .modulemanager
-                .get_module_by_class(&name_of_file)
-                .map(|m| crate::runtime::modulemanager::is_classpath_module(m.get_name()))
-                .unwrap_or(false);
-        if is_user_class && app_cl.is_some() {
-            obj_mod.put_field("classLoader", app_cl.unwrap())?;
-        } else {
-            // The loader that its module is defined to.
-            let module = loader.modulemanager.get_module_by_class(&name_of_file).map_or(0, |m| m.get_obj_ref());
-            let of_module = if module == 0 || is_hidden || types::is_primitive(classname) { types::Slot::NULL } else { self.get_obj_view(module)?.get_field("loader")? };
-            obj_mod.put_field("classLoader", of_module)?;
-        }
-
-        if !is_hidden && !types::is_primitive(classname) && !classname.starts_with("[") {
-            if let Ok(module) = loader.modulemanager.get_module_by_class(&name_of_file) {
-                // On the classpath: the unnamed module of the application's loader.
-                let module = match app_cl { Some(cl) if is_user_class && !cl.is_null() => self.get_obj_view(cl.as_ref())?.get_field("unnamedModule")?, _ => types::Slot::obj_ref(module.get_obj_ref()) };
-                obj_mod.put_field("module", module)?;
-            } else if let Ok(module) = loader.modulemanager.get_module_by_class("java/lang/Object") {
-                obj_mod.put_field("module", types::Slot::obj_ref(module.get_obj_ref()))?;
-            }
-        } else {
-            // Hidden classes and primitives, too (StackTraceElement.computeFormat asks for
-            // the module). defineClass0 then gives a hidden class the module of its lookup
-            // class.
-            if let Ok(module) = loader.modulemanager.get_module_by_class("java/lang/Object") {
-                obj_mod.put_field("module", types::Slot::obj_ref(module.get_obj_ref()))?;
-            }
-        }
+        // java_lang_Class::create_mirror: whoever defines a class for a loader in Java sets both. Those
+        // of the boot loader that come before java.base is defined get it then.
+        let module = match loader.find_loaded_class(classname) {
+            Some(class) if class.is_of_java_loader() => 0,
+            _ if loader.java_base.module() == 0 => 0,
+            Some(class) if !types::is_primitive(classname) => match class.module() {
+                Some(module) if module.name.is_none() => self.boot_unnamed_module(),
+                module => module.map_or(0, |m| m.module()),
+            },
+            _ => loader.java_base.module(),
+        };
+        obj_mod.put_field("classLoader", types::Slot::NULL)?;
+        obj_mod.put_field("module", types::Slot::obj_ref(module))?;
         // java_lang_Class::create_mirror: an array class has the loader and the module of its
         // elements.
         if let Some(component) = component {
@@ -1050,11 +1030,7 @@ impl Heap {
         obj_mod.new_field("name", types::Slot::obj_ref(name_ref))?;
         obj_mod.put_field("classLoader", types::Slot::NULL)?;
 
-        let module = loader
-            .modulemanager
-            .get_module_by_class("java/lang/Integer")?;
-
-        obj_mod.put_field("module", types::Slot::obj_ref(module.get_obj_ref()))?;
+        obj_mod.put_field("module", types::Slot::obj_ref(loader.java_base.module()))?;
         self.init_mirror_flags(loader, obj_ref, classname, true)?;
 
         Ok(*self.classes.entry(classname.to_string()).or_insert(obj_ref))
@@ -1104,8 +1080,6 @@ impl Heap {
         array: Vec<types::Slot>,
         size: usize,
     ) -> Result<ju4> {
-        let lock_ptr = &self.alloc_lock as *const crate::runtime::sync::ReentrantMutex;
-        let _guard = unsafe { &*lock_ptr }.lock();
         let classname = if classname.starts_with('L') && classname.ends_with(';') {
             &classname[1..classname.len() - 1]
         } else {
@@ -1133,8 +1107,6 @@ impl Heap {
         array: Vec<types::Slot>,
         size: usize,
     ) -> Result<ju4> {
-        let lock_ptr = &self.alloc_lock as *const crate::runtime::sync::ReentrantMutex;
-        let _guard = unsafe { &*lock_ptr }.lock();
         self.alloc_array_of(classname, array, size)
     }
 
@@ -1167,8 +1139,6 @@ impl Heap {
             elements.push(types::Slot::obj_ref(element_ref));
         }
 
-        let lock_ptr = &self.alloc_lock as *const crate::runtime::sync::ReentrantMutex;
-        let _guard = unsafe { &*lock_ptr }.lock();
         Ok(self.push_array_oop(classname, &elements))
     }
 
@@ -1188,7 +1158,6 @@ impl Heap {
         classname: &str,
         field: &fields::FieldInfo,
     ) -> Result<ju4> {
-        warn!("alloc reflec field not fully implemented");
         let obj_ref = self.alloc_obj(loader, "java/lang/reflect/Field")?;
 
         let class_ref = self.get_class_instance(loader, classname)?.get_ref();
@@ -1199,7 +1168,14 @@ impl Heap {
         let type_class_ref = self.get_class_instance(loader, &ty)?.get_ref();
         let obj = self.get_obj_view(obj_ref)?;
 
+        let holder = loader.get(classname)?;
+        let slot = holder.get_fields().iter().position(|f| f.get_name() == field.get_name() && f.get_descriptor() == field.get_descriptor())
+            .ok_or_else(|| eyre!("{classname} has no such field"))?;
+        // fieldDescriptor::is_trusted_final
+        let trusted_final = field.is_final() && (field.is_static() || holder.is_hidden_class || holder.is_record());
         obj.put_field("clazz", types::Slot::obj_ref(class_ref))?;
+        obj.put_field("slot", types::Slot::int(slot as i32))?;
+        obj.put_field("trustedFinal", types::Slot::int(trusted_final as i32))?;
         obj.put_field("name", types::Slot::obj_ref(name_ref))?;
         obj.put_field("type", types::Slot::obj_ref(type_class_ref))?;
         obj.put_field(
@@ -1674,28 +1650,16 @@ impl Heap {
         Ok(method_obj_ref)
     }
 
-    /// Store the boot loader's unnamed Module oop as a VM-global root. Held in
-    /// the `VmGlobal` OopStorage (allocated once, then updated in place) so the
-    /// collector roots it via `strong_oops_do` — NOT a bare `SharedJVM` field
-    /// hand-scanned in the root set (that was the D0 missed-root gap). Returns the
-    /// stable storage slot id, which the caller remembers for later reads.
-    pub(crate) fn set_boot_unnamed_module(&mut self, slot: Option<u32>, oop: ju4) -> u32 {
-        use super::oopstorage::StorageId;
-        let id = match slot {
-            Some(id) => id,
-            None => return self.new_vm_global(oop),
-        };
-        self.oop_storage.storage(StorageId::VmGlobal).set(id, oop);
-        id
-    }
+    /// BootLoader.setBootLoaderUnnamedModule0
+    pub(crate) fn set_boot_unnamed_module(&mut self, module: ju4) { self.boot_unnamed_module = Some(self.new_vm_global(module)); }
 
-    /// JNIHandles::make_global for the VM's own use: the id of a new slot with `oop`.
     /// A global handle of the VM, by the id from `new_vm_global`.
     pub(crate) fn vm_global(&self, id: u32) -> ju4 { self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).get(id) }
     pub(crate) fn release_vm_global(&self, id: u32) {
         let storage = self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal);
         storage.release(storage.address(id));
     }
+    /// JNIHandles::make_global for the VM's own use: the id of a new slot with `oop`.
     pub(crate) fn new_vm_global(&self, oop: ju4) -> u32 { self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).allocate(oop) }
 
     /// InstanceKlass::get_initialization_error.
@@ -1707,6 +1671,11 @@ impl Heap {
     pub(crate) fn set_initialization_error(&mut self, class_name: &str, error: ju4) {
         let id = self.new_vm_global(error);
         self.initialization_errors.lock().unwrap_or_else(|p| p.into_inner()).insert(class_name.to_string(), id);
+    }
+
+    /// The unnamed module of the boot loader, once there is one.
+    pub(crate) fn boot_unnamed_module(&self) -> ju4 {
+        self.boot_unnamed_module.map_or(0, |slot| self.vm_global(slot))
     }
 
     /// The shared default error (no backtrace) of a kind, created on first use and
@@ -1760,15 +1729,6 @@ impl Heap {
         };
         drop(bucket);
         (m, self.oop_storage.storage(StorageId::VmGlobal).get(slot))
-    }
-
-    /// Read a VM-global oop back from its storage slot (post-move safe — the
-    /// collector updates the slot in place). The sanctioned read path for any
-    /// VmGlobal oop; boot_loader_unnamed_module is currently write-only (no
-    /// getUnnamedModule0 native yet), so this has no caller today.
-    #[allow(dead_code)]
-    pub(crate) fn get_vm_global(&self, slot: u32) -> ju4 {
-        self.oop_storage.storage(super::oopstorage::StorageId::VmGlobal).get(slot)
     }
 
     /// Allocate a java/lang/Integer (java_lang_boxing_object::create). It isn't one

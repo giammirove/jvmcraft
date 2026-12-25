@@ -195,32 +195,6 @@ impl ZipArchive {
     pub fn read_text(&self, name: &str) -> Option<String> {
         self.read(name).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
     }
-
-    /// Extract every file entry to `dest_dir`, preserving relative paths (like
-    /// `unzip -d`). Directory entries are implied by their files' parents.
-    pub fn extract_all(&self, dest_dir: &str) -> Result<()> {
-        for name in &self.names {
-            if name.ends_with('/') {
-                continue; // directory marker — created via file parents below
-            }
-            let out = std::path::Path::new(dest_dir).join(name);
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&out, self.read(name)?)?;
-        }
-        Ok(())
-    }
-
-    /// All ".class" entry names, in internal form without the extension
-    /// (e.g. "com/foo/Bar"). Used to register the jar's packages like a dir.
-    pub fn class_names(&self) -> Vec<String> {
-        let added = self.versioned.keys().filter(|name| !self.contains(name));
-        self.names.iter().filter(|name| !name.starts_with("META-INF/")).chain(added)
-            .filter(|n| n.ends_with(".class") && !n.ends_with("module-info.class"))
-            .map(|n| n[..n.len() - ".class".len()].to_owned())
-            .collect()
-    }
 }
 
 /// Inflate a raw (headerless, "nowrap") DEFLATE stream — the form ZIP stores —

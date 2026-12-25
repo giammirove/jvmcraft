@@ -10,7 +10,7 @@ use crate::compiler::broker::CompileBroker;
 use crate::compiler::ci::signature::BasicType;
 use crate::compiler::code::{debug_info::CallInfo, nmethod::{Nmethod, ValueSource}};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock};
-use crate::vm;
+use crate::runtime::jvm::vm;
 
 /// What a JavaThread has for compiled code.
 #[repr(C)]

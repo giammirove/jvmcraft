@@ -257,6 +257,8 @@ impl MethodInfo {
     self.access_flags
   }
 
+  pub(crate) fn raw_type_annotations(&self) -> Option<&[u8]> { self.attributes.raw_type_annotations() }
+
   pub fn get_raw_annotations(&self) -> Option<&[u8]> {
     self.attributes.raw_annotations()
   }
@@ -268,6 +270,10 @@ impl MethodInfo {
   pub fn get_annotation_default(&self) -> Option<&[u8]> {
     self.attributes.raw_annotation_default()
   }
+
+  pub(crate) fn is_final(&self) -> bool { self.access_flags & 0x0010 != 0 }
+
+  pub(crate) fn is_protected(&self) -> bool { self.access_flags & 0x0004 != 0 }
 
   pub fn is_public(&self) -> bool {
     (self.access_flags & 0x0001) != 0

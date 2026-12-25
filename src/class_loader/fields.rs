@@ -100,6 +100,8 @@ impl FieldInfo {
     &self.attributes
   }
 
+  pub(crate) fn raw_type_annotations(&self) -> Option<&[u8]> { self.attributes.raw_type_annotations() }
+
   pub fn get_raw_annotations(&self) -> Option<&[u8]> {
     self.attributes.raw_annotations()
   }
@@ -111,7 +113,6 @@ impl FieldInfo {
     (0..self.attributes.len()).any(|i| matches!(self.attributes.get(i).get_info(),
       AttributeInfoInfoEnum::RuntimeVisibleAnnotations(annotations) if annotations.has_annotation("Ljdk/internal/vm/annotation/Stable;")))
   }
-  #[cfg(jit)]
   pub(crate) fn is_final(&self) -> bool { self.get_access_flags() & 0x0010 != 0 }
   pub(crate) fn is_volatile(&self) -> bool { self.get_access_flags() & 0x0040 != 0 }
 

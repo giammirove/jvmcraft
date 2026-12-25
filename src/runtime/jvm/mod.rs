@@ -1,4 +1,5 @@
 mod bytecode;
+pub(crate) mod class_access;
 mod backtrace;
 mod exceptions;
 mod frames;
@@ -104,12 +105,10 @@ pub struct SharedJVM {
     /// written when a <clinit> fails, so it must be a concurrent set.
     pub(crate) erroneous_classes: dashmap::DashSet<String>,
     /// Where the user's classes are: java.class.path.
-    pub(crate) class_path: std::sync::OnceLock<String>,
     pub(crate) next_thread_id: std::sync::atomic::AtomicI64,
     /// Storage slot id of the boot loader's unnamed Module oop in the heap's
     /// `VmGlobal` OopStorage (NOT the oop itself — the oop lives in the storage
     /// the collector roots wholesale; D1). `None` until first set.
-    pub(crate) boot_loader_unnamed_module: Option<u32>,
     /// Universe::main_thread_group, in the same storage.
     pub(crate) main_thread_group: std::sync::OnceLock<u32>,
     /// The objects of java.lang.management, in the same storage: managers and pools.
@@ -1143,8 +1142,8 @@ impl JavaThread {
             let Some(method) = vframe.method().filter(|m| m.is_scoped()) else { continue };
             // classFileParser honours @Scoped only for privileged (boot /
             // platform loader = named JDK module) classes.
-            let pkg = vframe.class_name().rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if vm!(self, class_loader).modulemanager.boot_package_location(pkg).is_none() {
+            // SAFETY: classes stay as long as the VM.
+            if !unsafe { &*method.holder() }.is_privileged() {
                 continue;
             }
             return match vframe {
@@ -1421,12 +1420,6 @@ impl JavaThread {
         #[cfg(jit)]
         if let Some(broker) = vm!(self, compile_broker) { broker.oops_do(&mut roots); }
         check_src(&roots, m0, "compiled code");
-        // NOTE: the boot loader's unnamed Module oop is no longer rooted here.
-        // It now lives in the heap's `VmGlobal` OopStorage (D1) and is rooted
-        // wholesale by `collect_heap_roots` → `OopStorageSet::strong_oops_do`.
-        // SharedJVM.boot_loader_unnamed_module now
-        // holds only the stable storage SLOT ID, not the oop — so there is no
-        // bare-oop field left to hand-scan (the D0 gap is designed out).
         let m1 = roots.len();
         vm_direct!(self, thread_registry).collect_gc_roots(&mut roots, self_tid);
         check_src(&roots, m1, "thread_registry");
@@ -1656,11 +1649,9 @@ impl JVM {
             nativememory: NativeMemory::new(),
             nativelibs: super::nativelibs::NativeLibManager::new(),
             erroneous_classes: dashmap::DashSet::new(),
-            class_path: std::sync::OnceLock::new(),
             // ThreadIdentifier. The class library has chosen that of the main thread:
             // `create_main_thread` goes on behind it.
             next_thread_id: std::sync::atomic::AtomicI64::new(1),
-            boot_loader_unnamed_module: None,
             main_thread_group: std::sync::OnceLock::new(),
             memory_beans: std::sync::OnceLock::new(),
             logging_handle: None,
@@ -1724,18 +1715,16 @@ impl JVM {
         // Per-JVM flag must be set BEFORE bootstrap (daemons spawn during boot).
         jvm.set_threads_enabled(threads_enabled);
 
-        if bootstrap {
-            jvm.bootstrap(user_dir)?;
-        } else {
-            jvm.bootstrap_mock(user_dir)?;
-        }
+        // The boot loader finds the classes of the tests.
+        vm!(jvm, class_loader).boot_append = split_path(user_dir);
+        if bootstrap { jvm.bootstrap()?; } else { jvm.bootstrap_primitive_types()?; }
         #[cfg(jit)]
         if crate::compiler::options::is_enabled() { jvm.start_compiler()?; }
 
         Ok(jvm)
     }
 
-    pub fn build(user_dir: &str, class_names: Vec<String>) -> Result<JVM> {
+    pub fn build(class_names: Vec<String>) -> Result<JVM> {
         let mut classes = ClassLoader::new();
         for class_name in class_names {
             classes.add(class_name)?;
@@ -1746,7 +1735,8 @@ impl JVM {
         vm!(jvm, heap).set_loader_ptr(vm!(jvm, class_loader));
         vm!(jvm, heap).init_prim_array_klasses(vm!(jvm, class_loader));
 
-        jvm.bootstrap(user_dir)?;
+        vm!(jvm, class_loader).boot_append = split_path(&super::arguments::arguments().boot_class_path_append);
+        jvm.bootstrap()?;
 
         Ok(jvm)
     }
@@ -1838,118 +1828,9 @@ impl JavaThread {
         Ok(())
     }
 
-    fn bootstrap_user_module(&mut self, module_name: &str, user_dir: &str) -> Result<()> {
-        // The classpath may be a single dir/jar OR a `:`-separated list of them
-        // (real-JVM multi-entry classpath, e.g. Minecraft's 44 bundled jars).
-        // Register each entry as its own module location so load_class can find
-        // classes across all of them. The first entry keeps `module_name`
-        // ("usermodule") for compatibility; extras get "usermodule$N".
-        let entries: Vec<&str> = user_dir.split(':').filter(|s| !s.is_empty()).collect();
-        for (i, entry) in entries.iter().enumerate() {
-            let name = if i == 0 { module_name.to_owned() } else { format!("{module_name}${i}") };
-            self.bootstrap_user_module_entry(&name, entry)?;
-        }
-        Ok(())
-    }
-
-    fn bootstrap_user_module_entry(&mut self, module_name: &str, user_dir: &str) -> Result<()> {
-        // MUST load the modules before anything else (used during class resolution !)
-        let packages = get_classnames_in_module(user_dir);
-        let is_boot = super::modulemanager::is_boot_append(module_name);
-
-        // Pre-register packages so class loading during alloc_obj can find them
-        vm!(self, class_loader)
-            .modulemanager
-            .register_packages(module_name, &packages);
-
-        let module_java_base_ref = vm!(self, heap)
-            .alloc_obj( vm_mut!(self, class_loader), "java/lang/Module")?;
-
-        vm!(self, class_loader).modulemanager.add(
-            module_java_base_ref,
-            module_name,
-            true,
-            is_boot,
-            None,
-            user_dir.to_owned(),
-            packages.clone(),
-        );
-
-        let module_java_base = vm!(self, heap).get_obj_view(module_java_base_ref)?;
-
-        // Null is the boot loader.
-        if is_boot { return Ok(()); }
-        // Set the module's classLoader to AppClassLoader
-        let app_cl = vm!(self, class_loader)
-            .get("java/lang/ClassLoader")
-            .ok()
-            .and_then(|c| c.get_static_field("scl").ok().copied());
-        if let Some(cl) = app_cl {
-            module_java_base.put_field("loader", cl)?;
-        }
-
-        Ok(())
-    }
-
-    fn load_module(&mut self, module_name: &str) -> Result<()> {
-        let path = format!("{}/{}", super::arguments::modules(), module_name);
-
-        // MUST load the modules before anything else (used during class resolution !)
-        let packages = if module_name == "unnamed" {
-            vec![]
-        } else {
-            get_classnames_in_module(&path)
-        };
-
-        // Pre-register packages so class loading during alloc_obj can find them
-        vm!(self, class_loader)
-            .modulemanager
-            .register_packages(module_name, &packages);
-
-        let module_ref = vm!(self, heap)
-            .alloc_obj( vm_mut!(self, class_loader), "java/lang/Module")?;
-
-        vm!(self, class_loader).modulemanager.add(
-            module_ref,
-            module_name,
-            true,
-            module_name == "java.base",
-            None,
-            path.clone(),
-            packages.clone(),
-        );
-
-        // setup primitive types since they are needed
-        self.bootstrap_primitive_types()?;
-
-        Ok(())
-    }
-
-    // setup bootstrap class loader and relatives modules (java.base, etc)
-    fn bootstrap_java_base(&mut self) -> Result<()> {
-        self.load_module("java.base")
-    }
-
-    // TODO: any module but java.base should be lazily loaded
-    fn bootstrap_jdk_net(&mut self) -> Result<()> {
-        self.load_module("jdk.net")
-    }
-
-    fn bootstrap(&mut self, user_dir: &str) -> Result<()> {
+    fn bootstrap(&mut self) -> Result<()> {
         debug!("[-] Bootstrap");
-        let _ = vm!(self, class_path).set(user_dir.to_string());
-
-        self.bootstrap_java_base()?;
-        // TODO: this should be called only if needed
-        self.bootstrap_jdk_net()?;
-
-        // create unnamed module, must be after java base init
-        self.load_module("unnamed")?;
-
-        // Before the class path, as the boot loader is asked first.
-        let append = &super::arguments::arguments().boot_class_path_append;
-        self.bootstrap_user_module(super::modulemanager::BOOT_APPEND, append)?;
-        self.bootstrap_user_module("usermodule", user_dir)?;
+        self.bootstrap_primitive_types()?;
 
         self.init_class("java/lang/String")?;
         // java_lang_String::set_compact_strings, after the static initializer.
@@ -2017,16 +1898,6 @@ impl JavaThread {
             vm_direct!(self, thread_registry).add_handle(handle);
           }
         }
-
-        Ok(())
-    }
-
-    fn bootstrap_mock(&mut self, user_dir: &str) -> Result<()> {
-        debug!("[-] Bootstrap Mock");
-
-        self.bootstrap_java_base()?;
-
-        self.bootstrap_user_module("usermodule", user_dir)?;
 
         Ok(())
     }
@@ -2108,15 +1979,6 @@ impl JavaThread {
         self.thread_obj
     }
 
-    pub(crate) fn set_boot_loader_unnamed_module(&mut self, module_ref: ju4) {
-        // Route the oop into the VmGlobal OopStorage (rooted wholesale by the
-        // collector); remember only its stable slot id here. D1.
-        let prev = *vm!(self, boot_loader_unnamed_module);
-        let slot = vm!(self, heap).set_boot_unnamed_module(prev, module_ref);
-        *vm!(self, boot_loader_unnamed_module) = Some(slot);
-        vm!(self, class_loader).modulemanager.set_boot_unnamed_module(module_ref);
-    }
-
     /// Convert a type-erased Report into a heap-allocated PendingException.
     /// This is the ONLY place that downcasts — called once per exception, never on the hot path.
     #[inline(never)]
@@ -2171,28 +2033,6 @@ impl JavaThread {
     #[allow(dead_code)]
     pub fn run(&mut self) -> Result<()> {
         self.run_dispatch()
-    }
-
-    /// LauncherHelper.checkAndLoadMain: initialize the class whose main method the launcher
-    /// calls, and look for that. False: there is none, or that threw, which is reported.
-    pub fn initialize_main_class(&mut self, class_name: &str, method_name: &str, descriptor: &str) -> bool {
-        self.publish_main_thread();
-        let name = class_name.replace('/', ".");
-        if let Err(e) = self.init_class(class_name) {
-            let exception = self.report_to_exception(&e).0;
-            if vm!(self, heap).classname_of(exception) == "java/lang/ClassNotFoundException" {
-                eprintln!("Error: Could not find or load main class {name}\nCaused by: java.lang.ClassNotFoundException: {name}");
-            } else {
-                self.dispatch_uncaught_exception(exception);
-            }
-            return false;
-        }
-        if vm!(self, class_loader).resolve_method_ptr(class_name, method_name, descriptor, false).is_none() {
-            eprintln!("Error: Main method not found in class {name}, please define the main method as:\n   \
-                public static void main(String[] args)\nor a JavaFX application class must extend javafx.application.Application");
-            return false;
-        }
-        true
     }
 
     fn publish_main_thread(&self) {
@@ -3735,6 +3575,8 @@ impl JavaThread {
         }
     }
 }
+
+fn split_path(path: &str) -> Vec<String> { path.split(':').filter(|entry| !entry.is_empty()).map(str::to_owned).collect() }
 
 #[cfg(test)]
 mod tests {

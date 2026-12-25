@@ -17,7 +17,7 @@ use crate::compiler::ci::call_site::{CallTarget, Linker};
 use crate::compiler::code::{cache::CodeCache, nmethod::Nmethod};
 use crate::compiler::FROM_COMPILED_ENTRY_OFFSET;
 use crate::runtime::{jvm::JavaThread, types::{FieldRef, Oop}};
-use crate::vm;
+use crate::runtime::jvm::vm;
 use fxhash::FxHashMap as HashMap;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicPtr, Ordering};

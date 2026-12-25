@@ -29,7 +29,7 @@ use crate::runtime::oopmap::bytecodes::instruction_length_at;
 use crate::runtime::types::{ElemType, FieldRef, KlassPtr, Oop, Slot};
 use crate::runtime::jvm::vm_direct;
 use crate::utils::ju4;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use color_eyre::eyre::{eyre, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -9,7 +9,7 @@
 use super::frames::{CompiledFrame, JavaFrameAnchor};
 use crate::class_loader::class_file::ClassFile;
 use crate::runtime::jvm::JavaThread;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Run VM code for the compiled method whose stack pointer was `last_sp` before the

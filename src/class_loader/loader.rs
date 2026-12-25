@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     class_file,
-    runtime::{errors, modulemanager::ModuleManager, types},
+    runtime::{errors, modules::{package_of, Dictionaries, ModuleEntry, JAVA_BASE}, types},
     utils::{dotclass_to_class, ju2},
 };
 
@@ -47,12 +47,17 @@ type Code = (Arc<str>, u16, u16, Arc<Vec<u8>>, bool, bool);
 
 #[derive(Debug)]
 pub struct ClassLoader {
-    pub(crate) modulemanager: ModuleManager,
     classes: std::sync::RwLock<Vec<ClassBox>>,
     classes_by_name: FxDashMap<String, u32>,
     /// By name: what the VM calls the other classes of that name, of other loaders.
     pub(crate) namesakes: FxDashMap<String, Vec<String>>,
-    pub(crate) built_in: &'static Dictionary,
+    pub(crate) boot: &'static Dictionary,
+    pub(crate) java_base: &'static ModuleEntry,
+    /// Those of the loaders in Java.
+    pub(crate) dictionaries: Dictionaries,
+    /// Directories and jars of -Xbootclasspath/a, and which of them a package comes from.
+    pub(crate) boot_append: Vec<String>,
+    append_locations: FxDashMap<String, String>,
     /// By the address of a class and the index in its constant pool.
     pub(crate) resolution_errors: FxDashMap<(usize, u16), crate::runtime::jvm::system_dictionary::ResolutionError>,
     // CP method_ref resolution cache: (class_ptr, cp_index) → (class, name, desc)
@@ -96,14 +101,18 @@ impl ClassLoader {
     pub fn intern(&self, s: &str) -> Arc<str> { super::symbols::intern(s) }
 
     pub fn new() -> Self {
+        let boot = Dictionary::new(true, false);
         ClassLoader {
-            modulemanager: ModuleManager::new(),
             // The lock protects the index even when its backing allocation moves.
             // Each boxed ClassFile keeps its address for the lifetime of the loader.
             classes: std::sync::RwLock::new(Vec::with_capacity(16384)),
             classes_by_name: FxDashMap::with_capacity_and_hasher(16384, FxBuildHasher::default()),
             namesakes: FxDashMap::default(),
-            built_in: Dictionary::new(true),
+            boot,
+            java_base: boot.modules.add_java_base(),
+            dictionaries: Dictionaries::default(),
+            boot_append: vec![],
+            append_locations: FxDashMap::default(),
             resolution_errors: FxDashMap::default(),
             method_ref_cache: FxDashMap::with_capacity_and_hasher(8192, FxBuildHasher::default()),
             method_resolve_cache: FxDashMap::with_capacity_and_hasher(8192, FxBuildHasher::default()),
@@ -111,7 +120,7 @@ impl ClassLoader {
             private_probe_cache: FxDashMap::with_capacity_and_hasher(8192, FxBuildHasher::default()),
             method_handle_intrinsics: FxDashMap::default(),
             jar_cache: FxDashMap::with_capacity_and_hasher(64, FxBuildHasher::default()),
-            load_lock: crate::runtime::sync::ReentrantMutex::new(),
+            load_lock: crate::runtime::sync::ReentrantMutex::new(crate::runtime::sync::Rank::Classes),
         }
     }
 
@@ -164,7 +173,12 @@ impl ClassLoader {
     /// so its methods and fields are complete before.
     fn publish(&self, name: String, mut class: ClassBox) -> u32 {
         class.link_method_holders();
-        class.constant_pool.dictionary.get_or_insert(self.built_in);
+        let dictionary = *class.constant_pool.dictionary.get_or_insert(self.boot);
+        if let Some(package) = class.package() {
+            // InstanceKlass::set_package: one that no module has is in the unnamed one.
+            if dictionary.modules.package(package).is_none() && self.java_base.module() != 0 { dictionary.modules.add_packages(dictionary.modules.unnamed, vec![package.to_owned()]); }
+            if let Some(entry) = dictionary.modules.package(package) { entry.has_classes.store(true, std::sync::atomic::Ordering::Release); }
+        }
         // Before its field layout is ever computed.
         Self::inject_vm_fields(&mut class);
         let id = {
@@ -253,85 +267,88 @@ impl ClassLoader {
         let class = if name.starts_with("[") {
             class_file::ClassFile::create_array(name.to_string())?
         } else {
-            self.read_class(name)?
+            self.read_class(name)?.ok_or_else(|| eyre!("ClassNotFoundException: {}", name))?
         };
 
         self.add_read_class(name, ClassBox::new(class)?)
     }
 
-    /// The class file that the built-in loaders have for this name.
-    fn read_class(&mut self, name: &str) -> Result<ClassFile> {
-        // Resolve the class from a directory OR a jar location, whichever the
-        // location denotes (parse_class_at handles both). Order: the module
-        // the class maps to; then every registered module location; then a
-        // JMODS subdir scan for not-yet-loaded modules (always directories).
-        let mut parsed: Option<ClassFile> = None;
-        if let Ok(module) = self.modulemanager.get_module_by_class(name) {
-            // ClassLoader::load_class: --patch-module comes first.
-            for location in crate::runtime::arguments::arguments().patches_of(module.get_name()).chain([module.get_location()]) {
-                parsed = self.parse_class_at(location, name)?;
-                if parsed.is_some() { break; }
+    /// ClassLoader::load_class: the class file that the boot loader has for this name.
+    fn read_class(&self, name: &str) -> Result<Option<ClassFile>> {
+        use crate::runtime::arguments::{arguments, modules};
+        // Until java.base is defined, all classes are in it.
+        let module = match package_of(name).and_then(|p| self.boot.modules.package(p)) {
+            _ if self.java_base.module() == 0 => Some(JAVA_BASE),
+            entry => entry.and_then(|p| p.module.name.as_deref()),
+        };
+        if let Some(module) = module {
+            for patch in arguments().patches_of(module) {
+                if let Some(class) = self.parse_class_at(patch, name)? { return Ok(Some(class)); }
+            }
+            if let Some(class) = self.parse_class_at(&format!("{}/{module}", modules()), name)? { return Ok(Some(class)); }
+        }
+        // -Xbootclasspath/a
+        for location in &self.boot_append {
+            if let Some(class) = self.parse_class_at(location, name)? {
+                if let Some(package) = package_of(name) { self.append_locations.entry(package.to_owned()).or_insert_with(|| location.clone()); }
+                return Ok(Some(class));
             }
         }
-        if parsed.is_none() {
-            for loc in self.modulemanager.get_all_locations() {
-                let loc = loc.to_owned();
-                if let Some(cf) = self.parse_class_at(&loc, name)? {
-                    parsed = Some(cf);
-                    break;
-                }
-            }
-        }
-        if parsed.is_none() {
-            let jmods = crate::runtime::arguments::modules();
-            if !jmods.is_empty() {
-                if let Ok(entries) = std::fs::read_dir(jmods) {
-                    for entry in entries.flatten() {
-                        if entry.path().is_dir() {
-                            let candidate =
-                                format!("{}/{}.class", entry.path().display(), name);
-                            if std::path::Path::new(&candidate).exists() {
-                                parsed = Some(class_file::ClassFile::parse(candidate)?);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        parsed.ok_or_else(|| eyre!("ClassNotFoundException: {}", name))
+        Ok(None)
     }
 
-    /// The class of this name for the built-in loaders, loaded: what the VM calls it. Another loader's
-    /// can have the name already.
-    pub(crate) fn load_built_in(&mut self, name: &str) -> Result<String> {
-        if let Some(known) = self.built_in.find(name) { return Ok(known); }
-        let is_taken = |loader: &Self| loader.find_loaded_class(name).is_some_and(ClassFile::is_of_java_loader);
-        if !is_taken(self) {
-            let _lock = self.lock();
-            if !is_taken(self) {
-                self.load_class(name)?;
-                return Ok(name.to_owned());
-            }
-        }
+    /// The class of this name for the boot loader, loaded: what the VM calls it. Another loader's can
+    /// have the name already.
+    pub(crate) fn load_boot(&mut self, name: &str) -> Result<String> {
+        self.find_boot(name)?.ok_or_else(|| eyre!("ClassNotFoundException: {}", name))
+    }
+
+    /// JVM_FindClassFromBootLoader
+    pub(crate) fn find_boot(&mut self, name: &str) -> Result<Option<String>> {
+        if let Some(known) = self.boot.find(name) { return Ok(Some(known)); }
+        if self.find_loaded_class(name).is_some_and(|c| !c.is_of_java_loader()) { return Ok(Some(name.to_owned())); }
         let _lock = self.lock();
-        if let Some(known) = self.built_in.find(name) { return Ok(known); }
-        let mut class = ClassBox::new(self.read_class(name)?)?;
+        if let Some(known) = self.boot.find(name) { return Ok(Some(known)); }
+        let is_taken = match self.find_loaded_class(name) {
+            Some(class) if !class.is_of_java_loader() => return Ok(Some(name.to_owned())),
+            other => other.is_some(),
+        };
+        let Some(class) = self.read_class(name)? else { return Ok(None) };
+        let mut class = ClassBox::new(class)?;
+        if !is_taken {
+            self.add_read_class(name, class)?;
+            return Ok(Some(name.to_owned()));
+        }
         let vm_name = namesake(name, &class);
         class.rename(vm_name.clone())?;
         self.add_read_class(&vm_name, class)?;
         self.namesakes.entry(name.to_owned()).or_default().push(vm_name.clone());
-        Ok(self.built_in.add(name, &vm_name))
+        Ok(Some(self.boot.add(name, &vm_name)))
     }
 
-    /// Adds a class of the built-in loaders.
+    /// ClassLoader::get_system_package: where the package comes from, if the boot loader has a class of it.
+    pub(crate) fn boot_package_location(&self, package: &str) -> Option<String> {
+        let entry = self.boot.modules.package(package)?;
+        if !entry.has_classes.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        if entry.module.name.is_some() { return entry.module.location(); }
+        self.append_locations.get(package).map(|l| l.clone())
+    }
+
+    /// The modules of all loaders as roots of the collector.
+    pub(crate) fn collect_module_roots(&self, roots: &mut Vec<*mut crate::utils::ju4>) {
+        self.boot.modules.collect_gc_roots(roots);
+        // SAFETY: the collector has stopped all threads, and a stopped one can hold the lock.
+        for dictionary in unsafe { &*self.dictionaries.data_ptr() } { dictionary.modules.collect_gc_roots(roots); }
+    }
+
+    /// Adds a class of the boot loader.
     fn add_read_class(&mut self, name: &str, mut class: ClassBox) -> Result<()> {
         // Its supertypes are theirs, too.
         let is_taken = |loader: &Self, name: &str| loader.find_loaded_class(name).is_some_and(ClassFile::is_of_java_loader);
         let interfaces = class.get_interfaces_arc();
         if is_taken(self, class.get_parent_name()) || interfaces.iter().any(|i| is_taken(self, i)) {
-            let superclass = self.load_built_in(class.get_parent_name())?;
-            let interfaces = interfaces.iter().map(|i| self.load_built_in(i)).collect::<Result<_>>()?;
+            let superclass = self.load_boot(class.get_parent_name())?;
+            let interfaces = interfaces.iter().map(|i| self.load_boot(i)).collect::<Result<_>>()?;
             class.set_supers(superclass, interfaces);
         }
         let id = self.publish(name.to_string(), class);
@@ -1656,6 +1673,7 @@ impl ClassLoader {
             "java/lang/invoke/ResolvedMethodName" => class.add_synthetic_instance_field_typed("vmtarget", "J"),
             // HotSpot injects java.lang.Class.klass (the mirror's Klass*, null
             // for primitive mirrors). Raw `J`, not an oop: the GC never follows it.
+            "java/lang/Module" => class.add_synthetic_instance_field_typed("module_entry", "J"),
             "java/lang/ClassLoader" => class.add_synthetic_instance_field_typed("loader_data", "J"),
             "java/lang/Class" => {
                 class.add_synthetic_instance_field_typed("klass", "J");

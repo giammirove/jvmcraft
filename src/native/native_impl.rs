@@ -1,4 +1,4 @@
-use crate::runtime::arguments::{arguments, java_home, modules};
+use crate::runtime::arguments::{arguments, java_home};
 use crate::{
   runtime::{errors, jvm::*, types},
   utils::{get_argument_classnames, ju4},
@@ -44,7 +44,8 @@ impl JavaThread {
     let java_home = java_home();
     let (user_name, user_home) = user_name_and_home();
     let user_dir = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-    let class_path = vm!(self, class_path).get().map_or("", |path| path);
+    let class_path = &arguments().class_path;
+    let boot_append = vm!(self, class_loader).boot_append.join(":");
     // os::init_system_properties_values
     let java_library = match std::env::var("LD_LIBRARY_PATH") {
       Ok(path) => format!("{path}:{DEFAULT_LIBRARY_PATH}"),
@@ -100,7 +101,7 @@ impl JavaThread {
       // the class library) puts them during initPhase1, as in HotSpot.
       ("java.home", java_home),
       ("java.class.path", class_path),
-      ("jdk.boot.class.path.append", &arguments().boot_class_path_append),
+      ("jdk.boot.class.path.append", &boot_append),
       ("user.home", &user_home),
       ("user.dir", &user_dir),
       ("java.library.path", &java_library),
@@ -764,9 +765,7 @@ impl JavaThread {
   }
 
   pub(crate) fn exec_set_boot_loader_unnamed_module0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let module_ref = args.params[0].as_ref();
-
-    self.set_boot_loader_unnamed_module(module_ref);
+    vm!(self, heap).set_boot_unnamed_module(args.params[0].as_ref());
 
     Ok(types::Slot::NONE)
   }
@@ -1074,7 +1073,6 @@ impl JavaThread {
     let mut class = internal_name.clone();
     if let Some(element) = element {
       if loader.is_null() {
-        if !vm!(self, class_loader).modulemanager.is_boot_class(element) { return Err(not_found(self, &internal_name)); }
         match self.resolve_or_null(0, &internal_name) {
           Ok(found) => class = found.expect("an error otherwise"),
           Err(e) => return Err(if e.to_string().starts_with("ClassNotFoundException: ") { not_found(self, &internal_name) } else { e }),
@@ -1635,166 +1633,12 @@ impl JavaThread {
 
   }
 
-  pub(crate) fn exec_native_define_module0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let packages_arr = args.params[4].as_ref(); // [Ljava/lang/Object;
-    let location_obj = args.params[3].as_ref(); // location String (can be null)
-    let version_obj = args.params[2].as_ref(); // version String (can be null)
-    let is_open = args.params[1].as_int(); // boolean 1/0
-    let module_obj = args.params[0].as_ref(); // this Module object
-
-    // Get module name from the Module object's 'name' field
-    let name_field = vm!(self, heap).get_obj_view(module_obj)?.get_field("name")?;
-    let module_name = if !name_field.is_null() {
-      vm!(self, heap).get_string(name_field.as_ref())?
-    } else {
-      "unnamed".to_string()
-    };
-
-    let version = if version_obj != 0 {
-      Some(vm!(self, heap).get_string(version_obj)?)
-    } else {
-      None
-    };
-
-    let _location = if location_obj != 0 {
-      vm!(self, heap).get_string(location_obj).unwrap_or_default()
-    } else {
-      String::new()
-    };
-
-    let mut packages = Vec::new();
-
-    if packages_arr != 0 {
-      let array = vm!(self, heap).get_array_view(packages_arr)?;
-
-      for elem in array.refs() {
-        let elem_ref = elem.as_ref();
-
-        if elem_ref != 0 {
-          let pkg_name = vm!(self, heap).get_string(elem_ref)?;
-
-          packages.push(pkg_name);
-        }
-      }
-    }
-
-    // Use JMODS filesystem path as location (for class loading)
-    let fs_location = format!("{}/{}", modules(), module_name);
-    let is_boot = vm!(self, heap).get_obj_view(module_obj)?.get_field("loader")?.is_null();
-    vm!(self, class_loader).modulemanager.add(
-      module_obj,
-      &module_name,
-      is_open != 0,
-      is_boot,
-      version,
-      fs_location,
-      packages,
-    );
-
-    // Ensure the Module Java object has its 'name' field set
-    let name_str = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &module_name)?;
-    vm!(self, heap).get_obj_view(module_obj)?.put_field("name", types::Slot::obj_ref(name_str))?;
-
-    // Like HotSpot's patch_javabase_entries: only java.base patches previously
-    // loaded class mirrors. Other modules' classes get the correct module at load time.
-    if module_name == "java.base" {
-      let class_names: Vec<String> = vm!(self, heap).get_class_names_iter().into_iter()
-        .filter(|cn| {
-          // A primitive type isn't in a package.
-          let of = if crate::runtime::types::is_primitive(cn) { "java/lang/Object" } else { cn };
-          vm!(self, class_loader).modulemanager.get_module_by_class(of).is_ok_and(|m| m.get_name() == module_name)
-        })
-        .collect();
-      for cn in &class_names {
-        if let Some(class_ref) = vm!(self, heap).get_class_ref(cn) {
-          let _ = vm!(self, heap).get_obj_view(class_ref)
-            .and_then(|obj| obj.put_field("module", types::Slot::obj_ref(module_obj)));
-        }
-      }
-    }
-
-    Ok(types::Slot::NONE)
-  }
-
   pub(crate) fn exec_native_long_bits_to_double(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let bits = args.params[0].as_long();
 
     let value = f64::from_bits(bits as u64);
 
     Ok(types::Slot::double(value))
-  }
-
-  pub(crate) fn exec_native_add_reads0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let target_module_ref = args.params[1].as_ref(); // other
-    let source_module_ref = args.params[0].as_ref(); // 'this' module
-    if source_module_ref == 0 || target_module_ref == 0 {
-      // Should not crash on null
-      return Ok(types::Slot::NONE);
-    }
-
-    // Modules are keyed by NAME now (1:1 with HotSpot's ModuleEntryTable keyed by
-    // Symbol name), so resolve each oop→name by reading the Module.name field off
-    // the oop (moves with the object; no oop-keyed table). The reads list holds
-    // target module NAMES (HotSpot: ModuleEntry*), not oops.
-    let source_name = self.module_name_from_oop(source_module_ref)?;
-    let target_name = self.module_name_from_oop(target_module_ref)?;
-    vm!(self, class_loader).modulemanager.with_module_mut(&source_name, |m| m.add_read(target_name))?;
-
-    Ok(types::Slot::NONE)
-  }
-
-  pub(crate) fn exec_native_add_exports_to_all0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let package_name_ref = args.params[1].as_ref(); // String
-    let module_ref = args.params[0].as_ref(); // Module
-    let package_name = vm!(self, heap).get_string(package_name_ref)?;
-
-    let module_name = self.module_name_from_oop(module_ref)?;
-    vm!(self, class_loader).modulemanager.with_module_mut(&module_name, |m| m.add_export_all(package_name))?;
-
-    Ok(types::Slot::NONE)
-  }
-
-  /// All unnamed modules are one entry here.
-  pub(crate) fn exec_native_add_exports_to_all_unnamed0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let package_name = vm!(self, heap).get_string(args.params[1].as_ref())?;
-    let module_name = self.module_name_from_oop(args.params[0].as_ref())?;
-    vm!(self, class_loader).modulemanager.with_module_mut(&module_name, |m| m.add_export_to_module("unnamed".to_owned(), package_name))?;
-    Ok(types::Slot::NONE)
-  }
-
-  pub(crate) fn exec_native_add_exports0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let target_ref = args.params[2].as_ref(); // Module (can be null for unconditional export)
-    let package_name_ref = args.params[1].as_ref(); // String
-    let source_ref = args.params[0].as_ref(); // Module
-
-    let package_name = vm!(self, heap).get_string(package_name_ref)?;
-
-    let source_name = self.module_name_from_oop(source_ref)?;
-    if target_ref == 0 {
-      // Unconditional export (to all modules)
-      vm!(self, class_loader).modulemanager.with_module_mut(&source_name, |m| m.add_export_all(package_name))?;
-    } else {
-      // Qualified export (to specific module) — exports keyed by target module NAME.
-      let target_name = self.module_name_from_oop(target_ref)?;
-      vm!(self, class_loader).modulemanager.with_module_mut(&source_name, |m| m.add_export_to_module(target_name, package_name))?;
-    }
-
-    Ok(types::Slot::NONE)
-  }
-
-  /// Resolve a java.lang.Module oop to its module name by reading the Module.name
-  /// String field off the oop. Modules are keyed by name (1:1 with HotSpot's
-  /// ModuleEntryTable keyed by Symbol), so callers holding only the oop resolve it
-  /// here — a field access that moves with the object, never an oop-keyed table.
-  fn module_name_from_oop(&mut self, module_ref: ju4) -> Result<String> {
-    let name_field = vm!(self, heap).get_obj_view(module_ref)?.get_field("name")?;
-    // A Module with a null `name` is the UNNAMED module — HotSpot's addReads0
-    // handles name_oop == nullptr explicitly. define_module0 registers it under
-    // "unnamed", so resolve to the SAME key here (not an error).
-    if name_field.is_null() {
-      return Ok("unnamed".to_string());
-    }
-    vm!(self, heap).get_string(name_field.as_ref())
   }
 
   pub(crate) fn exec_native_fileoutputstream_write_bytes(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {

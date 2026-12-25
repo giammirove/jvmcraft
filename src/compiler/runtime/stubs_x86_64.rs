@@ -26,7 +26,7 @@ use crate::compiler::ci::signature::{BasicType, Signature};
 use crate::compiler::{code::cache::CodeCache, code::nmethod::Nmethod, Bailout, FROM_COMPILED_ENTRY_OFFSET};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock, types::{Oop, Slot}};
 use crate::utils::ju4;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use color_eyre::eyre::Result;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicPtr, Ordering};

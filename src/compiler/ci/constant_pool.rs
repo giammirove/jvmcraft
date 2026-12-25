@@ -4,6 +4,7 @@
 //! An entry that the interpreter hasn't resolved is looked up among the loaded
 //! classes.
 
+use crate::runtime::jvm::class_access::verify_class_access;
 use super::Unavailable::{self, Unresolved};
 use super::Ci;
 use super::objects::FieldValue;
@@ -36,7 +37,7 @@ impl Ci {
     /// has a value. The number: so many dimensions of an array there are stable, too.
     pub(crate) fn constant_field(&self, holder: &ClassFile, entry: &FieldEntry, object: usize) -> Option<(FieldValue, usize)> {
         let field = holder.get_fields().iter().find(|f| !f.is_static() && f.get_name() == &*entry.name && f.get_descriptor() == &*entry.descriptor)?;
-        let is_stable = field.has_stable_annotation() && self.is_privileged(holder);
+        let is_stable = field.has_stable_annotation() && holder.is_privileged();
         if !(is_stable || field.is_final() && trusts_final_fields(holder)) { return None; }
         let value = self.field_value(object, entry)?;
         if is_stable && value.is_default() || is_set_later(entry, &value) { return None; }
@@ -55,7 +56,12 @@ impl<'a> ConstantPool<'a> {
         // SAFETY: classes stay as long as the VM.
         if let Some(k) = self.holder.resolved_klass(index) { return Ok(unsafe { &*k }); }
         let name = self.holder.resolve_class_name(index as u16).map_err(|_| Unresolved)?;
-        self.class_by_name(&name).ok_or(Unresolved)
+        self.accessible_class(&name)
+    }
+
+    /// ciEnv::get_klass_by_index: one that the holder may not access is as if it weren't loaded.
+    pub(crate) fn accessible_class(&self, name: &str) -> Result<&'a ClassFile, Unavailable> {
+        self.class_by_name(name).filter(|class| verify_class_access(self.holder, class).is_ok()).ok_or(Unresolved)
     }
 
     /// ciEnv::get_klass_by_name: the loaded class that the holder calls so. None also if its loader
@@ -83,7 +89,7 @@ impl<'a> ConstantPool<'a> {
     }
     pub(crate) fn field_entry(&self, index: usize) -> Result<&'a FieldEntry, Unavailable> {
         let (class, name, desc) = self.holder.resolve_field_ref(index as u16).map_err(|_| Unresolved)?;
-        let layout = self.class_by_name(&class).ok_or(Unresolved)?.field_layout_if_built().ok_or(Unresolved)?;
+        let layout = self.accessible_class(&class)?.field_layout_if_built().ok_or(Unresolved)?;
         // Of fields with the same name that of the most derived class comes last.
         layout.entries.iter().rev().find(|e| *e.name == *name && *e.descriptor == *desc).ok_or(Unresolved)
     }
@@ -109,7 +115,7 @@ impl<'a> ConstantPool<'a> {
     /// How many dimensions of the array in a constant static field are stable.
     pub(crate) fn stable_dimensions(&self, index: usize, holder: &ClassFile) -> usize {
         let Ok((_, name, desc)) = self.holder.resolve_field_ref(index as u16) else { return 0 };
-        if !desc.starts_with('[') || !self.vm.is_privileged(holder) { return 0; }
+        if !desc.starts_with('[') || !holder.is_privileged() { return 0; }
         let is_stable = holder.get_fields().iter().any(|f| f.is_static() && f.get_name() == name && f.get_descriptor() == desc && f.has_stable_annotation());
         if is_stable { dimensions(&desc) } else { 0 }
     }
@@ -126,7 +132,7 @@ impl<'a> ConstantPool<'a> {
 
     /// JVMS 5.4.3.2: in the class, its interfaces, its superclass.
     fn find_static_field(&self, class: &str, name: &str, desc: &str) -> Result<(&'a ClassFile, bool), Unavailable> {
-        let class = self.class_by_name(class).ok_or(Unresolved)?;
+        let class = self.accessible_class(class)?;
         self.search_static_field(class.get_name(), name, desc)?.ok_or(Unresolved)
     }
     fn search_static_field(&self, class: &str, name: &str, desc: &str) -> Result<Option<(&'a ClassFile, bool)>, Unavailable> {

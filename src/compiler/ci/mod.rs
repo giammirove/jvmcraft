@@ -72,13 +72,6 @@ impl Ci {
         unsafe { &*self.loader }.find_loaded_class(name)
     }
 
-    /// AnnotationCollector::annotation_index: only classes of the JDK can have the annotations of the VM.
-    pub(crate) fn is_privileged(&self, class: &ClassFile) -> bool {
-        let package = class.get_name().rsplit_once('/').map_or("", |(package, _)| package);
-        // SAFETY: as above.
-        unsafe { &*self.loader }.modulemanager.boot_package_location(package).is_some()
-    }
-
     /// Whether code may use a class without initializing it first.
     pub(crate) fn is_initialized(&self, class: &ClassFile) -> bool {
         // SAFETY: as above.

@@ -11,7 +11,7 @@ use crate::compiler::runtime::vm_calls::TrapReason;
 use crate::compiler::{broker::CompileReason, CompLevel};
 use crate::runtime::jvm::JVM;
 use crate::runtime::types::Slot;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use fxhash::FxHashMap as HashMap;
 
 #[derive(Debug, PartialEq)]

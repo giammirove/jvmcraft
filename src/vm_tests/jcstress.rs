@@ -27,10 +27,10 @@ mod tests {
     }
 
     fn run_jcstress_on(jvm: &mut JVM, class_name: &str, iters: i32) -> i32 {
-        let s1 = crate::vm!(jvm, heap).alloc_string(crate::vm_mut!(jvm, class_loader), class_name).unwrap();
-        let s2 = crate::vm!(jvm, heap).alloc_string(crate::vm_mut!(jvm, class_loader), &iters.to_string()).unwrap();
+        let s1 = crate::runtime::jvm::vm!(jvm, heap).alloc_string(crate::runtime::jvm::vm_mut!(jvm, class_loader), class_name).unwrap();
+        let s2 = crate::runtime::jvm::vm!(jvm, heap).alloc_string(crate::runtime::jvm::vm_mut!(jvm, class_loader), &iters.to_string()).unwrap();
         let elements = vec![types::Slot::obj_ref(s1), types::Slot::obj_ref(s2)];
-        let arr = crate::vm!(jvm, heap).alloc_array("Ljava/lang/String;", elements, 2).unwrap();
+        let arr = crate::runtime::jvm::vm!(jvm, heap).alloc_array("Ljava/lang/String;", elements, 2).unwrap();
         let result = jvm.call_and_resolve_method(
             "JcsRunner", "main", "([Ljava/lang/String;)V",
             &[types::Slot::obj_ref(arr)],

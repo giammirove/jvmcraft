@@ -11,7 +11,7 @@ use super::{code::nmethod::CompiledCode, Bailout, CompLevel, Compiler};
 use crate::class_loader::methods::MethodInfo;
 use crate::runtime::{jvm::JVM, types::Slot};
 use crate::compiler::broker::CompileReason;
-use crate::{vm, vm_mut};
+use crate::runtime::jvm::{vm, vm_mut};
 
 struct LeafCompiler;
 

@@ -24,6 +24,7 @@ impl JavaThread {
       ("isInstance", "(Ljava/lang/Object;)Z") => Self::nat_class_is_instance,
       ("desiredAssertionStatus0", "(Ljava/lang/Class;)Z") => Self::nat_class_desired_assertion_status0,
       ("getRawAnnotations", "()[B") => Self::nat_class_get_raw_annotations,
+      ("getRawTypeAnnotations", "()[B") => Self::nat_class_get_raw_type_annotations,
       ("isArray", "()Z") => Self::nat_class_is_array,
       (
         "forName0",
@@ -109,21 +110,22 @@ impl JavaThread {
 
   /// `("getRawAnnotations", "()[B")`
   #[allow(unused_variables, unreachable_code)]
-  fn nat_class_get_raw_annotations(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let this_ref = args.recv().as_ref();
-    // Get annotation bytes from the class file's RuntimeVisibleAnnotations attribute
-    let annotations = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), this_ref)
-      .ok()
-      .and_then(|c| c.get_raw_annotations().map(|a| a.to_vec()));
-    if let Some(bytes) = annotations {
-      let elements: Vec<types::Slot> = bytes.iter().map(|b| types::Slot::int(*b as i8 as i32)).collect();
-      let len = elements.len();
-      let arr = vm!(self, heap).alloc_array("byte", elements, len)?;
-      return Ok(types::Slot::obj_ref(arr));
-    } else {
-      return Ok(types::Slot::NULL);
-    }
-    Ok(types::Slot::NONE)
+  fn nat_class_get_raw_annotations(&mut self, args: &crate::native::native_args::NativeArgs, _: &str, _: &str, _: &str) -> Result<types::Slot> {
+    let class = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), args.recv().as_ref()).ok();
+    self.bytes_or_null(class.and_then(|c| c.get_raw_annotations()))
+  }
+
+  /// `("getRawTypeAnnotations", "()[B")` (JVM_GetClassTypeAnnotations)
+  fn nat_class_get_raw_type_annotations(&mut self, args: &crate::native::native_args::NativeArgs, _: &str, _: &str, _: &str) -> Result<types::Slot> {
+    let class = vm!(self, heap).mirror_class(vm_mut!(self, class_loader), args.recv().as_ref()).ok();
+    self.bytes_or_null(class.and_then(|c| c.raw_type_annotations()))
+  }
+
+  /// Annotations::make_java_array
+  pub(crate) fn bytes_or_null(&self, bytes: Option<&[u8]>) -> Result<types::Slot> {
+    let Some(bytes) = bytes else { return Ok(types::Slot::NULL) };
+    let elements = bytes.iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
+    Ok(types::Slot::obj_ref(vm!(self, heap).alloc_array("byte", elements, bytes.len())?))
   }
 
   /// `("isArray", "()Z")`
@@ -152,9 +154,28 @@ impl JavaThread {
 
   /// `("getPermittedSubclasses0", "()[Ljava/lang/Class;")`
   #[allow(unused_variables, unreachable_code)]
-  fn nat_class_get_permitted_subclasses0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let _this = args.recv().as_ref();
-    Ok(types::Slot::NULL)
+  fn nat_class_get_permitted_subclasses0(&mut self, args: &crate::native::native_args::NativeArgs, _: &str, _: &str, _: &str) -> Result<types::Slot> {
+    // SAFETY: a mirror's class isn't unloaded while the mirror is reachable.
+    let class = unsafe { &*vm!(self, heap).mirror_klass(args.recv().as_ref())? };
+    let Some(permitted) = class.permitted_subclasses() else { return Ok(types::Slot::NULL) };
+    let _scope = self.scratch_scope();
+    let mut mirrors = vec![];
+    for name in &permitted {
+      match self.resolve_class_for(class, name).and_then(|found| self.check_klass_accessibility(class, &found).map(|()| found)) {
+        Ok(found) => {
+          let mirror = vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &found)?;
+          mirrors.push(self.gc_root(mirror));
+        }
+        Err(e) => {
+          let thrown = self.report_to_exception(&e).0;
+          // Those that aren't there are left out.
+          if self.is_instance_of(thrown, "java/lang/VirtualMachineError")? { return Err(errors::PendingException(thrown).into()); }
+        }
+      }
+    }
+    let mirrors: Vec<_> = mirrors.iter().map(|mirror| types::Slot::obj_ref(mirror.get())).collect();
+    let count = mirrors.len();
+    Ok(types::Slot::obj_ref(vm!(self, heap).alloc_array("java/lang/Class", mirrors, count)?))
   }
 
   /// `("getInterfaces0", "()[Ljava/lang/Class;")`

@@ -223,10 +223,9 @@ impl JavaThread {
         if loader != 0 {
             fields.push(("classLoaderName", vm!(self, heap).get_obj_view(loader)?.get_field("name")?.as_ref()));
         }
-        let module = vm!(self, class_loader).modulemanager.named_module_of(holder.get_name());
-        if let Some((name, version)) = module {
-            fields.push(("moduleName", self.intern_string(&name)?));
-            if let Some(v) = version { fields.push(("moduleVersion", self.intern_string(&v)?)); }
+        if let Some((name, module)) = holder.module().and_then(|m| Some((m.name.as_deref()?, m))) {
+            fields.push(("moduleName", self.intern_string(name)?));
+            if let Some(v) = module.version() { fields.push(("moduleVersion", self.intern_string(&v)?)); }
         }
         if let Some(file) = holder.get_source_file_name() {
             fields.push(("fileName", self.intern_string(&file)?));

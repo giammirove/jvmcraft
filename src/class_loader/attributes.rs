@@ -1709,6 +1709,7 @@ pub struct Attributes {
 struct RawAnnotations {
   annotations: Option<Box<[ju1]>>,
   parameter_annotations: Option<Box<[ju1]>>,
+  type_annotations: Option<Box<[ju1]>>,
   annotation_default: Option<Box<[ju1]>>,
 }
 
@@ -1738,6 +1739,7 @@ impl Attributes {
       match cp.name_at(ju2_from_bytes(&slice[0..2])?)? {
         "RuntimeVisibleAnnotations" => raw.get_or_insert_default().annotations = content(),
         "RuntimeVisibleParameterAnnotations" => raw.get_or_insert_default().parameter_annotations = content(),
+        "RuntimeVisibleTypeAnnotations" => raw.get_or_insert_default().type_annotations = content(),
         "AnnotationDefault" => raw.get_or_insert_default().annotation_default = content(),
         _ => {}
       }
@@ -1754,6 +1756,7 @@ impl Attributes {
 
   pub(crate) fn raw_annotations(&self) -> Option<&[ju1]> { self.raw.as_ref()?.annotations.as_deref() }
   pub(crate) fn raw_parameter_annotations(&self) -> Option<&[ju1]> { self.raw.as_ref()?.parameter_annotations.as_deref() }
+  pub(crate) fn raw_type_annotations(&self) -> Option<&[ju1]> { self.raw.as_ref()?.type_annotations.as_deref() }
   pub(crate) fn raw_annotation_default(&self) -> Option<&[ju1]> { self.raw.as_ref()?.annotation_default.as_deref() }
 
   /// The constant pool index of the generic signature.
@@ -1815,6 +1818,13 @@ impl Attributes {
       }
     }
     None
+  }
+
+  pub(crate) fn permitted_subclasses(&self) -> Option<&[ju2]> {
+    self.attributes.iter().find_map(|attribute| match attribute.get_info() {
+      AttributeInfoInfoEnum::PermittedSubclasses(subclasses) => Some(&subclasses.classes[..]),
+      _ => None,
+    })
   }
 
   pub fn get_nest_members(&self) -> Option<&NestMembers> {

@@ -626,6 +626,8 @@ impl JavaThread {
         "setBootLoaderUnnamedModule0",
         "(Ljava/lang/Module;)V",
       ) => Self::nat_boot_loader_set_boot_loader_unnamed_module0,
+      ("jdk/internal/loader/BootLoader", "getSystemPackageNames", "()[Ljava/lang/String;") => |jt, _, _, _, _| jt.system_package_names(),
+      ("jdk/internal/misc/VM", "getRuntimeArguments", "()[Ljava/lang/String;") => Self::nat_vm_management_get_vm_arguments0,
       (
         "jdk/internal/loader/BootLoader",
         "getSystemPackageLocation",
@@ -867,6 +869,8 @@ impl JavaThread {
       // serialization must run the static initializer on the reconstituted class.
       ("java/io/ObjectStreamClass", "initNative", "()V") => Self::nat_object_stream_class_init_native,
       ("java/io/ObjectStreamClass", "hasStaticInitializer", "(Ljava/lang/Class;)Z") => Self::nat_object_stream_class_has_static_initializer,
+      ("java/lang/reflect/Executable", "getTypeAnnotationBytes0", "()[B") => Self::nat_executable_get_type_annotation_bytes0,
+      ("java/lang/reflect/Field", "getTypeAnnotationBytes0", "()[B") => Self::nat_field_get_type_annotation_bytes0,
       ("java/lang/reflect/Executable", "getParameters0", "()[Ljava/lang/reflect/Parameter;") => Self::nat_executable_get_parameters0,
       ("java/lang/reflect/Array", "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;") => Self::nat_array_new_array,
       ("java/lang/reflect/Array", "multiNewArray", "(Ljava/lang/Class;[I)Ljava/lang/Object;") => Self::nat_array_multi_new_array,
@@ -935,7 +939,8 @@ impl JavaThread {
       #[cfg(target_os = "linux")]
       ("sun/nio/ch/IOUtil", _, _) => Self::lookup_sun_nio_ch_ioutil(class_name, name, type_str),
       ("java/io/FileInputStream", _, _) => Self::lookup_java_io_fileinputstream(class_name, name, type_str),
-      ("java/io/FileDescriptor", _, _) => Self::lookup_java_io_filedescriptor(class_name, name, type_str),
+      ("java/io/FileDescriptor", _, _) if Self::lookup_java_io_filedescriptor(name).is_some() => Self::lookup_java_io_filedescriptor(name).unwrap(),
+      ("java/io/FileCleanable", "cleanupClose0", "(IJ)V") => Self::nat_file_cleanable_cleanup_close0,
       ("java/lang/ref/Reference", _, _) => Self::lookup_java_lang_ref_reference(class_name, name, type_str),
       // libjava PhantomReference.c: refersTo0 -> JVM_PhantomReferenceRefersTo,
       // clear0 (JDK 25+) -> JVM_ReferenceClear — the same VM entries that
@@ -981,8 +986,7 @@ impl JavaThread {
   /// `("sun/management/VMManagementImpl", "getVmArguments0", "()[Ljava/lang/String;")`
   #[allow(unused_variables)]
   fn nat_vm_management_get_vm_arguments0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let arr = vm!(self, heap).alloc_array("java/lang/String", vec![], 0)?;
-    Ok(types::Slot::obj_ref(arr))
+    self.string_array(crate::runtime::arguments::arguments().options())
   }
 
   /// `("sun/management/VMManagementImpl", "getTotalClassCount", "()J") | ("sun/management/VMManagementImpl", "getUnloadedClassCount", "()J") | ("sun/management/VMManagementImpl", "getTotalThreadCount", "()J") | ("sun/management/VMManagementImpl", "getUptime0", "()J") | ("sun/management/VMManagementImpl", "getTotalCompileTime", "()J")`
@@ -1639,21 +1643,7 @@ impl JavaThread {
   /// `( "jdk/internal/loader/BootLoader", "getSystemPackageLocation", "(Ljava/lang/String;)Ljava/lang/String;", )`
   #[allow(unused_variables, unreachable_code)]
   fn nat_boot_loader_get_system_package_location(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let name_ref = args.params[0].as_ref();
-    let pkg_name = vm!(self, heap).get_string(name_ref)?;
-    // HotSpot ClassLoader::get_system_package: consult the BOOT loader's
-    // package table only. A boot-layer (jimage) package → its module
-    // location "jrt:/<module>"; an app-classpath package (unnamed module /
-    // user classpath) → null. Returning "jrt:/unnamed" for the latter makes
-    // BootLoader$PackageHelper.findModule throw "unnamed not loaded" (the
-    // netty NetUtil.<clinit> → log4j getPackage crash during server bind).
-    match vm!(self, class_loader).modulemanager.boot_package_location(&pkg_name) {
-      Some(loc) => {
-        let loc_ref = vm!(self, heap).alloc_string(vm_mut!(self, class_loader), &loc)?;
-        Ok(types::Slot::obj_ref(loc_ref))
-      }
-      None => Ok(types::Slot::NULL),
-    }
+    self.exec_native_get_system_package_location(args)
   }
 
   /// `("java/lang/System", "mapLibraryName", "(Ljava/lang/String;)Ljava/lang/String;")`
@@ -3146,7 +3136,7 @@ impl JavaThread {
   /// `("java/lang/Module", "addExportsToAll0", "(Ljava/lang/Module;Ljava/lang/String;)V")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_module_add_exports_to_all0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_add_exports_to_all0(args)
+    self.exec_native_add_exports0(args)
   }
 
   /// `("java/lang/Module", "addExportsToAllUnnamed0", "(Ljava/lang/Module;Ljava/lang/String;)V")`

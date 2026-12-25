@@ -41,8 +41,7 @@ use crate::class_loader::class_file::ClassFile;
 use crate::runtime::compressed_oops::NarrowOop;
 use crate::runtime::frame::Frame;
 use crate::runtime::types::Slot;
-#[cfg(jit)]
-use crate::vm;
+use crate::runtime::jvm::vm;
 
 /// Per-entry context. Lives on `dispatch_loop_inner`'s stack; `frame`/`cls`
 /// are refreshed before every `enter`.
@@ -678,7 +677,7 @@ handler!(op_newarray, |pc, sp, l, c, t| {
     let n = rd(sp, 1).as_int();
     if !crate::runtime::types::is_array_length(n) || poll_armed(c) { bail!(pc, sp); }
     let jvm = &mut *(*c).jvm;
-    let klass = crate::vm!(jvm, heap).type_array_klass(*pc.add(1));
+    let klass = vm!(jvm, heap).type_array_klass(*pc.add(1));
     let Some(k) = klass.get() else { bail!(pc, sp) };
     let Some(r) = jvm.new_array_fast(k, n as usize) else { bail!(pc, sp) };
     *sp.sub(1) = Slot::obj_ref(r);

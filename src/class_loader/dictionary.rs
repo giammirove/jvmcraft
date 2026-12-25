@@ -4,22 +4,25 @@ use std::borrow::Cow;
 
 use crate::class_loader::class_file::ClassFile;
 use crate::class_loader::loader::FxDashMap;
+use crate::runtime::modules::{package_of, ModuleEntry, Modules, PackageEntry};
+use crate::utils::class_to_dotclass;
 
-/// By name, what the VM calls the class: `classes_by_name` of the VM has the classes of all
-/// loaders. A loader of Java code has one for as long as the VM.
+/// ClassLoaderData: the classes, modules and packages of a loader, for as long as the VM.
 ///
-/// The boot loader and the other built-in ones share one, as the VM reads their classes: it only has
-/// those that aren't called as in their class files.
-#[derive(Debug, Default)]
+/// The classes are by name, with what the VM calls them: `classes_by_name` of the VM has those of all
+/// loaders. The boot loader only has those here that aren't called as in their class files.
+#[derive(Debug)]
 pub(crate) struct Dictionary {
   classes: FxDashMap<String, String>,
-  pub(crate) is_built_in: bool,
+  pub(crate) modules: Modules,
+  pub(crate) is_boot: bool,
+  pub(crate) is_platform: bool,
 }
 
 impl Dictionary {
   /// It stays for as long as the VM.
-  pub(crate) fn new(is_built_in: bool) -> &'static Dictionary {
-    Box::leak(Box::new(Dictionary { classes: FxDashMap::default(), is_built_in }))
+  pub(crate) fn new(is_boot: bool, is_platform: bool) -> &'static Dictionary {
+    Box::leak(Box::new(Dictionary { classes: FxDashMap::default(), modules: Modules::new(), is_boot, is_platform }))
   }
 
   /// Dictionary::find_class: without the dimensions of an array.
@@ -71,14 +74,53 @@ pub(crate) fn element_class(name: &str) -> Option<&str> {
 
 impl ClassFile {
   /// Whether a loader in Java has defined it.
-  pub(crate) fn is_of_java_loader(&self) -> bool { self.constant_pool.dictionary.is_some_and(|d| !d.is_built_in) }
+  pub(crate) fn is_of_java_loader(&self) -> bool { self.constant_pool.dictionary.is_some_and(|d| !d.is_boot) }
+
+  /// Klass::module. Before it is linked to its loader there is none.
+  pub(crate) fn module(&self) -> Option<&'static ModuleEntry> {
+    let modules = &self.constant_pool.dictionary?.modules;
+    Some(self.package_entry().map_or(modules.unnamed, |package| package.module))
+  }
+
+  /// InstanceKlass::package
+  pub(crate) fn package_entry(&self) -> Option<&'static PackageEntry> {
+    self.constant_pool.dictionary?.modules.package(self.package()?)
+  }
+
+  /// With slashes. None: the unnamed package.
+  pub(crate) fn package(&self) -> Option<&str> {
+    let name = self.get_name();
+    let end = name.find(NAMESAKE).unwrap_or(name.len());
+    let name = &name[..end];
+    // The name of a hidden class ends with an address after a slash.
+    let name = if self.is_hidden_class { name.rsplit_once('/').map_or(name, |(name, _)| name) } else { name };
+    package_of(name)
+  }
+
+  /// InstanceKlass::is_same_class_package
+  pub(crate) fn is_in_package_of(&self, other: &ClassFile) -> bool {
+    let loader = |class: &ClassFile| class.constant_pool.dictionary.map(std::ptr::from_ref);
+    loader(self) == loader(other) && self.package() == other.package()
+  }
+
+  /// Klass::external_name
+  pub(crate) fn external_name(&self) -> String {
+    let name = symbolic_name(self.get_name());
+    match name.rsplit_once('/').filter(|_| self.is_hidden_class) {
+      Some((name, address)) => format!("{}/{address}", class_to_dotclass(name)),
+      None => class_to_dotclass(&name),
+    }
+  }
+
+  /// Whether it can have the annotations of the VM: ClassFileParser's _can_access_vm_annotations.
+  pub(crate) fn is_privileged(&self) -> bool { self.constant_pool.dictionary.is_some_and(|d| d.is_boot || d.is_platform) }
 
   /// What the VM calls the class that this one calls `name`. None: its loader hasn't been asked for it.
   pub(crate) fn known_class<'a>(&self, name: &'a str) -> Option<Cow<'a, str>> {
     let Some(dictionary) = self.constant_pool.dictionary else { return Some(Cow::Borrowed(name)) };
     let Some(element) = element_class(name) else { return Some(Cow::Borrowed(name)) };
     if element == self.get_name() || element.contains(NAMESAKE) { return Some(Cow::Borrowed(name)); }
-    let Some(found) = dictionary.find(element) else { return dictionary.is_built_in.then_some(Cow::Borrowed(name)) };
+    let Some(found) = dictionary.find(element) else { return dictionary.is_boot.then_some(Cow::Borrowed(name)) };
     Some(if found == element { Cow::Borrowed(name) } else { Cow::Owned(name.replacen(element, &found, 1)) })
   }
 }

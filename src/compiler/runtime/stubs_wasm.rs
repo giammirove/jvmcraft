@@ -24,7 +24,7 @@ use crate::compiler::ci::signature::{BasicType, Signature};
 use crate::compiler::{code::cache::CodeCache, code::nmethod::Nmethod, options::Options, policy, Bailout};
 use crate::runtime::{jvm::JavaThread, safepoint::WorldLock, types::{Oop, Slot}};
 use crate::utils::ju4;
-use crate::vm;
+use crate::runtime::jvm::vm;
 use color_eyre::eyre::Result;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};

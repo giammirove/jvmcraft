@@ -53,7 +53,7 @@ impl<'a> ConstantPool<'a> {
     pub(crate) fn call_site(&self, op: u8, index: usize) -> Result<CallSite, Unavailable> {
         if op == INVOKEDYNAMIC { return self.dynamic_call_site(index); }
         let (class, name, desc) = self.holder.resolve_method_ref(index as u16).map_err(|_| Unresolved)?;
-        let class = self.class_by_name(&class).ok_or(Unresolved)?;
+        let class = self.accessible_class(&class)?;
         let has_receiver = op != INVOKESTATIC;
         let signature = Signature::parse(&desc, has_receiver);
         let site = |target| Ok(CallSite { target, has_receiver, signature: signature.clone(), appendix: None, dependency: None });

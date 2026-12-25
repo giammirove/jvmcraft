@@ -13,7 +13,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod arraycopy;
 pub(crate) mod math;
 pub(crate) mod time;
-pub mod modulemanager;
+pub mod modules;
 pub mod nativelibs;
 pub(crate) mod jni;
 pub(crate) mod jni_handles;

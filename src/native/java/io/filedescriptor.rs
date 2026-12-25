@@ -1,123 +1,71 @@
-use crate::runtime::{errors, jvm::*, types};
-use color_eyre::eyre::{eyre, Result};
-use log::warn;
+//! FileDescriptor_md.c
+
+use color_eyre::eyre::Result;
+
+use crate::native::native_args::{NativeArgs, NativeFn};
+use crate::runtime::jvm::{vm, JavaThread};
+use crate::runtime::types::Slot;
+use crate::utils::errno;
 
 impl JavaThread {
-  /// Link-time native lookup (HotSpot NativeLookup): selects the handler
-  /// once per call site; the site caches the returned entry.
-  #[allow(unused_variables)]
-  pub(crate) fn lookup_java_io_filedescriptor(_class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
-    match (name, type_str) {
-      ("initIDs", "()V") => Self::nat_filedescriptor_init_i_ds,
-      ("getHandle", "(I)J") => Self::nat_filedescriptor_get_handle,
-      ("getAppend", "(I)Z") => Self::nat_filedescriptor_get_append,
-      ("close0", "()V") => Self::nat_filedescriptor_close0,
-      ("sync0", "()V") | ("sync", "()V") => Self::nat_filedescriptor_sync0,
-      _ => Self::nat_filedescriptor,
+    pub(crate) fn lookup_java_io_filedescriptor(name: &str) -> Option<NativeFn> {
+        Some(match name {
+            "initIDs" => |_, _, _, _, _| Ok(Slot::NONE),
+            "getHandle" => |_, _, _, _, _| Ok(Slot::long(-1)),
+            // SAFETY: fcntl refuses what isn't a descriptor.
+            "getAppend" => |_, args, _, _, _| Ok(Slot::int((unsafe { libc::fcntl(args.params[0].as_int(), libc::F_GETFL) } & libc::O_APPEND != 0) as i32)),
+            "close0" => |jt, args, _, _, _| jt.close_descriptor(args),
+            "sync0" => |jt, args, _, _, _| jt.sync_descriptor(args),
+            _ => return None,
+        })
     }
-  }
 
-  /// `("initIDs", "()V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor_init_i_ds(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_filedescriptor_init_ids()
-  }
-
-  /// `("getHandle", "(I)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor_get_handle(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_get_handle(args)
-  }
-
-  /// `("getAppend", "(I)Z")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor_get_append(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_get_append(args)
-  }
-
-  /// `("close0", "()V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor_close0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_java_io_filedescriptor_close0(args)
-  }
-
-  /// `("sync0", "()V") | ("sync", "()V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor_sync0(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_java_io_filedescriptor_sync0(args)
-  }
-
-  /// `_`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_filedescriptor(&mut self, args: &crate::native::native_args::NativeArgs, _class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    Err(eyre!(errors::InternalError::NativeNotImplemented(
-            "java/io/FileDescriptor".to_string(),
-            name.to_owned(),
-            type_str.to_owned()
-          )))
-  }
-
-  // private static native void initIDs();
-  fn exec_native_filedescriptor_init_ids(&mut self) -> Result<types::Slot> {
-    // No-op stub (for now)
-    // fd = 0 for in
-    // fd = 1 for out
-    // fd = 2 for err
-    Ok(types::Slot::NONE)
-  }
-
-  // private static native long getHandle(int);
-  fn exec_native_get_handle(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let fd = args.params[0].as_int();
-
-    // fd = 0 for in
-    // fd = 1 for out
-    // fd = 2 for err
-    Ok(types::Slot::long(fd as i64))
-  }
-
-  // private static native boolean getAppend(int);
-  fn exec_native_get_append(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    warn!("Default append mode = false");
-
-    let _fd = args.params[0].as_int();
-
-    Ok(types::Slot::int(false as i32))
-  }
-
-  // HotSpot: FileDescriptor.c Java_java_io_FileDescriptor_close0
-  // Closes the underlying OS file descriptor. FileInputStream.close() and
-  // FileOutputStream.close() funnel through here. Previously this only
-  // reset the `fd` field to -1 without calling libc::close, which leaked
-  // every FD ever opened by FileInputStream.open0 — exhausting the per-
-  // process FD cap during workloads that read many small files (Minecraft
-  // data-pack tag loading).
-  fn exec_native_java_io_filedescriptor_close0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let this_ref = args.recv().as_ref(); // java/io/FileDescriptor
-
-    let this = vm!(self, heap).get_obj_view(this_ref)?;
-    let fd = this.get_field("fd")?.as_int();
-    // Don't close the standard streams (0/1/2). HotSpot guards them too.
-    if fd > 2 {
-      let this = self.gc_root(this_ref);
-      self.blocking_native(true, || unsafe { libc::close(fd) });
-      return vm!(self, heap).get_obj_view(this.get())?.put_field("fd", types::Slot::int(-1)).map(|()| types::Slot::NONE);
+    /// fileDescriptorClose
+    fn close_descriptor(&mut self, args: &NativeArgs) -> Result<Slot> {
+        let this = vm!(self, heap).get_obj_view(args.recv().as_ref())?;
+        let fd = this.get_field("fd")?.as_int();
+        if fd == -1 { return Ok(Slot::NONE); }
+        // Before it is closed: another file may get the number.
+        this.put_field("fd", Slot::int(-1))?;
+        if (0..=2).contains(&fd) {
+            let _scope = self.scratch_scope();
+            let this = self.gc_root(args.recv().as_ref());
+            // SAFETY: a constant path.
+            let null = self.blocking_native(true, || unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) });
+            if null < 0 {
+                let error = errno();
+                vm!(self, heap).get_obj_view(this.get())?.put_field("fd", Slot::int(fd))?;
+                return Err(self.io_exception(error, "open /dev/null failed"));
+            }
+            // SAFETY: both are open.
+            self.blocking_native(true, || unsafe { libc::dup2(null, fd); libc::close(null); });
+            return Ok(Slot::NONE);
+        }
+        self.close_fd(fd)
     }
-    this.put_field("fd", types::Slot::int(-1))?;
 
-    Ok(types::Slot::NONE)
-  }
-
-  // private native void sync0(); (FileDescriptor.sync flushes to the device).
-  // HotSpot calls fsync(2) and throws SyncFailedException on error.
-  fn exec_native_java_io_filedescriptor_sync0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let this_ref = args.recv().as_ref(); // java/io/FileDescriptor
-    let fd = vm!(self, heap).get_obj_view(this_ref)?.get_field("fd")?.as_int();
-    if fd >= 0 && self.blocking_native(true, || unsafe { libc::fsync(fd) }) != 0 {
-      self.pending_exception = Some(self.alloc_exception_msg(
-        "java/io/SyncFailedException", "sync failed").0);
-      return Ok(types::Slot::NONE);
+    fn close_fd(&mut self, fd: i32) -> Result<Slot> {
+        // SAFETY: the caller gives the descriptor up.
+        if self.blocking_native(true, || unsafe { libc::close(fd) }) == -1 && errno() != libc::EINTR {
+            return Err(self.io_exception(errno(), "close failed"));
+        }
+        Ok(Slot::NONE)
     }
-    Ok(types::Slot::NONE)
-  }
+
+    /// FileCleanable.cleanupClose0
+    pub(crate) fn nat_file_cleanable_cleanup_close0(&mut self, args: &NativeArgs, _: &str, _: &str, _: &str) -> Result<Slot> {
+        match args.params[0].as_int() {
+            -1 => Ok(Slot::NONE),
+            fd => self.close_fd(fd),
+        }
+    }
+
+    fn sync_descriptor(&mut self, args: &NativeArgs) -> Result<Slot> {
+        let fd = vm!(self, heap).get_obj_view(args.recv().as_ref())?.get_field("fd")?.as_int();
+        // SAFETY: fsync refuses what isn't a descriptor.
+        if self.blocking_native(true, || unsafe { libc::fsync(fd) }) == -1 {
+            return Err(self.alloc_exception_msg("java/io/SyncFailedException", "sync failed").into());
+        }
+        Ok(Slot::NONE)
+    }
 }

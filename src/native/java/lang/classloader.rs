@@ -91,19 +91,12 @@ impl JavaThread {
           )))
   }
 
-  /// The class that `loader` has defined. For the built-in ones that is as with a CDS archive,
-  /// from which JVM_FindLoadedClass loads a class that isn't loaded yet
-  /// (SystemDictionaryShared::find_or_load_shared_class): the VM reads those classes itself.
+  /// The class that `loader` has found or defined.
   pub(crate) fn find_loaded_class(&mut self, loader: ju4, class: &str) -> Result<Option<ju4>> {
-    if let Some(known) = self.dictionary_of(loader)?.find(class) {
-      return vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known).map(Some);
+    match self.dictionary_of(loader)?.find(class) {
+      Some(known) => vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known).map(Some),
+      None => self.find_defined_class(loader, class),
     }
-    if let Some(mirror) = self.find_defined_class(loader, class)? { return Ok(Some(mirror)); }
-    if class.starts_with('[') || crate::runtime::types::is_primitive(class) || !self.is_built_in_loader(loader)?
-      || vm!(self, class_loader).modulemanager.is_boot_class(class) { return Ok(None); }
-    let Ok(known) = vm!(self, class_loader).load_built_in(class) else { return Ok(None) };
-    vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?;
-    self.find_defined_class(loader, class)
   }
 
   fn exec_native_find_bootstrap_class(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
@@ -121,13 +114,10 @@ impl JavaThread {
     // names here (return null → the Java loadClass path throws CNFE). Non-array
     // malformed names already fall through to a plain "ClassNotFoundException"
     // eyre error, which report_to_exception maps to a catchable CNFE.
-    let ret_value = if classname.starts_with('[') || crate::runtime::types::is_primitive(&classname)
-      || !vm!(self, class_loader).modulemanager.is_boot_class(&classname) {
-      types::Slot::NULL
-    } else if let Ok(known) = vm!(self, class_loader).load_built_in(&classname) {
-      types::Slot::obj_ref(vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?)
-    } else {
-      types::Slot::NULL
+    if classname.starts_with('[') || crate::runtime::types::is_primitive(&classname) { return Ok(types::Slot::NULL); }
+    let ret_value = match vm!(self, class_loader).find_boot(&classname)? {
+      Some(known) => types::Slot::obj_ref(vm!(self, heap).alloc_class_obj(vm_mut!(self, class_loader), &known)?),
+      None => types::Slot::NULL,
     };
     Ok(ret_value)
   }
@@ -289,7 +279,7 @@ impl JavaThread {
     };
     if let Some(mirror) = defined {
       let message = format!("loader {} attempted duplicate class definition for {}. ({})", self.loader_name_and_id(loader)?,
-        class_to_dotclass(&name_of_file), self.class_in_module_of_loader(mirror, "is", true)?);
+        class_to_dotclass(&name_of_file), self.place_of_mirror(mirror)?);
       return Err(self.alloc_exception_msg("java/lang/LinkageError", &message).into());
     }
     // The VM has one table by name. A pure presence check: `get` would load a class of the
@@ -301,7 +291,7 @@ impl JavaThread {
     if is_namesake { vm!(self, class_loader).namesakes.entry(name_of_file.clone()).or_default().push(vm_name.clone()); }
     match dictionary {
       Some(dictionary) => { dictionary.add(&name_of_file, &vm_name); }
-      None if is_namesake => { vm!(self, class_loader).built_in.add(&name_of_file, &vm_name); }
+      None if is_namesake => { vm!(self, class_loader).boot.add(&name_of_file, &vm_name); }
       None => {}
     }
 
@@ -310,10 +300,8 @@ impl JavaThread {
     mirror.put_field("name", types::Slot::obj_ref(java_name))?;
     mirror.put_field("classLoader", loader)?;
     if !loader.is_null() {
-      // Of its package, if the loader has a named module with that.
-      let named = vm!(self, class_loader).modulemanager.get_module_by_class(&name_of_file).map_or(0, |m| m.get_obj_ref());
-      let of_loader = named != 0 && vm!(self, heap).get_obj_view(named)?.get_field("loader")? == loader;
-      let module = if of_loader { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("unnamedModule")? };
+      let named = dictionary.map_or(0, |d| d.modules.of_class(&name_of_file).module());
+      let module = if named != 0 { types::Slot::obj_ref(named) } else { vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("unnamedModule")? };
       mirror.put_field("module", module)?;
     }
     Ok(types::Slot::obj_ref(mirror.get_ref()))
@@ -322,18 +310,12 @@ impl JavaThread {
   /// The class resolves its names by the loader from now on, and has its supertypes. That runs
   /// Java code: the result is where the loader is afterwards.
   fn link_to_loader(&mut self, class_file: &mut ClassFile, loader: types::Slot) -> Result<types::Slot> {
-    if loader.is_null() || self.is_built_in_loader(loader.as_ref())? { return Ok(loader); }
+    if loader.is_null() { return Ok(loader); }
     let dictionary = self.dictionary_of(loader.as_ref())?;
     class_file.constant_pool.dictionary = Some(dictionary);
     let loader = self.gc_root(loader.as_ref());
     self.resolve_supers(class_file, &loader, dictionary)?;
     Ok(types::Slot::obj_ref(loader.get()))
-  }
-
-  /// Whether the VM reads the classes of this loader itself.
-  fn is_built_in_loader(&mut self, loader: ju4) -> Result<bool> {
-    let kind = vm!(self, heap).get_obj_view(loader)?.get_classname().to_owned();
-    crate::runtime::types::check_type(vm_mut!(self, class_loader), "jdk/internal/loader/BuiltinClassLoader", &kind)
   }
 
   /// Dictionary::find_class: the loaded class of this name that `loader` has defined.
@@ -349,33 +331,25 @@ impl JavaThread {
   }
 
   /// ClassLoaderData::loader_name_and_id
-  fn loader_name_and_id(&self, loader: types::Slot) -> Result<String> {
+  pub(crate) fn loader_name_and_id(&self, loader: types::Slot) -> Result<String> {
     if loader.is_null() { return Ok("'bootstrap'".to_owned()); }
     vm!(self, heap).get_string(vm!(self, heap).get_obj_view(loader.as_ref())?.get_field("nameAndId")?.as_ref())
   }
 
-  /// Klass::class_in_module_of_loader. `verb`: "is", or "are" after the name of another class.
-  fn class_in_module_of_loader(&self, mirror: ju4, verb: &str, with_parent: bool) -> Result<String> {
+  /// Klass::class_in_module_of_loader(false, true)
+  fn place_of_mirror(&self, mirror: ju4) -> Result<String> {
     let heap = vm!(self, heap);
-    let class = heap.get_obj_view(mirror)?;
-    let (module, loader) = (heap.get_obj_view(class.get_field("module")?.as_ref())?, class.get_field("classLoader")?);
-    let module = match module.get_field("name")?.as_ref() { 0 => "unnamed module".to_owned(), name => format!("module {}", heap.get_string(name)?) };
-    let parent = if loader.is_null() || !with_parent { String::new() } else {
-      format!(", parent loader {}", self.loader_name_and_id(heap.get_obj_view(loader.as_ref())?.get_field("parent")?)?)
-    };
-    Ok(format!("{} {verb} in {module} of loader {}{parent}", heap.get_string(class.get_field("name")?.as_ref())?, self.loader_name_and_id(loader)?))
+    let loader = heap.get_obj_view(mirror)?.get_field("classLoader")?.as_ref();
+    // SAFETY: a mirror's class isn't unloaded while the mirror is reachable.
+    self.class_in_module_of_loader(unsafe { &*heap.mirror_klass(mirror)? }, loader, "is", true)
   }
 
   /// SharedRuntime::generate_class_cast_message, of the mirrors of both classes.
   pub(crate) fn class_cast_message(&self, object: ju4, target: ju4) -> Result<String> {
     let heap = vm!(self, heap);
-    let (from, to) = (heap.get_obj_view(object)?, heap.get_obj_view(target)?);
-    let (name, target_name) = (heap.get_string(from.get_field("name")?.as_ref())?, heap.get_string(to.get_field("name")?.as_ref())?);
-    let places = if from.get_field("module")? == to.get_field("module")? {
-      format!("{name} and {}", self.class_in_module_of_loader(target, "are", false)?)
-    } else {
-      format!("{}; {}", self.class_in_module_of_loader(object, "is", false)?, self.class_in_module_of_loader(target, "is", false)?)
-    };
-    Ok(format!("class {name} cannot be cast to class {target_name} ({places})"))
+    let loaders = [heap.get_obj_view(object)?.get_field("classLoader")?.as_ref(), heap.get_obj_view(target)?.get_field("classLoader")?.as_ref()];
+    // SAFETY: a mirror's class isn't unloaded while the mirror is reachable.
+    let (from, to) = unsafe { (&*heap.mirror_klass(object)?, &*heap.mirror_klass(target)?) };
+    Ok(format!("class {} cannot be cast to class {} ({})", from.external_name(), to.external_name(), self.places_of([from, to], loaders)?))
   }
 }

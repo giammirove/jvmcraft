@@ -9,7 +9,7 @@ use crate::runtime::cardtable::mark_range;
 use crate::runtime::compressed_oops::NarrowOop;
 use crate::runtime::jvm::JavaThread;
 use crate::runtime::types::{ElemType, KlassPtr, Oop};
-use crate::vm;
+use crate::runtime::jvm::vm;
 
 /// Words at the bottom of a frame for the arguments. NewMultiArray has more.
 pub(crate) const ARGUMENTS: usize = 2;

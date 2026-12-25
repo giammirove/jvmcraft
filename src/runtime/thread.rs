@@ -125,7 +125,7 @@ impl JavaThread {
 
         // SAFETY: a handle of the caller.
         let group = match unsafe { resolve(group) } {
-            0 => vm!(self, heap).get_vm_global(*vm!(self, main_thread_group).get().ok_or_eyre("the VM has no threads yet")?),
+            0 => vm!(self, heap).vm_global(*vm!(self, main_thread_group).get().ok_or_eyre("the VM has no threads yet")?),
             group => group,
         };
         // Without a name the class library numbers it.

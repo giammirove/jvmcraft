@@ -58,7 +58,7 @@ impl JavaThread {
             let saved = vm!(self, class_loader).resolution_errors.get(&key).map(|e| e.clone());
             if let Some(saved) = saved { return Err(self.resolution_error(&saved)?); }
             let name = holder.resolve_class_name(class_index)?;
-            if let Err(e) = self.resolve_class_for(holder, &name) {
+            if let Err(e) = self.resolve_class_for(holder, &name).and_then(|found| self.check_klass_accessibility(holder, &found)) {
                 let thrown = self.report_to_exception(&e).0;
                 // ConstantPool::save_and_throw_exception: others may not happen the next time.
                 if self.is_instance_of(thrown, "java/lang/LinkageError")? {
@@ -72,7 +72,7 @@ impl JavaThread {
         Ok(())
     }
 
-    fn is_instance_of(&mut self, object: ju4, class: &str) -> Result<bool> {
+    pub(crate) fn is_instance_of(&mut self, object: ju4, class: &str) -> Result<bool> {
         let kind = vm!(self, heap).get_obj_view(object)?.get_classname().to_owned();
         types::is_subtype(vm_mut!(self, class_loader), class, &kind)
     }
@@ -110,8 +110,7 @@ impl JavaThread {
     /// `holder` calls `name`. It is loaded, with its supertypes.
     pub(crate) fn resolve_class_for(&mut self, holder: &ClassFile, name: &str) -> Result<String> {
         if !holder.is_of_java_loader() {
-            let is_boot = vm!(self, class_loader).modulemanager.is_boot_class(holder.get_name());
-            return self.resolve_in_vm(name).or_else(|e| Err(self.handle_resolution_exception(name, e, is_boot)?));
+            return self.resolve_in_vm(name).or_else(|e| Err(self.handle_resolution_exception(name, e, true)?));
         }
         if let Some(known) = holder.known_class(name) { return Ok(known.into_owned()); }
         let mirror = self.mirror_of(holder)?;
@@ -138,14 +137,14 @@ impl JavaThread {
             .or_else(|e| Err(self.handle_resolution_exception(name, e, true)?))
     }
 
-    /// The classes that the VM reads by itself, for the boot loader and the other built-in ones.
+    /// The classes of the boot loader.
     fn resolve_in_vm(&mut self, name: &str) -> Result<String> {
         let loader = vm_mut!(self, class_loader);
         let Some(element) = element_class(name) else {
             loader.load_class(name)?;
             return Ok(name.to_owned());
         };
-        let found = loader.load_built_in(element)?;
+        let found = loader.load_boot(element)?;
         loader.build_supers(&found)?;
         if element.len() == name.len() { return Ok(found); }
         let array = name.replacen(element, &found, 1);
@@ -221,19 +220,6 @@ impl JavaThread {
         Ok(Some(dictionary.add(name, found)))
     }
 
-    /// ClassLoaderData::dictionary
-    pub(crate) fn dictionary_of(&mut self, loader: ju4) -> Result<&'static Dictionary> {
-        static CREATED: parking_lot::Mutex<()> = parking_lot::const_mutex(());
-        let _created = CREATED.lock();
-        let loader = vm!(self, heap).get_obj_view(loader)?;
-        let known = loader.get_field("loader_data")?.as_long() as usize as *const Dictionary;
-        // SAFETY: only set below, and never freed.
-        if let Some(known) = unsafe { known.as_ref() } { return Ok(known); }
-        let dictionary: &'static Dictionary = Dictionary::new(false);
-        loader.put_field("loader_data", types::Slot::long(dictionary as *const Dictionary as usize as i64))?;
-        Ok(dictionary)
-    }
-
     /// SystemDictionary::resolve_super_or_fail for the superclass and the interfaces of a class that
     /// `loader` defines.
     pub(crate) fn resolve_supers(&mut self, class: &mut ClassFile, loader: &GcRoot, dictionary: &'static Dictionary) -> Result<()> {
@@ -248,9 +234,14 @@ impl JavaThread {
     fn resolve_super_names(&mut self, class: &ClassFile, loader: &GcRoot) -> Result<(String, Vec<String>)> {
         // ClassFileParser::parse_interfaces comes before post_process_parsed_stream.
         let mut interfaces = vec![];
-        for name in class.get_interfaces_arc().iter() { interfaces.push(self.resolve_or_fail(loader.get(), name)?); }
+        for name in class.get_interfaces_arc().iter() {
+            let interface = self.resolve_or_fail(loader.get(), name)?;
+            self.check_is_interface(class, &interface)?;
+            interfaces.push(interface);
+        }
         let mut superclass = class.get_parent_name().to_owned();
         if class.has_parent() { superclass = self.resolve_or_fail(loader.get(), &superclass)?; }
+        self.check_supers(class, loader, &superclass, &interfaces)?;
         Ok((superclass, interfaces))
     }
 }
