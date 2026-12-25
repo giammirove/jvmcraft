@@ -461,9 +461,10 @@ mod tests {
                 let text = std::fs::read_to_string(&path).unwrap();
                 let lines: Vec<&str> = text.lines().collect();
                 for (i, line) in lines.iter().enumerate() {
-                    let calls = CALLS.iter().any(|c| line.contains(&format!("libc::{c}(")));
-                    // `sockaddr_op` calls what it gets that way.
-                    let is_safe = lines[i.saturating_sub(1)..=i].iter().any(|l| l.contains("blocking_native(")) || line.contains("sockaddr_op(") || line.trim_start().starts_with("//");
+                    let is_send_file = line.contains("restartable(|| unsafe { libc::sendfile(");
+                    let calls = CALLS.iter().any(|c| line.contains(&format!("libc::{c}("))) && !is_send_file || line.contains("|| send_file(");
+                    // `sockaddr_op` and `transfer` call what they get that way.
+                    let is_safe = line.contains("jt.transfer(") || lines[i.saturating_sub(1)..=i].iter().any(|l| l.contains("blocking_native(")) || line.contains("sockaddr_op(") || line.trim_start().starts_with("//");
                     if calls && !is_safe { bad.push(format!("{}:{}: {}", path.display(), i + 1, line.trim())); }
                 }
             }

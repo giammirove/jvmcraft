@@ -75,10 +75,11 @@ impl JavaThread {
             (NET, "isReusePortAvailable0") => |jt, _, _, _, _| {
                 let domain = if jt.is_ipv6_available()? { libc::AF_INET6 } else { libc::AF_INET };
                 // SAFETY: a socket of its own.
-                let is_available = unsafe {
-                    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
-                    fd >= 0 && { let result = set_option(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &1); libc::close(fd); result == 0 }
-                };
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+                if fd < 0 { return Ok(Slot::int(0)); }
+                let is_available = set_option(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &1) == 0;
+                // SAFETY: nobody else has it.
+                jt.blocking_native(false, || unsafe { libc::close(fd) });
                 Ok(Slot::int(is_available as i32))
             },
 
@@ -352,7 +353,7 @@ impl JavaThread {
             if set_option(fd, level, option, &value) >= 0 || may_be_unknown && errno() == libc::ENOPROTOOPT { continue; }
             let message = error_string(errno());
             // SAFETY: nobody else has it.
-            unsafe { libc::close(fd); }
+            self.blocking_native(false, || unsafe { libc::close(fd) });
             return Err(self.alloc_exception_msg(SOCKET_EXCEPTION, &message).into());
         }
         Ok(Slot::int(fd))
