@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU16, Ordering};
 
-/// -XX:TypeProfileWidth: for so many receiver classes there is a count of their own.
-pub(crate) const TYPE_PROFILE_WIDTH: usize = 2;
+/// -XX:TypeProfileWidth: for so many receiver classes there is a count of their own. For WebAssembly as many as Graal
+/// has: see `call_for_receivers`.
+pub(crate) const TYPE_PROFILE_WIDTH: usize = if cfg!(target_family = "wasm") { 8 } else { 2 };
 
 /// The cells of a `ProfileKind::ReceiverType`: a class and its count for each row, and BitData::null_seen.
 pub(crate) const fn row_cells(row: usize) -> (usize, usize) { (1 + 2 * row, 2 + 2 * row) }

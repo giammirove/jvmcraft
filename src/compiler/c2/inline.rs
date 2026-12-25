@@ -116,10 +116,15 @@ impl<'a> Parser<'a> {
         let Some(&(first, first_count)) = profile.receivers.first() else { return Ok(None) };
         let has_major = first_count * 100 >= MAJOR_RECEIVER_PERCENT * profile.count;
         let morphism = if profile.is_complete { profile.receivers.len() } else { usize::MAX };
-        if !has_major && morphism > 2 { return Ok(None); }
-        let Some(method) = self.method_for(selector, first) else { return Ok(None) };
         let probability = |count: u64| (count as f32 / profile.count as f32).clamp(NEVER, 1.0 - NEVER);
-        let mut hits = vec![(first, method, probability(first_count))];
+        let mut hits = vec![];
+        if !has_major && morphism > 2 {
+            hits = self.frequent_receivers(selector, args, &profile);
+            if hits.is_empty() { return Ok(None); }
+        } else {
+            let Some(method) = self.method_for(selector, first) else { return Ok(None) };
+            hits.push((first, method, probability(first_count)));
+        }
         if morphism == 2 {
             let (second, _) = profile.receivers[1];
             // UseOnlyInlinedBimorphic
@@ -154,6 +159,20 @@ impl<'a> Parser<'a> {
         }
         self.map = before;
         self.join(exits).map(Some)
+    }
+
+    /// For a call with more than two classes of receivers, where it is dear: those that are worth a copy of
+    /// their method, as in Graal (PolymorphicInliningPhase). With the probability that it is one if it is none before.
+    fn frequent_receivers(&self, selector: Selector, args: &[NodeId], profile: &CallProfile<'a>) -> Vec<(&'a ClassFile, *const MethodInfo, f32)> {
+        const LEAST_PERCENT: u64 = 5;
+        if !cfg!(target_family = "wasm") { return vec![]; }
+        let (mut hits, mut left) = (vec![], profile.count);
+        for &(class, count) in profile.receivers.iter().filter(|r| r.1 * 100 >= LEAST_PERCENT * profile.count) {
+            let Some(method) = self.method_for(selector, class).filter(|&m| self.can_inline(m, args)) else { continue };
+            hits.push((class, method, (count as f32 / left as f32).clamp(NEVER, 1.0 - NEVER)));
+            left -= count;
+        }
+        hits
     }
 
     /// Where several ways come together that differ in nothing but the memory and a value.
