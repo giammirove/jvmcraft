@@ -17,9 +17,9 @@ case ${JDK:-25} in
 esac
 export JMODS JHOME
 # shellcheck disable=SC2086
-mapfile -t bins < <(cargo test --release --offline --no-run ${CARGO_ARGS:-} 2>&1 | tee "$out/build.log" \
+mapfile -t bins < <(CARGO_TERM_COLOR=never cargo test --release --offline --no-run ${CARGO_ARGS:-} 2>&1 | tee "$out/build.log" \
       | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
-[ -x "${bins[0]:-}" ] || { grep -A9 '^error' "$out/build.log"; echo "build failed"; exit 1; }
+[ -x "${bins[0]:-}" ] || { grep -A9 '^error' "$out/build.log" || tail -n 20 "$out/build.log"; echo "build failed"; exit 1; }
 : >"$out/all.txt"
 for b in "${!bins[@]}"; do
   bin=${bins[b]}
