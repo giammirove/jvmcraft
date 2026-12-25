@@ -12,5 +12,11 @@ pub(crate) fn elapsed_millis() -> u64 {
 
 fn since_epoch() -> Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
 
-pub(crate) extern "C" fn nano_time() -> i64 { since_epoch().as_nanos() as i64 }
+/// Unlike the time of day, nobody sets this clock, so it never goes back.
+pub(crate) extern "C" fn nano_time() -> i64 {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    debug_assert_eq!(status, 0);
+    time.tv_sec as i64 * 1_000_000_000 + time.tv_nsec as i64
+}
 pub(crate) extern "C" fn current_time_millis() -> i64 { since_epoch().as_millis() as i64 }
