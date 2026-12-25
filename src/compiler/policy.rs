@@ -355,9 +355,11 @@ fn common(broker: &CompileBroker, method: &MethodInfo, level: CompLevel, predica
 /// CompilationPolicy::loop_event
 fn loop_event(broker: &CompileBroker, method: &MethodInfo, level: CompLevel) -> CompLevel {
     let next = common(broker, method, level, Predicate::Loop, true);
-    // A method with such code came back to the interpreter only for a while.
+    // A method with such code came back to the interpreter only for a while, and the code asks for
+    // that of C2. For WebAssembly it may never get to: each exception that the loop catches leaves it.
     let osr_level = method.compilation.osr_comp_level().min(next);
-    if level == CompLevel::None && osr_level > CompLevel::None { osr_level } else { next }
+    let asks_itself = !(cfg!(target_family = "wasm") && next == CompLevel::FullOptimization);
+    if level == CompLevel::None && osr_level > CompLevel::None && asks_itself { osr_level } else { next }
 }
 
 /// CompilationPolicy::call_event

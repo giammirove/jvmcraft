@@ -97,8 +97,7 @@ unsafe impl Send for VmState {}
 unsafe impl Sync for VmState {}
 
 impl VmState {
-    pub fn new(shared: SharedJVM) -> Self {
-        let world = super::safepoint::WorldLock::new();
+    pub fn new(world: Arc<super::safepoint::WorldLock>, shared: SharedJVM) -> Self {
         #[allow(unused_mut)]
         let mut inner = Box::new(shared);
         // The heap lives in the boxed SharedJVM (stable address) and the world

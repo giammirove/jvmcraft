@@ -1673,6 +1673,14 @@ impl JVM {
         }
     }
 
+    fn make_vm(classes: ClassLoader) -> Arc<super::sync::VmState> {
+        // Before the heap, so that WebAssembly has them below it: browsers only take an address
+        // of less than 2 GB as a part of an instruction.
+        crate::class_loader::class_space::initialize();
+        let world = super::safepoint::WorldLock::new();
+        Arc::new(super::sync::VmState::new(world, Self::make_shared(classes)))
+    }
+
     fn make_jvm(vm_state: Arc<super::sync::VmState>) -> JVM {
         let main_thread = JavaThread::new(&vm_state, super::arena::FrameArena::new());
         JVM { shared: vm_state, main_thread: Box::new(main_thread) }
@@ -1705,7 +1713,7 @@ impl JVM {
         for class_name in class_names {
             classes.add(class_name)?;
         }
-        let vm_state = Arc::new(super::sync::VmState::new(Self::make_shared(classes)));
+        let vm_state = Self::make_vm(classes);
         let mut jvm = Self::make_jvm(vm_state);
         // Wire loader ptr + populate primitive array klass table before any alloc.
         vm!(jvm, heap).set_loader_ptr(vm!(jvm, class_loader));
@@ -1729,7 +1737,7 @@ impl JVM {
         for class_name in class_names {
             classes.add(class_name)?;
         }
-        let vm_state = Arc::new(super::sync::VmState::new(Self::make_shared(classes)));
+        let vm_state = Self::make_vm(classes);
         let mut jvm = Self::make_jvm(vm_state);
         // Wire loader ptr + populate primitive array klass table before any alloc.
         vm!(jvm, heap).set_loader_ptr(vm!(jvm, class_loader));

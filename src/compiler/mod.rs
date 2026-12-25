@@ -183,6 +183,14 @@ impl MethodState {
     }
     /// InstanceKlass::lookup_osr_nmethod: the best there is.
     pub(crate) fn osr_nmethod(&self, bci: usize) -> Option<&Nmethod> { self.osr_nmethods().filter(|nm| nm.osr_bci == Some(bci)).max_by_key(|nm| nm.level) }
+    /// TemplateTable::branch: the interpreter counts a jump back where the code with a profile
+    /// does, if there is some, which it leaves for exception handlers, for example. Otherwise it
+    /// counts for itself, as it doesn't profile.
+    #[inline(always)]
+    pub(crate) fn branched_back(&self) -> bool {
+        let profiled = self.data().filter(|_| self.comp_level() == CompLevel::FullProfile || self.osr_comp_level() == CompLevel::FullProfile);
+        profiled.map_or(&self.backedges, |data| &data.backedges).branched_back()
+    }
     /// highest_osr_comp_level
     pub(crate) fn osr_comp_level(&self) -> CompLevel { self.osr_nmethods().map(|nm| nm.level).max().unwrap_or(CompLevel::None) }
     pub(crate) fn comp_level(&self) -> CompLevel {

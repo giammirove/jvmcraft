@@ -34,7 +34,7 @@ const TLAB_TOP: Mem = Mem::new(THREAD, (offset_of!(JavaThread, tlab) + offset_of
 const TLAB_END: Mem = Mem::new(THREAD, (offset_of!(JavaThread, tlab) + offset_of!(Tlab, end)) as i32);
 const HEADER_BYTES: i32 = (OBJ_HEADER_SLOTS * size_of::<Slot>()) as i32;
 /// Objects take multiples of this. The header of an instance is as large.
-const OBJECT_ALIGNMENT: i32 = 1 << compressed_oops::SHIFT;
+const OBJECT_ALIGNMENT: i32 = 1 << compressed_oops::LOG_ALIGNMENT;
 const INSTANCE_HEADER_BYTES: i32 = (INSTANCE_HEADER_SLOTS * size_of::<Slot>()) as i32;
 /// Clear up to this many bytes without a loop.
 const UNROLLED_CLEAR: i32 = 64;

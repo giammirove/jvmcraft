@@ -44,6 +44,9 @@ fn class_space() -> &'static Mutex<ClassSpace> {
     SPACE.get_or_init(|| Mutex::new(ClassSpace::reserve()))
 }
 
+/// Metaspace::global_initialize
+pub(crate) fn initialize() { class_space(); }
+
 /// A class in the class space, as a Box has it elsewhere. It never moves.
 pub struct ClassBox(*mut ClassFile);
 

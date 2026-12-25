@@ -1,7 +1,8 @@
 //! Compressed references (HotSpot oops/compressedOops.hpp).
 //!
 //! A reference in the heap takes 32 bits: the object's address shifted right by
-//! the object alignment. Every heap lies below `ENCODING_HEAP_MAX`, HotSpot's
+//! the object alignment, or for WebAssembly, where every address has 32 bits, the
+//! address itself (HotSpot's unscaled mode). Every other heap lies below `ENCODING_HEAP_MAX`, HotSpot's
 //! zero-based mode, so there is no base to add and nothing to look up: decoding
 //! is a shift, whichever VM of the process (the tests run several) the heap
 //! belongs to. On the operand stack, in locals and in roots a reference is the
@@ -12,7 +13,9 @@ use crate::os_memory::{self, Access};
 use crate::utils::ju4;
 
 /// LogMinObjAlignmentInBytes: objects take a number of 8-byte slots.
-pub const SHIFT: u32 = 3;
+pub const LOG_ALIGNMENT: u32 = 3;
+/// CompressedOops::shift
+pub const SHIFT: u32 = if cfg!(target_family = "wasm") { 0 } else { LOG_ALIGNMENT };
 
 /// OopEncodingHeapMax: the addresses 32 bits can encode. WebAssembly has fewer.
 #[cfg(target_pointer_width = "64")]
@@ -32,7 +35,7 @@ impl NarrowOop {
     /// CompressedOops::encode. `addr` is null or an object's address.
     #[inline(always)]
     pub fn encode(addr: ju4) -> Self {
-        debug_assert!((addr as usize) < ENCODING_HEAP_MAX && addr & ((1 << SHIFT) - 1) == 0,
+        debug_assert!((addr as usize) < ENCODING_HEAP_MAX && addr & ((1 << LOG_ALIGNMENT) - 1) == 0,
             "not a heap address: {addr:#x}");
         NarrowOop((addr >> SHIFT) as u32)
     }

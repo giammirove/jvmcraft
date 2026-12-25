@@ -466,7 +466,7 @@ macro_rules! count_branch {
 #[cfg(jit)]
 #[inline(always)]
 unsafe fn branched_back(c: *mut Ctx) -> bool {
-    unsafe { (*(*c).frame).method_ptr().as_ref() }.is_some_and(|m| m.compilation.backedges.branched_back())
+    unsafe { (*(*c).frame).method_ptr().as_ref() }.is_some_and(|m| m.compilation.branched_back())
 }
 
 /// Conditional branch: `$pop` slots consumed, `$cond` decides. A taken

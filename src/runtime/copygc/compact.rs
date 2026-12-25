@@ -19,7 +19,7 @@ use crate::utils::ju4;
 
 const SLOT: usize = std::mem::size_of::<Slot>();
 /// An object takes a multiple of that, and begins at one.
-const UNIT_SHIFT: u32 = crate::runtime::compressed_oops::SHIFT;
+const UNIT_SHIFT: u32 = crate::runtime::compressed_oops::LOG_ALIGNMENT;
 const UNIT: usize = 1 << UNIT_SHIFT;
 /// 32 units, so that their bits and an address in units are one word.
 const BLOCK_SHIFT: u32 = UNIT_SHIFT + 5;

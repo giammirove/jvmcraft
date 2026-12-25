@@ -377,8 +377,8 @@ impl<'a> Code<'a> {
 
     // Memory. The address is on the stack.
 
-    pub(crate) fn compress(&mut self) { self.f.i32(compressed_oops::SHIFT as i32); self.f.op(Op::I32ShrU); }
-    pub(crate) fn decompress(&mut self) { self.f.i32(compressed_oops::SHIFT as i32); self.f.op(Op::I32Shl); }
+    pub(crate) fn compress(&mut self) { if compressed_oops::SHIFT == 0 { return; } self.f.i32(compressed_oops::SHIFT as i32); self.f.op(Op::I32ShrU); }
+    pub(crate) fn decompress(&mut self) { if compressed_oops::SHIFT == 0 { return; } self.f.i32(compressed_oops::SHIFT as i32); self.f.op(Op::I32Shl); }
     pub(crate) fn load(&mut self, elem: ElemType, offset: u32, volatile: bool) {
         let access = match elem {
             ElemType::Boolean | ElemType::Byte => Access::I32Load8S,
