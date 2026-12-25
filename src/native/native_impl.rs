@@ -6,40 +6,14 @@ use crate::{
 use crate::runtime::compressed_oops::NarrowOop;
 use color_eyre::eyre::{eyre, Result};
 use log::{debug, warn};
-use std::ffi::CString;
 use std::{
-  os::{
-    fd::RawFd,
-    unix::fs::MetadataExt,
-  },
+  os::fd::RawFd,
   path::Path,
 };
 
 impl JavaThread {
-  pub(crate) fn exec_native_platform_properties(&mut self) -> Result<types::Slot> {
-    // SystemProps$Raw.platformProperties() returns a String[FIXED_LENGTH]
-    // indexed by the Raw._*_NDX constants. In OpenJDK the native side
-    // (SystemProps.c) is compiled against the javah header generated from the
-    // same Raw class, so the length always matches the class library in use.
-    // Read FIXED_LENGTH from the loaded class for the same guarantee — the
-    // layout differs between releases (JDK 25 added stdin.encoding: 39 → 40).
-    let fixed_length = vm!(self, class_loader)
-      .get_static_field("jdk/internal/util/SystemProps$Raw", "FIXED_LENGTH")?
-      .as_int() as usize;
-    let array = vm!(self, heap)
-      .alloc_array("java/lang/String", vec![], fixed_length)?;
-
-    Ok(types::Slot::obj_ref(array))
-  }
-
   pub(crate) fn exec_native_vm_properties(&mut self) -> Result<types::Slot> {
-    warn!("Assuming Linux when creating VM properties");
-    // see  `java -XshowSettings:properties -version`
-
-    // TODO: fixed some values now
     let java_home = java_home();
-    let (user_name, user_home) = user_name_and_home();
-    let user_dir = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
     let class_path = &arguments().class_path;
     let boot_append = vm!(self, class_loader).boot_append.join(":");
     // os::init_system_properties_values
@@ -49,30 +23,6 @@ impl JavaThread {
     };
 
     let sun_boot_library = format!("{}/lib", java_home);
-
-    // HotSpot os::get_OS_name/arch (java_props_md.c): os.name/os.arch reflect
-    // the REAL platform. Hardcoded Mac defaults made JNA/oshi on a Linux host
-    // try to load darwin-aarch64/libjnidispatch.so (UnsatisfiedLinkError at
-    // Minecraft boot).
-    #[cfg(target_os = "macos")]
-    let default_os_name = "Mac OS X";
-    #[cfg(target_os = "linux")]
-    let default_os_name = "Linux";
-    // WebAssembly is none of the platforms that Java knows. The class library is that of Linux on x86-64,
-    // and what is native here behaves like it.
-    #[cfg(target_family = "wasm")]
-    let default_os_name = "Linux";
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_family = "wasm")))]
-    let default_os_name = std::env::consts::OS;
-    #[cfg(target_arch = "aarch64")]
-    let default_os_arch = "aarch64";
-    #[cfg(any(target_arch = "x86_64", target_family = "wasm"))]
-    let default_os_arch = "amd64"; // Java spells x86_64 "amd64" (os.arch)
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_family = "wasm")))]
-    let default_os_arch = std::env::consts::ARCH;
-    let os_name = default_os_name;
-    let os_arch = default_os_arch;
-    let os_version = os_release();
 
     let vm_spec_version = jdk_feature_version(&jdk_runtime_version(java_home)?).to_string();
     let kv = vec![
@@ -98,24 +48,8 @@ impl JavaThread {
       ("java.home", java_home),
       ("java.class.path", class_path),
       ("jdk.boot.class.path.append", &boot_append),
-      ("user.home", &user_home),
-      ("user.dir", &user_dir),
       ("java.library.path", &java_library),
-      ("user.name", &user_name),
-      ("java.io.tmpdir", "/tmp"),
-      ("native.encoding", "UTF-8"),
-      ("file.encoding", "UTF-8"),
-      ("os.name", os_name),
-      ("os.arch", os_arch),
-      ("os.version", &os_version),
-      ("file.separator", "/"),
-      ("path.separator", ":"),
-      ("line.separator", "\n"),
       ("sun.boot.library.path", &sun_boot_library),
-      ("sun.cpu.endian", "little"),
-      ("sun.arch.data.model", "64"),
-      ("sun.jnu.encoding", "UTF-8"),
-      ("jdk.image.map.all", "true"),
     ];
 
     let mut strings: Vec<types::Slot> = vec![];
@@ -784,79 +718,11 @@ impl JavaThread {
     Ok(types::Slot::NONE)
   }
 
-  pub(crate) fn exec_unix_native_dispatcher_init(&mut self) -> Result<types::Slot> {
-    warn!("Dispatcher Init is not fully implemented");
-
-    Ok(types::Slot::int(0))
-  }
-
-  pub(crate) fn exec_native_getcwd(&mut self) -> Result<types::Slot> {
-    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-
-    let bytes: Vec<u8> = cwd.into_bytes();
-
-    let array_ref = vm!(self, heap).alloc_array(
-      "byte",
-      bytes.iter().map(|b| types::Slot::int(*b as i8 as i32)).collect(),
-      bytes.len(),
-    )?;
-
-    Ok(types::Slot::obj_ref(array_ref))
-  }
-
   pub(crate) fn exec_native_identity_hash_code(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
     let obj_ref = args.params[0].as_ref();
 
     let hash_code = vm!(self, heap).obj_hash(obj_ref);
     Ok(types::Slot::int(hash_code as i32))
-  }
-
-  pub(crate) fn exec_native_stat0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let attr_ref = args.params[1].as_ref();
-
-    let path_ptr = args.params[0].as_long() as u64;
-
-    // 1. Read the null-terminated path string from off-heap memory
-    let path = vm!(self, nativememory).read_string(path_ptr)?;
-
-    // 2. Perform stat
-    match std::fs::metadata(&path) {
-      Ok(meta) => {
-        let file_obj = vm!(self, heap).get_obj_view(attr_ref)?;
-
-        file_obj.put_field("st_mode", types::Slot::int(meta.mode() as i32))?;
-
-        file_obj.put_field("st_ino", types::Slot::long(meta.ino() as i64))?;
-
-        file_obj.put_field("st_dev", types::Slot::long(meta.dev() as i64))?;
-
-        file_obj.put_field("st_rdev", types::Slot::long(meta.rdev() as i64))?;
-
-        file_obj.put_field("st_nlink", types::Slot::int(meta.nlink() as i32))?;
-
-        file_obj.put_field("st_uid", types::Slot::int(meta.uid() as i32))?;
-
-        file_obj.put_field("st_gid", types::Slot::int(meta.gid() as i32))?;
-
-        file_obj.put_field("st_size", types::Slot::long(meta.size() as i64))?;
-
-        file_obj.put_field("st_atime_sec", types::Slot::long(meta.atime()))?;
-
-        file_obj.put_field("st_atime_nsec", types::Slot::long(meta.atime_nsec()))?;
-
-        file_obj.put_field("st_mtime_sec", types::Slot::long(meta.mtime()))?;
-
-        file_obj.put_field("st_mtime_nsec", types::Slot::long(meta.mtime_nsec()))?;
-
-        file_obj.put_field("st_ctime_sec", types::Slot::long(meta.ctime()))?;
-
-        file_obj.put_field("st_ctime_nsec", types::Slot::long(meta.ctime_nsec()))?;
-
-        Ok(types::Slot::int(0))
-      }
-      Err(e) => Ok(types::Slot::int(crate::utils::errno_for_java(e.raw_os_error().unwrap_or(libc::EINVAL)))),
-    }
-
   }
 
   pub(crate) fn exec_native_library_load(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
@@ -945,29 +811,6 @@ impl JavaThread {
         Ok(types::Slot::NULL)
       }
     }
-  }
-
-  pub(crate) fn exec_native_open0(&mut self, args: &crate::native::native_args::NativeArgs) -> Result<types::Slot> {
-    let mode = args.params[2].as_int() as libc::mode_t;
-
-    let flags = args.params[1].as_int() as libc::c_int;
-
-    let path_addr = args.params[0].as_long() as u64;
-
-    let c_path = vm!(self, nativememory).read_string(path_addr)?;
-
-    let _path = Path::new(&c_path);
-
-    let cstr = CString::new(c_path.clone())?;
-
-    let fd = self.blocking_native(true, || unsafe { libc::open(cstr.as_ptr(), flags, mode as libc::c_uint) });
-
-    if fd < 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-
-    Ok(types::Slot::int(fd))
   }
 
   /// Validate a `Class.forName(String)` binary name the way the JDK does.
@@ -1794,27 +1637,6 @@ pub(crate) fn jdk_runtime_version(java_home: &str) -> Result<String> {
 
 /// DEFAULT_LIBPATH of os_linux.cpp, behind SYS_EXT_DIR.
 const DEFAULT_LIBRARY_PATH: &str = "/usr/java/packages/lib:/usr/lib64:/lib64:/lib:/usr/lib";
-
-/// user.name and user.home (java_props_md.c): of the user database, or else the environment.
-fn user_name_and_home() -> (String, String) {
-  // SAFETY: the VM starts with one thread, so nobody else calls getpwuid.
-  let entry = unsafe { libc::getpwuid(libc::getuid()).as_ref() };
-  let text = |s: *const libc::c_char| unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy().into_owned();
-  let name = entry.map_or("?".to_owned(), |e| text(e.pw_name));
-  let home = entry.map(|e| text(e.pw_dir)).filter(|home| home.len() > 1)
-    .or_else(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()));
-  (name, home.unwrap_or("?".to_owned()))
-}
-
-/// os.version: uname -r
-fn os_release() -> String {
-  let mut name: libc::utsname = unsafe { std::mem::zeroed() };
-  // SAFETY: it fills the fields, with a zero behind each.
-  unsafe {
-    libc::uname(&mut name);
-    std::ffi::CStr::from_ptr(name.release.as_ptr()).to_string_lossy().into_owned()
-  }
-}
 
 /// Feature number of a version string ("25.0.2+10-69" -> 25).
 pub(crate) fn jdk_feature_version(version: &str) -> u32 {

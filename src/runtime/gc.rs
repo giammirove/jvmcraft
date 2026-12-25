@@ -97,7 +97,7 @@ pub enum Collection {
 
 /// GCCause
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause { AllocationFailure, SystemGc, ScavengeALot, FullGcALot }
+pub(crate) enum Cause { AllocationFailure, SystemGc, ScavengeALot, FullGcALot, WhiteBoxYoungGc, WhiteBoxFullGc }
 
 impl Cause {
     /// GCCause::to_string
@@ -107,6 +107,8 @@ impl Cause {
             Cause::SystemGc => "System.gc()",
             Cause::ScavengeALot => "ScavengeAlot",
             Cause::FullGcALot => "FullGCAlot",
+            Cause::WhiteBoxYoungGc => "WhiteBox Initiated Young GC",
+            Cause::WhiteBoxFullGc => "WhiteBox Initiated Full GC",
         }
     }
 }

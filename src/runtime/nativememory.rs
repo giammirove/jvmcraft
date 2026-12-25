@@ -61,25 +61,4 @@ impl NativeMemory {
       .ok_or_eyre(eyre!("off-heap not found"))
   }
 
-  pub(crate) fn read_string(&self, addr: u64) -> Result<String> {
-    let mut bytes = vec![];
-
-    let mut offset = 0;
-
-    let addr = addr as *const u8;
-
-    loop {
-      let b = unsafe { *(addr.wrapping_add(offset)) };
-
-      if b == 0 {
-        break;
-      }
-
-      bytes.push(b);
-
-      offset += 1;
-    }
-
-    Ok(String::from_utf8(bytes)?)
-  }
 }

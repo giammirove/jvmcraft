@@ -230,6 +230,12 @@ impl JavaThread {
   pub(crate) fn lookup_builtin_native(class_name: &str, name: &str, type_str: &str) -> crate::native::native_args::NativeFn {
     if let Some(native) = Self::lookup_process(class_name, name) { return native; }
     if let Some(native) = Self::lookup_files(class_name, name) { return native; }
+    if class_name == "java/io/Console" {
+      if let Some(native) = Self::lookup_java_io_console(name) { return native; }
+    }
+    if class_name == "sun/nio/fs/UnixNativeDispatcher" {
+      if let Some(native) = Self::lookup_unix_native_dispatcher(name) { return native; }
+    }
     if let Some(native) = Self::lookup_mapped_memory(class_name, name) { return native; }
     if let Some(native) = Self::lookup_sockets(class_name, name) { return native; }
     if let Some(native) = Self::lookup_host_names(class_name, name) { return native; }
@@ -581,7 +587,7 @@ impl JavaThread {
       #[cfg(target_os = "macos")]
       ("sun/nio/ch/KQueue", "poll", "(IJIJ)I") => Self::nat_k_queue_poll,
       (_, "registerNatives", "()V") => Self::nat_register_natives,
-      (_, "platformProperties", _) => Self::nat_platform_properties,
+      ("jdk/internal/util/SystemProps$Raw", "platformProperties", _) => |jt, _, _, _, _| jt.platform_properties(),
       ("jdk/internal/util/SystemProps$Raw", "vmProperties", "()[Ljava/lang/String;") => Self::nat_system_props_raw_vm_properties,
       ("java/lang/Object", "hashCode", "()I") => Self::nat_object_hash_code,
       (_, "getClass", _) => Self::nat_get_class,
@@ -741,13 +747,8 @@ impl JavaThread {
       // HotSpot: JVM_IsContinuationsSupported — false on VMs without loom
       // continuations (Zero/minimal); virtual threads then use carrier threads.
       ("jdk/internal/vm/ContinuationSupport", "isSupported0", "()Z") => Self::nat_continuation_support_is_supported0,
-      // HotSpot: UnixNativeDispatcher.c — realpath(3), static native
-      ("sun/nio/fs/UnixNativeDispatcher", "realpath0", "(J)[B") => Self::nat_unix_native_dispatcher_realpath0,
       ("java/lang/ProcessEnvironment", "environ", "()[[B") => Self::nat_process_environment_environ,
-      ("sun/nio/fs/UnixNativeDispatcher", "init", "()I") => Self::nat_unix_native_dispatcher_init,
-      ("sun/nio/fs/UnixNativeDispatcher", "getcwd", "()[B") => Self::nat_unix_native_dispatcher_getcwd,
       ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => Self::nat_system_identity_hash_code,
-      ("sun/nio/fs/UnixNativeDispatcher", "stat0", "(JLsun/nio/fs/UnixFileAttributes;)I") => Self::nat_unix_native_dispatcher_stat0,
       (
         "jdk/internal/loader/NativeLibraries",
         "load",
@@ -758,8 +759,6 @@ impl JavaThread {
         "getNativeMap",
         "(Ljava/lang/String;)Ljava/nio/ByteBuffer;",
       ) => Self::nat_native_image_buffer_get_native_map,
-      // HotSpot: UnixNativeDispatcher.c Java_sun_nio_fs_UnixNativeDispatcher_statvfs0
-      ("sun/nio/fs/UnixNativeDispatcher", "statvfs0", "(JLsun/nio/fs/UnixFileStoreAttributes;)V") => Self::nat_unix_native_dispatcher_statvfs0,
       #[cfg(target_os = "macos")]
       #[cfg(target_os = "macos")]
       ("sun/nio/fs/BsdNativeDispatcher", "initIDs", "()V") => Self::nat_bsd_native_dispatcher_init_i_ds,
@@ -794,40 +793,6 @@ impl JavaThread {
       // class; the resolver reports the subclass, e.g. LinuxNativeDispatcher).
       (_, "rewind", "(J)V") if class_name.ends_with("NativeDispatcher") => Self::nat_rewind,
       (_, "getlinelen", "(J)I") if class_name.ends_with("NativeDispatcher") => Self::nat_getlinelen,
-      ("sun/nio/fs/UnixNativeDispatcher", "open0", "(JII)I") => Self::nat_unix_native_dispatcher_open0,
-      ("sun/nio/fs/UnixNativeDispatcher", "opendir0", "(J)J") => Self::nat_unix_native_dispatcher_opendir0,
-      ("sun/nio/fs/UnixNativeDispatcher", "closedir", "(J)V") => Self::nat_unix_native_dispatcher_closedir,
-      ("sun/nio/fs/UnixNativeDispatcher", "readdir0", "(J)[B") => Self::nat_unix_native_dispatcher_readdir0,
-      ("sun/nio/fs/UnixNativeDispatcher", "strerror", "(I)[B") => Self::nat_unix_native_dispatcher_strerror,
-      // HotSpot: UnixNativeDispatcher.c — lstat0, fstat0
-      ("sun/nio/fs/UnixNativeDispatcher", "lstat0", "(JLsun/nio/fs/UnixFileAttributes;)V") => Self::nat_unix_native_dispatcher_lstat0,
-      ("sun/nio/fs/UnixNativeDispatcher", "fstat0", "(ILsun/nio/fs/UnixFileAttributes;)V") => Self::nat_unix_native_dispatcher_fstat0,
-      // HotSpot: UnixNativeDispatcher.c — close0, read0, write0
-      ("sun/nio/fs/UnixNativeDispatcher", "close0", "(I)V") => Self::nat_unix_native_dispatcher_close0,
-      ("sun/nio/fs/UnixNativeDispatcher", "read0", "(IJI)I") => Self::nat_unix_native_dispatcher_read0,
-      ("sun/nio/fs/UnixNativeDispatcher", "write0", "(IJI)I") => Self::nat_unix_native_dispatcher_write0,
-      // HotSpot: UnixNativeDispatcher.c — mkdir0, rmdir0, unlink0, access0
-      ("sun/nio/fs/UnixNativeDispatcher", "mkdir0", "(JI)V") => Self::nat_unix_native_dispatcher_mkdir0,
-      ("sun/nio/fs/UnixNativeDispatcher", "rmdir0", "(J)V") => Self::nat_unix_native_dispatcher_rmdir0,
-      ("sun/nio/fs/UnixNativeDispatcher", "unlink0", "(J)V") => Self::nat_unix_native_dispatcher_unlink0,
-      ("sun/nio/fs/UnixNativeDispatcher", "access0", "(JI)I") => Self::nat_unix_native_dispatcher_access0,
-      // HotSpot: UnixNativeDispatcher.c — rename0, link0, symlink0, chmod0, chown0, dup, fchmod0, utimes0, futimens0
-      ("sun/nio/fs/UnixNativeDispatcher", "rename0", "(JJ)V") => Self::nat_unix_native_dispatcher_rename0,
-      ("sun/nio/fs/UnixNativeDispatcher", "link0", "(JJ)V") => Self::nat_unix_native_dispatcher_link0,
-      ("sun/nio/fs/UnixNativeDispatcher", "symlink0", "(JJ)V") => Self::nat_unix_native_dispatcher_symlink0,
-      ("sun/nio/fs/UnixNativeDispatcher", "chmod0", "(JI)V") => Self::nat_unix_native_dispatcher_chmod0,
-      ("sun/nio/fs/UnixNativeDispatcher", "fchmod0", "(II)V") => Self::nat_unix_native_dispatcher_fchmod0,
-      ("sun/nio/fs/UnixNativeDispatcher", "chown0", "(JII)V") => Self::nat_unix_native_dispatcher_chown0,
-      ("sun/nio/fs/UnixNativeDispatcher", "lchown0", "(JII)V") => Self::nat_unix_native_dispatcher_lchown0,
-      ("sun/nio/fs/UnixNativeDispatcher", "fchown0", "(III)V") => Self::nat_unix_native_dispatcher_fchown0,
-      ("sun/nio/fs/UnixNativeDispatcher", "dup", "(I)I") => Self::nat_unix_native_dispatcher_dup,
-      ("sun/nio/fs/UnixNativeDispatcher", "utimes0", "(JJJ)V") => Self::nat_unix_native_dispatcher_utimes0,
-      ("sun/nio/fs/UnixNativeDispatcher", "futimens0", "(IJJ)V") => Self::nat_unix_native_dispatcher_futimens0,
-      ("sun/nio/fs/UnixNativeDispatcher", "openat0", "(JJII)I") => Self::nat_unix_native_dispatcher_openat0,
-      ("sun/nio/fs/UnixNativeDispatcher", "unlinkat0", "(JJI)V") => Self::nat_unix_native_dispatcher_unlinkat0,
-      ("sun/nio/fs/UnixNativeDispatcher", "renameat0", "(IJIJ)V") => Self::nat_unix_native_dispatcher_renameat0,
-      // HotSpot: UnixNativeDispatcher.c — readlink0
-      ("sun/nio/fs/UnixNativeDispatcher", "readlink0", "(J)[B") => Self::nat_unix_native_dispatcher_readlink0,
       (
         "jdk/internal/reflect/DirectMethodHandleAccessor$NativeAccessor",
         "invoke0",
@@ -1003,12 +968,6 @@ impl JavaThread {
   fn nat_register_natives(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     warn!("TODO: {} {} {}", class_name, name, type_str);
     Ok(types::Slot::NONE)
-  }
-
-  /// `(_, "platformProperties", _)`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_platform_properties(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_platform_properties()
   }
 
   /// `("jdk/internal/util/SystemProps$Raw", "vmProperties", "()[Ljava/lang/String;")`
@@ -2087,50 +2046,16 @@ impl JavaThread {
     Ok(types::Slot::int(crate::runtime::arguments::flags().VMContinuations as i32))
   }
 
-  /// `("sun/nio/fs/UnixNativeDispatcher", "realpath0", "(J)[B")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_realpath0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let path_str = path_cstr.to_string_lossy();
-    let resolved = std::fs::canonicalize(path_str.as_ref())
-      .map(|p| p.to_string_lossy().into_owned())
-      .unwrap_or_else(|_| path_str.to_string());
-    let bytes: Vec<types::Slot> = resolved.as_bytes().iter()
-      .map(|&b| types::Slot::int(b as i8 as i32)).collect();
-    let len = bytes.len();
-    let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
-    Ok(types::Slot::obj_ref(arr))
-  }
-
   /// `("java/lang/ProcessEnvironment", "environ", "()[[B")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_process_environment_environ(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     self.exec_native_process_environment_environ()
   }
 
-  /// `("sun/nio/fs/UnixNativeDispatcher", "init", "()I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_init(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_unix_native_dispatcher_init()
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "getcwd", "()[B")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_getcwd(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_getcwd()
-  }
-
   /// `("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I")`
   #[allow(unused_variables, unreachable_code)]
   fn nat_system_identity_hash_code(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     self.exec_native_identity_hash_code(args)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "stat0", "(JLsun/nio/fs/UnixFileAttributes;)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_stat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_stat0(args)
   }
 
   /// `( "jdk/internal/loader/NativeLibraries", "load", "(Ljdk/internal/loader/NativeLibraries$NativeLibraryImpl;Ljava/lang/String;ZZ)Z", )`
@@ -2143,29 +2068,6 @@ impl JavaThread {
   #[allow(unused_variables, unreachable_code)]
   fn nat_native_image_buffer_get_native_map(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
     self.exec_native_get_native_map(args)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "statvfs0", "(JLsun/nio/fs/UnixFileStoreAttributes;)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_statvfs0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let attrs_ref = args.params[1].as_ref();
-    let path_addr = args.params[0].as_long() as u64;
-    let c_path = vm!(self, nativememory).read_string(path_addr)?;
-    let cstr = std::ffi::CString::new(c_path)?;
-    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(cstr.as_ptr(), &mut buf) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
-    #[allow(clippy::unnecessary_cast)] // u32 on macOS
-    let block_size = buf.f_bsize as i64;
-    attrs.put_field("f_frsize", types::Slot::long(block_size))?;
-    attrs.put_field("f_blocks", types::Slot::long(buf.f_blocks as i64))?;
-    attrs.put_field("f_bfree", types::Slot::long(buf.f_bfree as i64))?;
-    attrs.put_field("f_bavail", types::Slot::long(buf.f_bavail as i64))?;
-    Ok(types::Slot::NONE)
   }
 
   /// `("sun/nio/fs/BsdNativeDispatcher", "initIDs", "()V")`
@@ -2317,434 +2219,6 @@ impl JavaThread {
       return self.throw_unix(saved);
     } else {
       return Ok(types::Slot::int(res as i32));
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "open0", "(JII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_open0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    self.exec_native_open0(args)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "opendir0", "(J)J")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_opendir0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let path_addr = args.params[0].as_long() as u64;
-    let c_path = vm!(self, nativememory).read_string(path_addr)?;
-    let cstr = std::ffi::CString::new(c_path)?;
-    let dir = unsafe { libc::opendir(cstr.as_ptr()) };
-    if dir.is_null() {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::long(dir as i64))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "closedir", "(J)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_closedir(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let dir = args.params[0].as_long();
-    if dir != 0 {
-      let ret = unsafe { libc::closedir(dir as *mut libc::DIR) };
-      if ret != 0 {
-        warn!("closedir failed with errno");
-      }
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "readdir0", "(J)[B")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_readdir0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let dir = args.params[0].as_long() as *mut libc::DIR;
-    let entry = unsafe { libc::readdir(dir) };
-    if entry.is_null() {
-      return Ok(types::Slot::NULL);
-    } else {
-      let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-      let bytes: Vec<types::Slot> = name.to_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
-      let len = bytes.len();
-      let arr = vm!(self, heap).alloc_array_primitive("byte", bytes, len)?;
-      return Ok(types::Slot::obj_ref(arr));
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "strerror", "(I)[B")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_strerror(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let errno = args.params[0].as_int();
-    let msg = crate::utils::error_string(crate::utils::errno_from_java(errno));
-    let bytes: Vec<types::Slot> = msg.as_bytes().iter().map(|&b| types::Slot::int(b as i8 as i32)).collect();
-    let len = bytes.len();
-    let arr = vm!(self, heap).alloc_array_primitive("byte", bytes, len)?;
-    Ok(types::Slot::obj_ref(arr))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "lstat0", "(JLsun/nio/fs/UnixFileAttributes;)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_lstat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let attrs_ref = args.params[1].as_ref();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let path_str = path_cstr.to_string_lossy();
-    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::lstat(path_cstr.as_ptr(), &mut stat_buf) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
-    attrs.put_field("st_mode", types::Slot::int(stat_buf.st_mode as i32))?;
-    attrs.put_field("st_ino", types::Slot::long(stat_buf.st_ino as i64))?;
-    attrs.put_field("st_dev", types::Slot::long(stat_buf.st_dev as i64))?;
-    attrs.put_field("st_nlink", types::Slot::int(stat_buf.st_nlink as i32))?;
-    attrs.put_field("st_uid", types::Slot::int(stat_buf.st_uid as i32))?;
-    attrs.put_field("st_gid", types::Slot::int(stat_buf.st_gid as i32))?;
-    attrs.put_field("st_size", types::Slot::long(stat_buf.st_size))?;
-    attrs.put_field("st_atime_sec", types::Slot::long(stat_buf.st_atime))?;
-    attrs.put_field("st_mtime_sec", types::Slot::long(stat_buf.st_mtime))?;
-    attrs.put_field("st_ctime_sec", types::Slot::long(stat_buf.st_ctime))?;
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "fstat0", "(ILsun/nio/fs/UnixFileAttributes;)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_fstat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let attrs_ref = args.params[1].as_ref();
-    let fd = args.params[0].as_int();
-    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstat(fd, &mut stat_buf) };
-    if rc != 0 {
-      return self.throw_unix(crate::utils::errno());
-    }
-    let attrs = vm!(self, heap).get_obj_view(attrs_ref)?;
-    attrs.put_field("st_mode", types::Slot::int(stat_buf.st_mode as i32))?;
-    attrs.put_field("st_ino", types::Slot::long(stat_buf.st_ino as i64))?;
-    attrs.put_field("st_dev", types::Slot::long(stat_buf.st_dev as i64))?;
-    attrs.put_field("st_nlink", types::Slot::int(stat_buf.st_nlink as i32))?;
-    attrs.put_field("st_uid", types::Slot::int(stat_buf.st_uid as i32))?;
-    attrs.put_field("st_gid", types::Slot::int(stat_buf.st_gid as i32))?;
-    attrs.put_field("st_size", types::Slot::long(stat_buf.st_size))?;
-    attrs.put_field("st_atime_sec", types::Slot::long(stat_buf.st_atime))?;
-    attrs.put_field("st_mtime_sec", types::Slot::long(stat_buf.st_mtime))?;
-    attrs.put_field("st_ctime_sec", types::Slot::long(stat_buf.st_ctime))?;
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "close0", "(I)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_close0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let fd = args.params[0].as_int();
-    self.blocking_native(true, || unsafe { libc::close(fd) });
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "read0", "(IJI)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_read0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let nbytes = args.params[2].as_int();
-    let buf_addr = args.params[1].as_long();
-    let fd = args.params[0].as_int();
-    let n = self.blocking_native(true, || unsafe { libc::read(fd, buf_addr as *mut libc::c_void, nbytes as usize) });
-    Ok(types::Slot::int(n as i32))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "write0", "(IJI)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_write0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let nbytes = args.params[2].as_int();
-    let buf_addr = args.params[1].as_long();
-    let fd = args.params[0].as_int();
-    let n = self.blocking_native(true, || unsafe { libc::write(fd, buf_addr as *const libc::c_void, nbytes as usize) });
-    Ok(types::Slot::int(n as i32))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "mkdir0", "(JI)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_mkdir0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode = args.params[1].as_int();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::mkdir(path_cstr.as_ptr(), mode as libc::mode_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "rmdir0", "(J)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_rmdir0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::rmdir(path_cstr.as_ptr()) };
-    if rc != 0 {
-      return self.throw_unix(crate::utils::errno());
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "unlink0", "(J)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_unlink0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::unlink(path_cstr.as_ptr()) };
-    if rc != 0 {
-      return self.throw_unix(crate::utils::errno());
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "access0", "(JI)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_access0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode = args.params[1].as_int();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::access(path_cstr.as_ptr(), mode) };
-    // Matches HotSpot UnixNativeDispatcher.c: returns errno on failure, 0 on
-    // success — NOT the raw -1. The Java side does `if (errno != 0) throw
-    // UnixException(errno)`, so returning -1 yields "Unknown error: -1".
-    let result = if rc == -1 { crate::utils::errno_for_java(crate::utils::errno()) } else { 0 };
-    Ok(types::Slot::int(result))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "rename0", "(JJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_rename0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let to_addr = args.params[1].as_long();
-    let from_addr = args.params[0].as_long();
-    let from_cstr = unsafe { std::ffi::CStr::from_ptr(from_addr as *const i8) };
-    let to_cstr = unsafe { std::ffi::CStr::from_ptr(to_addr as *const i8) };
-    let rc = unsafe { libc::rename(from_cstr.as_ptr(), to_cstr.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "link0", "(JJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_link0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let new_addr = args.params[1].as_long();
-    let old_addr = args.params[0].as_long();
-    let old_cstr = unsafe { std::ffi::CStr::from_ptr(old_addr as *const i8) };
-    let new_cstr = unsafe { std::ffi::CStr::from_ptr(new_addr as *const i8) };
-    let rc = unsafe { libc::link(old_cstr.as_ptr(), new_cstr.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "symlink0", "(JJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_symlink0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let new_addr = args.params[1].as_long();
-    let old_addr = args.params[0].as_long();
-    let old_cstr = unsafe { std::ffi::CStr::from_ptr(old_addr as *const i8) };
-    let new_cstr = unsafe { std::ffi::CStr::from_ptr(new_addr as *const i8) };
-    let rc = unsafe { libc::symlink(old_cstr.as_ptr(), new_cstr.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "chmod0", "(JI)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_chmod0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode = args.params[1].as_int();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::chmod(path_cstr.as_ptr(), mode as libc::mode_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "fchmod0", "(II)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_fchmod0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode = args.params[1].as_int();
-    let fd = args.params[0].as_int();
-    let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "chown0", "(JII)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_chown0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let gid = args.params[2].as_int();
-    let uid = args.params[1].as_int();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::chown(path_cstr.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "lchown0", "(JII)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_lchown0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let gid = args.params[2].as_int();
-    let uid = args.params[1].as_int();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::lchown(path_cstr.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "fchown0", "(III)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_fchown0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let gid = args.params[2].as_int();
-    let uid = args.params[1].as_int();
-    let fd = args.params[0].as_int();
-    let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "dup", "(I)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_dup(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let fd = args.params[0].as_int();
-    let new_fd = unsafe { libc::dup(fd) };
-    if new_fd < 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::int(new_fd))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "utimes0", "(JJJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_utimes0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mtime_us = args.params[2].as_long();
-    let atime_us = args.params[1].as_long();
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let times = [
-      libc::timeval { tv_sec: (atime_us / 1_000_000) as libc::time_t, tv_usec: (atime_us % 1_000_000) as libc::suseconds_t },
-      libc::timeval { tv_sec: (mtime_us / 1_000_000) as libc::time_t, tv_usec: (mtime_us % 1_000_000) as libc::suseconds_t },
-    ];
-    let rc = unsafe { libc::utimes(path_cstr.as_ptr(), times.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "futimens0", "(IJJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_futimens0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mtime_ns = args.params[2].as_long();
-    let atime_ns = args.params[1].as_long();
-    let fd = args.params[0].as_int();
-    let times = [
-      libc::timespec { tv_sec: (atime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (atime_ns % 1_000_000_000) as _ },
-      libc::timespec { tv_sec: (mtime_ns / 1_000_000_000) as libc::time_t, tv_nsec: (mtime_ns % 1_000_000_000) as _ },
-    ];
-    let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "openat0", "(JJII)I")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_openat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let mode = args.params[3].as_int();
-    let flags = args.params[2].as_int();
-    let path_addr = args.params[1].as_long();
-    let dirfd = args.params[0].as_long() as i32;
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let fd = unsafe { libc::openat(dirfd, path_cstr.as_ptr(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::int(fd))
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "unlinkat0", "(JJI)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_unlinkat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let flag = args.params[2].as_int();
-    let path_addr = args.params[1].as_long();
-    let dirfd = args.params[0].as_long() as i32;
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let rc = unsafe { libc::unlinkat(dirfd, path_cstr.as_ptr(), flag) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "renameat0", "(IJIJ)V")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_renameat0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let to_addr = args.params[3].as_long();
-    let to_dirfd = args.params[2].as_int();
-    let from_addr = args.params[1].as_long();
-    let from_dirfd = args.params[0].as_int();
-    let from_cstr = unsafe { std::ffi::CStr::from_ptr(from_addr as *const i8) };
-    let to_cstr = unsafe { std::ffi::CStr::from_ptr(to_addr as *const i8) };
-    let rc = unsafe { libc::renameat(from_dirfd, from_cstr.as_ptr(), to_dirfd, to_cstr.as_ptr()) };
-    if rc != 0 {
-      let errno = crate::utils::errno();
-      return self.throw_unix(errno);
-    }
-    Ok(types::Slot::NONE)
-  }
-
-  /// `("sun/nio/fs/UnixNativeDispatcher", "readlink0", "(J)[B")`
-  #[allow(unused_variables, unreachable_code)]
-  fn nat_unix_native_dispatcher_readlink0(&mut self, args: &crate::native::native_args::NativeArgs, class_name: &str, name: &str, type_str: &str) -> Result<types::Slot> {
-    let path_addr = args.params[0].as_long();
-    let path_cstr = unsafe { std::ffi::CStr::from_ptr(path_addr as *const i8) };
-    let path_str = path_cstr.to_string_lossy();
-    match std::fs::read_link(path_str.as_ref()) {
-      Ok(target) => {
-        let target_bytes = target.to_string_lossy().into_owned();
-        let bytes: Vec<types::Slot> = target_bytes.as_bytes().iter()
-          .map(|&b| types::Slot::int(b as i8 as i32)).collect();
-        let len = bytes.len();
-        let arr = vm!(self, heap).alloc_array("byte", bytes, len)?;
-        return Ok(types::Slot::obj_ref(arr));
-      }
-      Err(_) => {
-        let errno = crate::utils::errno();
-        return self.throw_unix(errno);
-      }
     }
     Ok(types::Slot::NONE)
   }

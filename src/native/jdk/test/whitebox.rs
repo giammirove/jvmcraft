@@ -2,6 +2,7 @@
 //! the tests' harness asks to know which of them are for this VM.
 
 use crate::native::native_args::{NativeArgs, NativeFn};
+use crate::runtime::gc::{Cause, Collection};
 use crate::runtime::arguments::{final_flags, FlagValue};
 use crate::runtime::jvm::*;
 use crate::runtime::types::Slot;
@@ -20,6 +21,8 @@ impl JavaThread {
       ("getLibcName", "()Ljava/lang/String;") => |jt, _, _, _, _| jt.white_box_string(if cfg!(target_env = "musl") { "musl" } else { "glibc" }),
       #[cfg(target_arch = "x86_64")]
       ("getCPUFeatures", "()Ljava/lang/String;") => |jt, _, _, _, _| jt.white_box_string(&crate::runtime::vm_version::cpu_info()),
+      ("fullGC", "()V") => |jt, _, _, _, _| { jt.do_gc_stw(Collection::FullClearingSoftReferences, Cause::WhiteBoxFullGc); Ok(Slot::NONE) },
+      ("youngGC", "()V") => |jt, _, _, _, _| { jt.do_gc_stw(Collection::Young, Cause::WhiteBoxYoungGc); Ok(Slot::NONE) },
       // Serial, and it can't be chosen another.
       ("isGCSupported" | "isGCSelected", "(I)Z") => |_, args, _, _, _| Ok(Slot::int((args.params[0].as_int() == SERIAL) as i32)),
       ("isGCSelectedErgonomically", "()Z") => |_, _, _, _, _| Ok(Slot::int(1)),

@@ -4,3 +4,4 @@ mod foreign;
 pub mod reflect;
 #[cfg(target_os = "linux")]
 mod platform;
+mod util;
