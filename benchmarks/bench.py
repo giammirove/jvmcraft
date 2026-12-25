@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -B
 """Benchmarks: JVMCraft against HotSpot, both with the same class library.
 
-  bench.py                       compilers and interpreters, all default groups
+  bench.py                       compilers, interpreters and WebAssembly, all default groups
   bench.py --jit --hotspot-jit   only these columns
   bench.py --real --standard     only these groups
   bench.py --rounds 1 --no-peaks a quick look
@@ -46,6 +46,8 @@ LAST_RUN = LOCAL / "last.json"
 OWN_CLASSES = LOCAL / "classes"
 STANDARD_CLASSES = LOCAL / "standard"
 REPORT = ROOT / "benchmarks/report"
+WEB_TOOLS = ROOT / "runtime/web"
+WEB_BUILD = ROOT / "target/web_node"
 STANDARD = ("BenchAwfy", "BenchSciMark")
 RISTRETTO = LOCAL / "ristretto/java"
 # As Timing.java prints it: the mean, and the very first run.
@@ -124,12 +126,13 @@ def all_columns(compiler):
         Column("hotspot", "HotSpot-Xint", "HotSpot's interpreter", ["-Xint"]),
         Column("jit", f"JVMCraft+{jit}", "JVMCraft with its compilers", options),
         Column("no_jit", "JVMCraft(int)", "JVMCraft's interpreter", ["-Xint"]),
+        Column("wasm", "JVMCraft(wasm)", "JVMCraft with its compilers, as WebAssembly in Node", options),
         Column("vs_ristretto", "Ristretto(int)", "the Ristretto JVM's interpreter (x86-64 Linux)", ["-Xint"]),
     ]
 
 
 # How fast the first is, relative to the second.
-COMPARISONS = [("jit", "hotspot_jit"), ("jit", "hotspot_c1"), ("no_jit", "hotspot"), ("no_jit", "vs_ristretto")]
+COMPARISONS = [("jit", "hotspot_jit"), ("jit", "hotspot_c1"), ("no_jit", "hotspot"), ("wasm", "hotspot_jit"), ("no_jit", "vs_ristretto")]
 
 
 # --- What the benchmarks need
@@ -193,6 +196,19 @@ def build():
     sys.exit("cargo built no jvmcraft")
 
 
+def build_wasm():
+    """Whether there is one."""
+    if not (WEB_TOOLS / "done").exists() and not run_setup("scripts/setup-web.sh"):
+        return False
+    print("Building for WebAssembly", flush=True)
+    return subprocess.run([ROOT / "web/build.sh", WEB_BUILD, "--node"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def node():
+    """That of Emscripten: its V8 is the one of Chromium."""
+    return max((WEB_TOOLS / "emsdk/node").glob("*/bin/node"))
+
+
 # --- Running
 
 class Runner:
@@ -204,9 +220,10 @@ class Runner:
     def run(self, column, name, tests, seconds):
         """Run these tests of a class, in this order. The milliseconds of each run of each test, and the peak memory of
         the process in MiB, or None if something failed."""
-        java = {"jit": self.binary, "no_jit": self.binary, "vs_ristretto": RISTRETTO}.get(column.key, self.home / "bin/java")
+        java = [node(), WEB_BUILD / "jvmcraft.js"] if column.key == "wasm" else [
+            {"jit": self.binary, "no_jit": self.binary, "vs_ristretto": RISTRETTO}.get(column.key, self.home / "bin/java")]
         classes = [STANDARD_CLASSES, OWN_CLASSES] if name in STANDARD else [OWN_CLASSES]
-        command = [java, *column.options, "-cp", os.pathsep.join(map(str, classes)), "Repeat", name,
+        command = [*java, *column.options, "-cp", os.pathsep.join(map(str, classes)), "Repeat", name,
                    *((str(seconds), "4" if seconds > 1 else "1") if column.warms_up else ("0", "1")), *tests]
         pin = (lambda: os.sched_setaffinity(0, self.options.cpus)) if self.options.cpus else None
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -354,7 +371,7 @@ def print_group(results, group):
     if any(len(times) > 1 for t in group["tests"] for times in t["ms"].values()):
         for t in group["tests"]:
             print(t["name"])
-            for kind in (("hotspot_jit", "hotspot_c1", "jit"), ("hotspot", "no_jit", "vs_ristretto")):
+            for kind in (("hotspot_jit", "hotspot_c1", "jit", "wasm"), ("hotspot", "no_jit", "vs_ristretto")):
                 # Those that are compared with each other have one scale.
                 rows = [(c, t["ms"][c["key"]]) for c in columns if c["key"] in kind and c["key"] in t["ms"]]
                 for c, times in rows:
@@ -446,8 +463,10 @@ def describe(options, columns, home, binary, features):
         if inherited:
             setup[name] = " ".join(inherited)
     for c in columns:
-        text = " ".join([{"jit": "jvmcraft", "no_jit": "jvmcraft", "vs_ristretto": "ristretto"}.get(c.key, "java"), *c.options])
+        text = " ".join([{"jit": "jvmcraft", "no_jit": "jvmcraft", "wasm": "node jvmcraft.js", "vs_ristretto": "ristretto"}.get(c.key, "java"), *c.options])
         setup[c.name] = text
+    if any(c.key == "wasm" for c in columns):
+        setup["Node"] = output_of(node(), "--version")
     if any(c.warms_up for c in columns):
         setup["Times"] = f"each at least 100 ms per test; with compilers the second half of the runs in {options.seconds} s, with interpreters a single run"
     setup["Rounds"] = f"{options.rounds}, and their median; each with the tests in another order, and the JVMs take turns in being the first" if options.rounds > 1 else "1"
@@ -458,7 +477,7 @@ def describe(options, columns, home, binary, features):
 
 def parse_arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    which = p.add_argument_group("columns (default: the compilers and the interpreters of both)")
+    which = p.add_argument_group("columns (default: the compilers and the interpreters of both, and WebAssembly)")
     names = {"no_jit": "--no-jit", "vs_ristretto": "--vs-ristretto"}
     for c in all_columns(None):
         which.add_argument(names.get(c.key, "--" + c.key.replace("_", "-")), dest=c.key, action="store_true", help=c.help)
@@ -503,7 +522,7 @@ def run_all(options):
     columns = [c for c in all_columns(options.compiler) if getattr(options, c.key)
                or options.compiler and c.key in ("jit", "hotspot_jit")]
     if not columns:
-        columns = [c for c in all_columns(None) if c.key in ("hotspot_jit", "hotspot", "jit", "no_jit")]
+        columns = [c for c in all_columns(None) if c.key in ("hotspot_jit", "hotspot", "jit", "no_jit", "wasm")]
     chosen = [g for g in GROUPS if options.all or getattr(options, g.option)]
     if not chosen and not options.memory:
         chosen = [g for g in GROUPS if g.by_default]
@@ -518,6 +537,9 @@ def run_all(options):
         print("SKIPPED: Ristretto could not be set up")
         columns = [c for c in columns if c.key != "vs_ristretto"]
     binary, features = (options.bin.resolve(), []) if options.bin else build()
+    if any(c.key == "wasm" for c in columns) and not build_wasm():
+        print("SKIPPED: the build for WebAssembly failed")
+        columns = [c for c in columns if c.key != "wasm"]
     if options.setup:
         print("Everything is there.")
         return None

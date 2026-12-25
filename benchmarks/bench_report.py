@@ -40,6 +40,7 @@ svg.chart .level-line {{ stroke: VAR(level); stroke-width: 1.5; }}
 """
 
 WIDTH, MARGIN, NAMES, GAP = 880, 16, 176, 28
+PANEL = 270  # at least so wide: a chart with many panels is wider
 ROW, BAR, TICKS = 24, 14, 22
 VALUE = 50  # room for a value beside the longest bar
 
@@ -77,9 +78,12 @@ def bar(x0, x1, y, kind):
 
 
 class Svg:
-    def __init__(self, title, subtitle, height):
+    def __init__(self, title, subtitle, height, panels=0):
         self.title, self.height = title, height
-        self.parts = [f'<rect class="surface" width="{WIDTH}" height="{height}"/>']
+        gaps = 2 * MARGIN + NAMES + GAP * (panels - 1)
+        self.width = max(WIDTH, gaps + PANEL * panels)
+        self.panel = (self.width - gaps) / max(panels, 1)
+        self.parts = [f'<rect class="surface" width="{self.width}" height="{height}"/>']
         self.text(MARGIN, 26, title, "title")
         self.text(MARGIN, 46, subtitle)
 
@@ -108,7 +112,7 @@ class Svg:
 
     def render(self, colors=None):
         style = f"<style>{css(colors)}</style>" if colors else ""
-        return (f'<svg xmlns="http://www.w3.org/2000/svg" class="chart" viewBox="0 0 {WIDTH} {self.height}" width="{WIDTH}" '
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" class="chart" viewBox="0 0 {self.width} {self.height}" width="{self.width}" '
                 f'height="{self.height}" role="group" aria-label="{escape(self.title)}">{style}{"".join(self.parts)}</svg>\n')
 
 
@@ -123,15 +127,15 @@ def legend(svg, y):
 def speed_chart(title, subtitle, panels, names):
     """`panels`: a title, and for each name None or a speed, its range or None, and what to say about it."""
     top = 104
-    svg = Svg(title, subtitle, top + ROW * len(names) + TICKS + 12)
+    svg = Svg(title, subtitle, top + ROW * len(names) + TICKS + 12, len(panels))
     legend(svg, 68)
     if any(row and row[1] for _, rows in panels for row in rows):
-        svg.text(WIDTH - MARGIN, 68, "Line: slowest to fastest round", "", "end")
+        svg.text(svg.width - MARGIN, 68, "Line: slowest to fastest round", "", "end")
     speeds = [speed for _, rows in panels for row in rows if row for speed in (row[0], *(row[1] or ()))]
     # Whole powers of two, the same for all panels.
     low = min(-1, math.floor(math.log2(min(speeds))))
     high = max(1, math.ceil(math.log2(max(speeds))))
-    width = (WIDTH - 2 * MARGIN - NAMES - GAP * (len(panels) - 1)) / len(panels)
+    width = svg.panel
     bottom = top + ROW * len(names)
     step = math.ceil((high - low) / max(2, (width - 2 * VALUE) // 40))
     for i, name in enumerate(names):
@@ -176,7 +180,7 @@ def times_chart(title, note, tests, pairs, of="ms"):
     """Two lines for each test in each panel: ours, and the other JVM's. Of the groups' "mib" instead of times too."""
     unit, more = ("ms", "slower") if of == "ms" else ("MiB", "more")
     top, pair, speed_width, value = 104, 40, 58 if of == "ms" else 74, 58
-    svg = Svg(title, note, top + pair * len(tests) + TICKS + 12)
+    svg = Svg(title, note, top + pair * len(tests) + TICKS + 12, len(pairs))
     several = any(len(times) > 1 for t in tests for times in t[of].values())
     x = MARGIN
     for kind, text in (("faster", OURS), ("level", "the other JVM")):
@@ -185,7 +189,7 @@ def times_chart(title, note, tests, pairs, of="ms"):
         x += 34 + 6.6 * len(text)
     if several:
         svg.text(x, 68, "Box: middle half of the rounds and their median (a dot if close). Line: least to most")
-    width = (WIDTH - 2 * MARGIN - NAMES - GAP * (len(pairs) - 1)) / len(pairs)
+    width = svg.panel
     bottom = top + pair * len(tests)
     for i, t in enumerate(tests):
         svg.text(MARGIN + NAMES - 12, top + pair * i + 24, t["name"], "name", "end")
@@ -220,8 +224,8 @@ def times_chart(title, note, tests, pairs, of="ms"):
                 if is_slower(r):
                     svg.parts.append(f'<rect class="slower" x="{left + width - (48 if of == "ms" else 74):.1f}" y="{y + 15}" width="8" height="8" rx="2"/>')
     if any(is_slower(bench.speed(t, a, b, of)) for t in tests for a, b, *_ in pairs):
-        svg.parts.append(f'<rect class="slower" x="{WIDTH - MARGIN - 112}" y="59" width="8" height="8" rx="2"/>')
-        svg.text(WIDTH - MARGIN, 68, f"over 10 % {more}", "", "end")
+        svg.parts.append(f'<rect class="slower" x="{svg.width - MARGIN - 112}" y="59" width="8" height="8" rx="2"/>')
+        svg.text(svg.width - MARGIN, 68, f"over 10 % {more}", "", "end")
     return svg
 
 
