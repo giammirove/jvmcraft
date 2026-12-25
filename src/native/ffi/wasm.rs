@@ -47,7 +47,7 @@ fn make_caller(types: &[u8]) -> Caller {
     }
     let name = format!("call_{}", String::from_utf8_lossy(types));
     // SAFETY: a function of this type.
-    unsafe { std::mem::transmute::<usize, Caller>(link(&module(&[(&name, &f)], &[])) as usize) }
+    unsafe { std::mem::transmute::<usize, Caller>(link(&module(&[(&name, &f)], &[])).expect("no room for the code of a native call") as usize) }
 }
 
 /// Calls the function of a native method. The types are the first characters of descriptors, that of the

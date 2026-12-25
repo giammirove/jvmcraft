@@ -184,21 +184,28 @@ impl MachineState {
         }
         self.missed += cost;
         if !Options::get().batch && self.missed < COST_PER_MODULE * self.modules { return false; }
-        self.link_wanted();
-        true
+        self.link_wanted()
     }
-    fn link_wanted(&mut self) {
+    /// Whether there was room for them.
+    fn link_wanted(&mut self) -> bool {
         // SAFETY: nmethods stay.
-        let nmethods: Vec<&Nmethod> = std::mem::take(&mut self.wanted).into_iter().map(|n| unsafe { &*n }).collect();
+        let nmethods: Vec<&Nmethod> = self.wanted.iter().map(|&n| unsafe { &*n }).collect();
         // SAFETY: the compiler made them.
         let first = unsafe { link(&module_of_methods(&nmethods.iter().map(|n| &n.functions).collect::<Vec<_>>())) };
         self.missed = 0;
         self.modules += 1;
+        let Some(first) = first else {
+            // The interpreter runs them. Threads that end make room, so it tries again, but ever more rarely.
+            self.modules *= 2;
+            return false;
+        };
+        self.wanted.clear();
         for (i, nmethod) in nmethods.into_iter().enumerate() {
             self.linked[nmethod.number()] = first + 2 * i as u32 + 1;
             if self.entries.is_null() { self.initialize(); }
             self.set_entry(nmethod);
         }
+        true
     }
     /// Compiled code of this thread calls it directly from now on, if it is linked.
     fn set_entry(&mut self, nmethod: &Nmethod) {

@@ -450,8 +450,11 @@ pub(crate) fn has_relaxed_simd() -> bool {
     })
 }
 /// Links a module for this thread. The index of its first exported function in the thread's table;
-/// the others follow.
+/// the others follow. None: the browser has no room for more code.
 ///
 /// # Safety
 /// Its functions do what they should with the memory.
-pub(crate) unsafe fn link(module: &[u8]) -> u32 { unsafe { jvmcraft_link(module.as_ptr(), module.len()) } }
+pub(crate) unsafe fn link(module: &[u8]) -> Option<u32> {
+    let first = unsafe { jvmcraft_link(module.as_ptr(), module.len()) };
+    (first != 0).then_some(first)
+}

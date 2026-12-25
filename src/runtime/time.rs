@@ -17,6 +17,6 @@ pub(crate) extern "C" fn nano_time() -> i64 {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
     debug_assert_eq!(status, 0);
-    time.tv_sec as i64 * 1_000_000_000 + time.tv_nsec as i64
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32).as_nanos() as i64
 }
 pub(crate) extern "C" fn current_time_millis() -> i64 { since_epoch().as_millis() as i64 }

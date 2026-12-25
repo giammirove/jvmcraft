@@ -362,7 +362,9 @@ impl GenHeap {
         // Eden needs far less than the reservation of a heap, so the largest survivor spaces
         // are a part of it.
         let survivor_max = align_up(young_max / MIN_SURVIVOR_RATIO, COMMIT_GRANULE);
-        let young = Reservation::heap(2 * align_up(young_max / (SURVIVOR_RATIO + 2), COMMIT_GRANULE) + reservation_bytes());
+        // Threads fill it further until they reach the safepoint. Addresses are free, but for WebAssembly, which has 4 GB of them.
+        let eden_max = if cfg!(target_family = "wasm") { align_up(young_max, COMMIT_GRANULE) + (256 << 20) } else { reservation_bytes() };
+        let young = Reservation::heap(2 * align_up(young_max / (SURVIVOR_RATIO + 2), COMMIT_GRANULE) + eden_max);
         let s1 = young.base + survivor_max;
         let eden = s1 + survivor_max;
         let mut h = GenHeap {
