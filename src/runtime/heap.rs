@@ -38,15 +38,22 @@ pub(crate) const POISONED_KLASS: usize = COPYGC_POISON_SENTINEL as u32 as usize;
 /// Class, name and descriptor of the call site; adapter; its appendix in the VmGlobal storage.
 type VarHandleLink = (Box<str>, Box<str>, Box<str>, usize, u32);
 
-/// Why memory ran out (Universe::out_of_memory_error_java_heap and _array_size).
-#[derive(Copy, Clone)]
-pub(crate) enum OutOfMemory { JavaHeap, ArraySize }
+/// Why memory ran out (Universe::out_of_memory_error_java_heap, _array_size, _metaspace and _class_metaspace).
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum OutOfMemory { JavaHeap, ArraySize, Metaspace, ClassSpace }
+
+impl std::fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "java.lang.OutOfMemoryError: {}", self.message()) }
+}
+impl std::error::Error for OutOfMemory {}
 
 impl OutOfMemory {
     pub(crate) fn message(self) -> &'static str {
         match self {
             OutOfMemory::JavaHeap => "Java heap space",
             OutOfMemory::ArraySize => "Requested array size exceeds VM limit",
+            OutOfMemory::Metaspace => "Metaspace",
+            OutOfMemory::ClassSpace => "Compressed class space",
         }
     }
 }
@@ -71,7 +78,7 @@ pub struct Heap {
     /// VmGlobal OopStorage slot of the shared default "Java heap space" OOME
     /// (HotSpot `out_of_memory_errors()->obj_at(_oom_java_heap)`): thrown once
     /// the preallocated ones are used up, never carries a backtrace.
-    oome_default_slots: [std::sync::Mutex<Option<u32>>; 2],
+    oome_default_slots: [std::sync::Mutex<Option<u32>>; 4],
     /// Of the boot loader; an OopStorage slot.
     boot_unnamed_module: Option<u32>,
     /// InstanceKlass::_initialization_error_table: the VmGlobal slots of the errors.
@@ -338,7 +345,7 @@ impl Heap {
             verify_no_stale_roots: std::env::var("JVMCRAFT_STW_MISSED_ROOT_CHECK").as_deref() == Ok("1"),
             oome_prealloc_avail: std::sync::atomic::AtomicI32::new(4),
             boot_unnamed_module: None,
-            oome_default_slots: [const { std::sync::Mutex::new(None) }; 2],
+            oome_default_slots: [const { std::sync::Mutex::new(None) }; 4],
             initialization_errors: Default::default(),
             varhandle_links: DashMap::default(),
             classes: DashMap::with_capacity(4096),

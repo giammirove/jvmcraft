@@ -744,7 +744,7 @@ impl Signature {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Exceptions {
-  exception_index_table: Vec<ju2>,
+  exception_index_table: Box<[ju2]>,
 }
 
 impl Exceptions {
@@ -767,7 +767,7 @@ impl Exceptions {
 
     Ok((
       Exceptions {
-        exception_index_table,
+        exception_index_table: exception_index_table.into(),
       },
       index,
     ))
@@ -1164,7 +1164,7 @@ impl MethodParameter {
 
 #[derive(Debug, Clone)]
 pub struct MethodParameters {
-  parameters: Vec<MethodParameter>,
+  parameters: Box<[MethodParameter]>,
 }
 
 impl MethodParameters {
@@ -1186,7 +1186,7 @@ impl MethodParameters {
     }
 
     Ok((
-      MethodParameters { parameters },
+      MethodParameters { parameters: parameters.into() },
       index,
     ))
   }
@@ -1353,23 +1353,22 @@ impl Record {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum AttributeInfoInfoEnum {
-  Raw(Vec<ju1>),
   // Critical
   ConstantValue(ConstantValue), /* https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.2 */
   Code(Box<Code>), // https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.3
   StackMapTable(StackMapTable),
-  BootstrapMethods(BootstrapMethods),
+  BootstrapMethods(Box<BootstrapMethods>),
   NestHost(NestHost),
-  NestMembers(NestMembers),
-  PermittedSubclasses(PermittedSubclasses),
+  NestMembers(Box<NestMembers>),
+  PermittedSubclasses(Box<PermittedSubclasses>),
   // ================================================== //
   // Might be critical
   Exceptions(Exceptions),
-  InnerClasses(InnerClasses),
-  EnclosingMethod(EnclosingMethod),
+  InnerClasses(Box<InnerClasses>),
+  EnclosingMethod(Box<EnclosingMethod>),
   Synthetic,
   Signature(Signature),
-  Record(Record),
+  Record(Box<Record>),
   SourceFile(SourceFile), /* https://docs.oracle.com/javase/specs/jvms/se23/html/jvms-4.html#jvms-4.7.10 */
   LineNumberTable(LineNumberTable),
   LocalVariableTable(Box<[LocalVariable]>),
@@ -1391,8 +1390,34 @@ pub enum AttributeInfoInfoEnum {
 pub struct AttributeInfo {
   info: AttributeInfoInfoEnum,
 }
+/// A class has many: what is large is elsewhere.
+const _: () = assert!(size_of::<AttributeInfo>() <= 24);
 
 impl AttributeInfo {
+  /// What it has besides itself.
+  fn metadata_size(&self) -> usize {
+    use AttributeInfoInfoEnum::*;
+    match &self.info {
+      Code(code) => size_of_val(&**code) + code.code.len() + size_of_val(&code.exception_table[..]) + code.attributes.metadata_size(),
+      StackMapTable(table) => table.0.len(),
+      BootstrapMethods(table) => size_of_val(&**table) + size_of_val(&table.bootstrap_methods[..])
+        + table.bootstrap_methods.iter().map(|method| size_of_val(&method.bootstrap_arguments[..])).sum::<usize>(),
+      NestMembers(members) => size_of_val(&**members) + size_of_val(&members.classes[..]),
+      PermittedSubclasses(subclasses) => size_of_val(&**subclasses) + size_of_val(&subclasses.classes[..]),
+      Exceptions(exceptions) => size_of_val(&exceptions.exception_index_table[..]),
+      InnerClasses(classes) => size_of_val(&**classes) + size_of_val(&classes.classes[..]),
+      EnclosingMethod(method) => size_of_val(&**method),
+      Record(record) => size_of_val(&**record) + size_of_val(&record.components[..])
+        + record.components.iter().map(|component| component.attributes.metadata_size()).sum::<usize>(),
+      LineNumberTable(table) => size_of_val(&table.line_number_table[..]),
+      LocalVariableTable(table) => size_of_val(&table[..]),
+      RuntimeVisibleAnnotations(annotations) => size_of_val(&annotations.types[..]),
+      MethodParameters(parameters) => size_of_val(&parameters.parameters[..]),
+      ConstantValue(_) | NestHost(_) | Synthetic | Signature(_) | SourceFile(_) | SourceDebugExtension
+        | Deprecated | Ignored | AnnotationDefault | Module | ModulePackages | ModuleMainClass => 0,
+    }
+  }
+
   fn parse(bytes: &[u8], cp: &ConstantPool, place: Place) -> Result<(AttributeInfo, usize)> {
     let mut index = 0;
 
@@ -1441,13 +1466,13 @@ impl AttributeInfo {
       "NestMembers" => {
         let (nest_members, bytes_read) = NestMembers::parse(info_slice)?;
 
-        (AttributeInfoInfoEnum::NestMembers(nest_members), bytes_read)
+        (AttributeInfoInfoEnum::NestMembers(Box::new(nest_members)), bytes_read)
       }
       "InnerClasses" => {
         let (inner_classes, bytes_read) = InnerClasses::parse(info_slice, cp)?;
 
         (
-          AttributeInfoInfoEnum::InnerClasses(inner_classes),
+          AttributeInfoInfoEnum::InnerClasses(Box::new(inner_classes)),
           bytes_read,
         )
       }
@@ -1478,7 +1503,7 @@ impl AttributeInfo {
       "BootstrapMethods" => {
         let (methods, bytes_read) = BootstrapMethods::parse(info_slice)?;
 
-        (AttributeInfoInfoEnum::BootstrapMethods(methods), bytes_read)
+        (AttributeInfoInfoEnum::BootstrapMethods(Box::new(methods)), bytes_read)
       }
       "MethodParameters" => {
         let (methods, bytes_read) = MethodParameters::parse(info_slice)?;
@@ -1488,13 +1513,13 @@ impl AttributeInfo {
       "EnclosingMethod" => {
         let (method, bytes_read) = EnclosingMethod::parse(info_slice, cp)?;
 
-        (AttributeInfoInfoEnum::EnclosingMethod(method), bytes_read)
+        (AttributeInfoInfoEnum::EnclosingMethod(Box::new(method)), bytes_read)
       }
       "PermittedSubclasses" => {
         let (subclasses, bytes_read) = PermittedSubclasses::parse(info_slice)?;
 
         (
-          AttributeInfoInfoEnum::PermittedSubclasses(subclasses),
+          AttributeInfoInfoEnum::PermittedSubclasses(Box::new(subclasses)),
           bytes_read,
         )
       }
@@ -1502,7 +1527,7 @@ impl AttributeInfo {
       "Record" => {
         let (record, bytes_read) = Record::parse(info_slice, cp)?;
 
-        (AttributeInfoInfoEnum::Record(record), bytes_read)
+        (AttributeInfoInfoEnum::Record(Box::new(record)), bytes_read)
       }
       // Not needed for execution, or not known: those are ignored silently (JVMS 4.7.1).
       _ => (AttributeInfoInfoEnum::Ignored, attribute_length as usize),
@@ -1576,7 +1601,19 @@ struct RawAnnotations {
   annotation_default: Option<Box<[ju1]>>,
 }
 
+impl RawAnnotations {
+  fn metadata_size(&self) -> usize {
+    let parts = [&self.annotations, &self.parameter_annotations, &self.type_annotations, &self.annotation_default];
+    size_of_val(self) + parts.into_iter().flatten().map(|bytes| bytes.len()).sum::<usize>()
+  }
+}
+
 impl Attributes {
+  pub(crate) fn metadata_size(&self) -> usize {
+    size_of_val(&self.attributes[..]) + self.attributes.iter().map(AttributeInfo::metadata_size).sum::<usize>()
+      + self.raw.as_ref().map_or(0, |raw| raw.metadata_size())
+  }
+
   pub(crate) fn get_mut(&mut self, index: usize) -> &mut AttributeInfo { &mut self.attributes[index] }
 
   pub fn new(attributes: Vec<AttributeInfo>) -> Attributes {

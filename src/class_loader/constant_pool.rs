@@ -175,6 +175,9 @@ impl DynamicInfo {
 }
 
 impl ConstantPool {
+  /// Without the text: in HotSpot that is in the symbol table, which isn't a part of the metaspace.
+  pub(crate) fn metadata_size(&self) -> usize { size_of_val(&self.tags[..]) + size_of_val(&self.values[..]) }
+
   /// CONSTANT_Dynamic_info at `index` → (bootstrap_method_attr_index, name,
   /// field descriptor). JVMS §4.4.10.
   pub(crate) fn resolve_dynamic(&self, index: ju2) -> Result<(ju2, String, String)> {

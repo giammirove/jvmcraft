@@ -818,6 +818,12 @@ impl std::ops::Deref for InitializedClass<'_> {
 }
 
 impl ClassFile {
+  /// What it has outside of the class space, as it is after parsing: what HotSpot has in the rest of the metaspace.
+  pub(crate) fn metadata_size(&self) -> usize {
+    self.constant_pool.metadata_size() + self.fields.metadata_size() + self.methods.metadata_size() + self.attributes.metadata_size()
+      + size_of_val(&self.get_interfaces_arc()[..])
+  }
+
   /// InstanceKlass::mask_for: the references of an interpreted frame of a method of this class.
   pub(crate) fn mask_for(&self, method: &methods::MethodInfo, at: crate::runtime::oopmap::cache::StoppedAt) -> Option<Arc<crate::runtime::oopmap::interp::OopMapAtBci>> {
     self.oop_map_cache.get_or_init(|| Box::new(crate::runtime::oopmap::cache::OopMapCache::new())).lookup(self, method, at)

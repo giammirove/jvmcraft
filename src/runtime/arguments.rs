@@ -113,7 +113,16 @@ impl Value for Vec<String> {
   }
 }
 
-/// A size in bytes; None: chosen by the VM.
+/// A size in bytes
+impl Value for usize {
+  fn get(&self) -> FlagValue { FlagValue::Size(*self) }
+  fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
+    *self = parse_memory_size(text).ok_or_else(String::new)?;
+    Ok(())
+  }
+}
+
+/// The same; None: chosen by the VM.
 impl Value for Option<usize> {
   fn get(&self) -> FlagValue { FlagValue::Size(self.unwrap_or_default()) }
   fn set(&mut self, _: &str, text: &str) -> Result<(), String> {
@@ -132,7 +141,7 @@ impl Value for Option<String> {
 }
 
 macro_rules! flags {
-  ($($(#[doc = $doc:literal])* $name:ident: $type:ty = $default:expr $(, $low:literal ..= $high:literal)?;)*) => {
+  ($($(#[doc = $doc:literal])* $name:ident: $type:ty = $default:expr $(, $low:literal ..= $high:expr)?;)*) => {
     #[allow(non_snake_case)] // HotSpot's names
     #[derive(Debug, Clone)]
     pub(crate) struct Flags { $($(#[doc = $doc])* #[cfg_attr(not(jit), allow(dead_code))] pub(crate) $name: $type,)* }
@@ -247,6 +256,10 @@ flags! {
   UseGCOverheadLimit: bool = true;
   /// -Xnoclassgc turns it off. Classes aren't unloaded yet.
   ClassUnloading: bool = true;
+  /// The most that classes can have, with all that belongs to them.
+  MaxMetaspaceSize: Option<usize> = None;
+  /// The most that the classes themselves can have (`class_space`).
+  CompressedClassSpaceSize: usize = crate::class_loader::class_space::DEFAULT_SIZE, 1048576..=crate::class_loader::class_space::MAX_FLAG;
   /// The most that direct buffers can have.
   MaxDirectMemorySize: Option<usize> = None;
   /// So many CPUs there are for the VM and the program; -1: as many as it finds.
@@ -324,6 +337,24 @@ flags! {
   UnlockDiagnosticVMOptions: bool = true;
   UnlockExperimentalVMOptions: bool = false;
   IgnoreUnrecognizedVMOptions: bool = false;
+}
+
+impl Flags {
+  /// Metaspace::ergo_initialize
+  fn limit_metaspace(&mut self) {
+    use crate::class_loader::class_space::{DEFAULT_SIZE, MAX_SIZE, RESERVE_ALIGNMENT};
+    /// Metaspace::commit_alignment
+    const COMMIT_ALIGNMENT: usize = 64 << 10;
+    self.MaxMetaspaceSize = self.MaxMetaspaceSize.map(|max| max.max(COMMIT_ALIGNMENT));
+    let given = self.CompressedClassSpaceSize;
+    // At most 80 % of the metaspace.
+    let max = self.MaxMetaspaceSize.map_or(MAX_SIZE, |max| MAX_SIZE.min(8 * (max / 10)));
+    let size = given.min(max).next_multiple_of(RESERVE_ALIGNMENT).max(RESERVE_ALIGNMENT);
+    if given != DEFAULT_SIZE && size != given {
+      log::log(log::Level::Warning, log::METASPACE, &format!("CompressedClassSpaceSize adjusted from user input {given} bytes to {size} bytes"));
+    }
+    self.CompressedClassSpaceSize = size;
+  }
 }
 
 /// Arguments::Mode
@@ -448,6 +479,7 @@ impl Arguments {
       warning("Forcing ScavengeRootsInCode non-zero");
       arguments.flags.ScavengeRootsInCode = 1;
     }
+    arguments.flags.limit_metaspace();
     // os::large_page_init
     if arguments.flags.UseLargePages {
       log::log(log::Level::Warning, log::PAGESIZE, "UseLargePages disabled, no large pages configured and available on the system.");
@@ -845,4 +877,19 @@ mod tests {
     assert_eq!(refusal("-Xms4g -Xmx1g"), "Error occurred during initialization of VM");
     assert!(parse("-XX:+IgnoreUnrecognizedVMOptions -XX:+Foo").is_ok());
   }
+}
+
+#[test]
+fn metaspace_limits() {
+  const M: usize = 1 << 20;
+  let class_space = |max: Option<usize>, class_space: usize| {
+    let mut flags = Flags { MaxMetaspaceSize: max, CompressedClassSpaceSize: class_space, ..Flags::default() };
+    flags.limit_metaspace();
+    flags.CompressedClassSpaceSize / M
+  };
+  // As HotSpot has them.
+  assert_eq!(class_space(None, 1024 * M), 1024);
+  assert_eq!(class_space(None, 20 * M), 32);
+  assert_eq!(class_space(Some(32 * M), 1024 * M), 32);
+  assert_eq!(class_space(Some(16 * M), 4 * M), 16);
 }

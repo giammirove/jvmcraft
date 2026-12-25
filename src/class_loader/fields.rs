@@ -146,6 +146,10 @@ pub struct Fields {
 }
 
 impl Fields {
+  pub(crate) fn metadata_size(&self) -> usize {
+    size_of_val(&self.fields[..]) + self.fields.iter().map(|field| field.attributes.metadata_size()).sum::<usize>()
+  }
+
   pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Fields, usize)> {
     debug!("[-] Parsing Fields");
 

@@ -66,9 +66,15 @@ pub(crate) fn non_heap_usage(pool: usize) -> MemoryUsage {
         let (used, max) = (0, 0);
         return MemoryUsage { init: 0, used: used as i64, committed: page(used), max: max as i64 };
     }
-    // Metaspace includes the class space. What else the VM knows of classes is in its own memory, uncounted.
-    let (used, max) = crate::class_loader::class_space::usage();
-    MemoryUsage { init: 0, used: used as i64, committed: page(used), max: if pool == METASPACE { UNDEFINED } else { max as i64 } }
+    use crate::class_loader::class_space;
+    // Metaspace includes the class space.
+    let (used, max) = if pool == METASPACE {
+        (class_space::metaspace_used(), super::arguments::flags().MaxMetaspaceSize.map_or(UNDEFINED, |max| max as i64))
+    } else {
+        let (used, max) = class_space::usage();
+        (used, max as i64)
+    };
+    MemoryUsage { init: 0, used: used as i64, committed: page(used), max }
 }
 
 pub(crate) fn usages(heap: HeapPools) -> Usages {

@@ -283,15 +283,15 @@ impl std::fmt::Debug for NativeEntry {
 
 /// Per-call-site cache of the linked native, set on the first call
 /// (HotSpot: Method::_native_function and Method::_signature_handler, set
-/// once by the native linker).
+/// once by the native linker). Each method has one, few use it.
 #[derive(Default)]
-pub struct NativeLink(std::sync::OnceLock<LinkedNative>);
+pub struct NativeLink(std::sync::OnceLock<Box<LinkedNative>>);
 
 impl NativeLink {
     pub fn new() -> Self { Self(std::sync::OnceLock::new()) }
     #[inline(always)]
     pub fn get_or_link(&self, class_name: &str, name: &str, descriptor: &str) -> &LinkedNative {
-        self.0.get_or_init(|| LinkedNative::link(class_name, name, descriptor))
+        self.0.get_or_init(|| Box::new(LinkedNative::link(class_name, name, descriptor)))
     }
 }
 

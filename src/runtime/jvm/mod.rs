@@ -1934,6 +1934,9 @@ impl JavaThread {
         if let Some(error) = err.downcast_ref::<errors::JavaError>() {
             return self.alloc_exception_msg(error.class, &error.message);
         }
+        if let Some(&kind) = err.downcast_ref::<super::heap::OutOfMemory>() {
+            return errors::PendingException(self.out_of_memory_error(kind));
+        }
         // Legacy path: InternalError → alloc only
         if let Some(ie) = err.downcast_ref::<errors::InternalError>() {
             let err_str = format!("{}", ie);

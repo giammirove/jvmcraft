@@ -380,6 +380,10 @@ pub struct Methods {
 }
 
 impl Methods {
+  pub(crate) fn metadata_size(&self) -> usize {
+    self.get_methods().iter().map(|method| size_of::<Box<MethodInfo>>() + size_of::<MethodInfo>() + method.attributes.metadata_size()).sum()
+  }
+
   pub fn parse(bytes: &[u8], cp: &ConstantPool) -> Result<(Methods, usize)> {
     debug!("[-] Parsing Methods");
     let mut methods: Vec<Box<MethodInfo>> = vec![];
