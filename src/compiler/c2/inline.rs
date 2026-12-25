@@ -21,16 +21,17 @@ use crate::compiler::runtime::vm_calls::TrapReason;
 use crate::compiler::{Bailout, CompLevel};
 use std::sync::atomic::Ordering;
 
+// A call costs WebAssembly about twice as much, so more is inlined there.
+
 /// -XX:MaxInlineSize, and FreqInlineSize for calls that run often.
 const MAX_INLINE_SIZE: usize = 35;
 const FREQ_INLINE_SIZE: usize = 325;
 /// -XX:InlineSmallCode, of code that C2 has made.
-const INLINE_SMALL_CODE: usize = 2500;
+const INLINE_SMALL_CODE: usize = if cfg!(target_family = "wasm") { 5000 } else { 2500 };
 const MAX_TRIVIAL_SIZE: usize = 6;
 /// -XX:MaxInlineLevel, MaxForceInlineLevel and MaxRecursiveInlineLevel
 const MAX_INLINE_LEVEL: usize = 15;
 const MAX_FORCE_INLINE_LEVEL: usize = 100;
-/// A call costs WebAssembly about twice as much.
 const MAX_RECURSIVE_INLINE_LEVEL: usize = if cfg!(target_family = "wasm") { 2 } else { 1 };
 const DESIRED_METHOD_LIMIT: usize = 8000;
 const NODE_COUNT_INLINING_CUTOFF: usize = 18000;
