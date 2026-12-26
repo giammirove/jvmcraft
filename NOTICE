@@ -12,6 +12,8 @@ OpenJDK
   Copyright (c) 1997, 2026, Oracle and/or its affiliates. All rights reserved.
   src/compiler/runtime/fmod.rs: Copyright (c) 2023, Intel Corporation. All rights reserved.
   Under version 2 of the GNU General Public License.
+  The archives of the releases also have the class library of OpenJDK 25.0.2 (runtime/), under the same
+  license with the Classpath Exception: see runtime/openjdk-25/legal. Its sources are beside each release.
   JVMCraft is not a product of Oracle, and not certified as compatible with Java.
 
 Ristretto

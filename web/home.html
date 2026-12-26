@@ -20,6 +20,7 @@
   .way:hover { border-color: var(--link); }
   .way b { font-size: 20px; line-height: 1.3; } .way span { color: var(--ink2); font-size: 15px; }
   .play { background: #3b7a2f; border-color: #3b7a2f; color: #fff; } .play span { color: #f0f7ee; } .play:hover { background: #33692a; border-color: #33692a; }
+  pre { margin: 10px 0 28px; padding: 14px 16px; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font: 14px/1.4 ui-monospace, monospace; }
   footer { padding: 20px; text-align: center; font-size: 13px; color: var(--ink2); }
 </style>
 <body>
@@ -34,6 +35,8 @@
     <a class="way" href="benchmarks/"><b>@SPEED@ the speed of HotSpot&nbsp;&rarr;</b>
       <span>With @MEMORY@ peak memory, on Linux x64. See all the benchmarks.</span></a>
   </nav>
+  <p>Install it on Linux x64, then choose it as Java in your launcher:</p>
+  <pre tabindex="0">curl -fsSL https://giammirove.github.io/jvmcraft/install.sh | bash</pre>
   <p><a href="https://github.com/giammirove/jvmcraft">Source and how to use it</a> &middot; <a href="coverage/">Test coverage</a></p>
 </main>
 <footer>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</footer>

@@ -16,8 +16,21 @@ both with their compilers; [all results](https://giammirove.github.io/jvmcraft/b
 <picture><source media="(prefers-color-scheme: dark)" srcset="benchmarks/report/images/overview-dark.svg"><img alt="Speed by group of benchmarks" src="benchmarks/report/images/overview.svg"></picture>
 
 > **Note:** This is a personal side project — my first big Rust project.
+>
+> **Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.**
 
-## Quickstart
+## Install
+
+For Linux x64, without root and without building (40 MB, with the class library of OpenJDK 25):
+
+```bash
+curl -fsSL https://giammirove.github.io/jvmcraft/install.sh | bash
+```
+
+It prints the path to give to your Minecraft [launcher](#client). The same command updates it. Or take the archive from the
+[releases](https://github.com/giammirove/jvmcraft/releases) and unpack it anywhere.
+
+## Build
 
 You need `make`, `gcc`, `curl`, `unzip`, libffi (`libffi-dev` on Debian and Ubuntu) and Rust **nightly**. With [rustup](https://rustup.rs/):
 
@@ -36,17 +49,6 @@ make run ARGS="-cp target/hello print.Print"
 
 The first `make run` also downloads OpenJDK 25, into `runtime/`; `make jdk` does only that.
 
-### Without building
-
-Take the [latest build for Linux x64](https://github.com/giammirove/jvmcraft/releases) and unpack it. Then, in its folder:
-
-```bash
-scripts/setup-jdk.sh                # downloads OpenJDK 25, into runtime/
-./jvmcraft --version
-```
-
-For the Minecraft client, give your launcher the path of this `jvmcraft`, as [below](#client).
-
 ## Minecraft
 
 ### Server
@@ -60,8 +62,8 @@ make minecraft        # the first time, also downloads the server and accepts it
 JVMCraft takes the place of Java in your launcher. Only JDK 25 is tested, with Minecraft 26.4.1 on Linux x64.
 
 ```bash
-make && make jdk                    # the program, and the class library of JDK 25
-echo $PWD/target/release/jvmcraft   # the path for the launcher
+echo ~/.local/share/jvmcraft/jvmcraft   # the path for the launcher, if installed
+echo $PWD/target/release/jvmcraft       # or if built, with `make && make jdk`
 ```
 
 In [Prism Launcher](https://prismlauncher.org/) (others have the same setting):
@@ -70,7 +72,7 @@ In [Prism Launcher](https://prismlauncher.org/) (others have the same setting):
 2. Tick **Java Installation**, and paste the path as the Java executable.
 3. **Test** should find Java 25.0.2. Then launch the game.
 
-Keep the folder where it is: the program reads the class library from `runtime/`. To go back to your Java,
+Keep a folder that you built or unpacked where it is: the program reads the class library from its `runtime/`. To go back to your Java,
 untick the box. Save a copy of worlds that matter to you.
 
 ### In the browser

@@ -4,7 +4,7 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ["benchmarks/report/**", "src/**", "web/**", "scripts/setup-web.sh", "Cargo.lock", ".github/workflows/pages.yml"]
+    paths: ["benchmarks/report/**", "src/**", "web/**", "scripts/setup-web.sh", "scripts/install.sh", "Cargo.lock", ".github/workflows/pages.yml"]
   workflow_run:
     workflows: [Coverage]
     types: [completed]

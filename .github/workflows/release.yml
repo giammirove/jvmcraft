@@ -15,15 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - run: make
-      - name: Pack
+      - run: make && make jdk
+      - run: scripts/pack.sh "${GITHUB_REF_NAME#v}" out
+      - name: Try it as the installer does
         run: |
-          D=jvmcraft-${GITHUB_REF_NAME#v}-linux-x64
-          mkdir -p "$D/scripts"
-          cp LICENSE NOTICE README.md "$D"
-          cp scripts/setup-jdk.sh "$D/scripts"
-          strip -o "$D/jvmcraft" target/release/jvmcraft
-          tar -czf "$D.tar.gz" "$D"
-      - run: gh release create "$GITHUB_REF_NAME" jvmcraft-*.tar.gz --prerelease --generate-notes
+          mkdir home hello
+          runtime/openjdk-25/bin/javac -d hello tests/classes/programs/print/Print.java
+          HOME=$PWD/home JVMCRAFT_VERSION=${GITHUB_REF_NAME#v} JVMCRAFT_URL=file://$PWD/out scripts/install.sh
+          env -C / "$PWD/home/.local/bin/jvmcraft" -cp "$PWD/hello" print.Print
+      # The archive has parts of OpenJDK, whose license asks for the sources too.
+      - run: curl -fL https://github.com/openjdk/jdk25u/archive/refs/tags/jdk-25.0.2-ga.tar.gz -o out/openjdk-25.0.2-source.tar.gz
+      - run: gh release create "$GITHUB_REF_NAME" out/* --prerelease --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

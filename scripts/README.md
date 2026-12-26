@@ -5,6 +5,8 @@ You rarely need to start these yourself: the targets of the [Makefile](../Makefi
 
 | Script | What it does |
 |---|---|
+| `install.sh` | installs the last release, for `curl … \| bash`; the website has it too |
+| `pack.sh` | the archive of a release, with the class library |
 | `setup-jdk.sh` | downloads JDK 25 and extracts its classes |
 | `setup-web.sh` | Emscripten and what else the build for a browser needs, about 2 GB (`make web`) |
 | `setup-tests.sh` | makes everything the tests need, but for Minecraft |
