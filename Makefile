@@ -9,7 +9,7 @@ JOBS  = 6
 export VM_OPTIONS
 
 .DEFAULT_GOAL := build
-.PHONY: help build run minecraft web bench test mauve check lint fmt coverage show-coverage
+.PHONY: help build run minecraft web bench test mauve check lint fmt coverage show-coverage pre-push
 
 help: ## this list
 	@sed -n 's/^\([a-z-]*\):.*## /\1\t/p' $(MAKEFILE_LIST) | expand -t 16
@@ -58,6 +58,12 @@ check: build | $(TEST_SUITES) ## the slower checks: compilers' unit tests, outpu
 	cargo check --no-default-features
 	TARGET=target/compiler_tests scripts/compiler_tests.sh
 	scripts/outcheck.sh
+
+pre-push: ## the checks that GitHub runs at a push: lint, test, check and coverage; stops at the first that fails
+	$(MAKE) lint
+	$(MAKE) test
+	$(MAKE) check
+	$(MAKE) coverage
 
 mauve: build | $(TEST_SUITES) ## all of Mauve for java.*, compared with HotSpot; ARGS=--help
 	scripts/mauve/mauve.py $(ARGS)

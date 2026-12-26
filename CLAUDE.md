@@ -30,6 +30,9 @@ make test TEST=TestSlotExactInvoker::testExactInvoker
 # The slower checks: compilers' unit tests, the same output as HotSpot, a build without compilers
 make check
 
+# Before a push, the checks that GitHub runs; coverage is the only debug build
+make pre-push
+
 # Random programs compared with HotSpot
 python3 scripts/c1_fuzz.py BINARY EMPTY_DIR COUNT SEED
 

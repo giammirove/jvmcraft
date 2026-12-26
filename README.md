@@ -85,6 +85,7 @@ make bench ARGS=--help
 make test                     # downloads and compiles them the first time
 make test TEST=TestSlotLambda
 make check                    # slower checks, as the same output as HotSpot
+make pre-push                 # all of these, lint and coverage: the checks that GitHub runs at a push
 ```
 
 GitHub runs them at every push, and again to see [which lines they reach](https://giammirove.github.io/jvmcraft/coverage/).
