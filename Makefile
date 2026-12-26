@@ -9,13 +9,15 @@ JOBS  = 6
 export VM_OPTIONS
 
 .DEFAULT_GOAL := build
-.PHONY: help build run minecraft web bench test mauve check lint fmt coverage show-coverage pre-push
+.PHONY: help build jdk run minecraft web bench test mauve check lint fmt coverage show-coverage pre-push
 
 help: ## this list
 	@sed -n 's/^\([a-z-]*\):.*## /\1\t/p' $(MAKEFILE_LIST) | expand -t 16
 
 build: ## the program, target/release/jvmcraft
 	cargo build --release
+
+jdk: | $(JMODS) ## OpenJDK 25, the class library, in runtime/; the other targets get it by themselves
 
 run: build | $(JMODS) ## a Java program, with ARGS="..." as for java
 	target/release/jvmcraft $(ARGS)

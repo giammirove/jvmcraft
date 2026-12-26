@@ -24,6 +24,6 @@ jobs:
           cp scripts/setup-jdk.sh "$D/scripts"
           strip -o "$D/jvmcraft" target/release/jvmcraft
           tar -czf "$D.tar.gz" "$D"
-      - run: gh release create "$GITHUB_REF_NAME" jvmcraft-*.tar.gz --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" jvmcraft-*.tar.gz --prerelease --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

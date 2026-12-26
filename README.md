@@ -34,7 +34,18 @@ javac -d target/hello tests/classes/programs/print/Print.java
 make run ARGS="-cp target/hello print.Print"
 ```
 
-The first `make run` also downloads OpenJDK 25, into `runtime/`.
+The first `make run` also downloads OpenJDK 25, into `runtime/`; `make jdk` does only that.
+
+### Without building
+
+Take the [latest build for Linux x64](https://github.com/giammirove/jvmcraft/releases) and unpack it. Then, in its folder:
+
+```bash
+scripts/setup-jdk.sh                # downloads OpenJDK 25, into runtime/
+./jvmcraft --version
+```
+
+For the Minecraft client, give your launcher the path of this `jvmcraft`, as [below](#client).
 
 ## Minecraft
 
@@ -49,7 +60,7 @@ make minecraft        # the first time, also downloads the server and accepts it
 JVMCraft takes the place of Java in your launcher. Only JDK 25 is tested, with Minecraft 26.4.1 on Linux x64.
 
 ```bash
-make && scripts/setup-jdk.sh        # the program, and the class library of JDK 25
+make && make jdk                    # the program, and the class library of JDK 25
 echo $PWD/target/release/jvmcraft   # the path for the launcher
 ```
 
@@ -59,7 +70,7 @@ In [Prism Launcher](https://prismlauncher.org/) (others have the same setting):
 2. Tick **Java Installation**, and paste the path as the Java executable.
 3. **Test** should find Java 25.0.2. Then launch the game.
 
-Keep this folder where it is: the program reads the class library from `runtime/`. To go back to your Java,
+Keep the folder where it is: the program reads the class library from `runtime/`. To go back to your Java,
 untick the box. Save a copy of worlds that matter to you.
 
 ### In the browser
