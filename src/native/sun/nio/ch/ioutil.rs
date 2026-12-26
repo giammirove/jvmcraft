@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use crate::runtime::{jvm::*, types};
 use color_eyre::eyre::Result;
 

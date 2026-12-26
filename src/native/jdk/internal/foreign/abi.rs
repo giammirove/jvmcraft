@@ -74,7 +74,8 @@ fn types_of(descriptor: &str) -> (Vec<Type>, Type) {
 // From Java to C
 // ---------------------------------------------------------------------------
 
-/// What NativeEntryPoint.downcallStubAddress points to.
+/// What NativeEntryPoint.downcallStubAddress points to. WebAssembly has no registers to fill.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 struct DowncallStub {
     /// Where each parameter goes. None: it is the offset of the object before it.
     arguments: Vec<Option<Storage>>,
@@ -90,7 +91,8 @@ struct DowncallStub {
 // From C to Java
 // ---------------------------------------------------------------------------
 
-/// What the code of an upcall stub knows.
+/// What the code of an upcall stub knows. WebAssembly has none.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 struct UpcallStub {
     vm: *const std::ffi::c_void,
     /// The method handle that gets the values, a slot of the global handles.

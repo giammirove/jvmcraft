@@ -172,7 +172,8 @@ impl RegisteredThread {
     /// JavaThread::create_system_thread_object: a daemon of the VM, in the group above the main one.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn attach_system(vm: &Arc<VmState>, name: &str) -> Option<RegisteredThread> {
-        let system_group = |thread: &JavaThread| Ok(vm!(thread, heap).get_obj_view(thread.main_thread_group()?)?.get(&crate::runtime::types::THREAD_GROUP_PARENT)?.as_ref());
+        static GROUP_PARENT: crate::runtime::types::WellKnownField = crate::runtime::types::WellKnownField::new("java/lang/ThreadGroup", "parent");
+        let system_group = |thread: &JavaThread| Ok(vm!(thread, heap).get_obj_view(thread.main_thread_group()?)?.get(&GROUP_PARENT)?.as_ref());
         let mut thread = Self::attach(vm, Some(name), system_group, true)?;
         const NEAR_MAX_PRIORITY: i32 = 9;
         thread.transition_from_native();

@@ -461,18 +461,18 @@ impl JavaThread {
         } else if is_linger(level, option) {
             set_option(fd, level, option, &libc::linger { l_onoff: (value >= 0) as i32, l_linger: value.max(0) })
         } else {
-            let mut is_ok = true;
             // NET_SetSockOpt
-            if needs_conversion && level == libc::IPPROTO_IP && option == libc::IP_TOS {
-                #[cfg(target_os = "linux")]
-                if self.is_ipv6_available()? {
-                    const IPV6_FLOWINFO_SEND: i32 = 33;
-                    is_ok = set_option(fd, libc::IPPROTO_IPV6, IPV6_FLOWINFO_SEND, &1) >= 0
-                        && set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &value) >= 0;
-                }
-                // IPTOS_TOS_MASK and IPTOS_PREC_MASK
-                value &= 0x1e | 0xe0;
-            }
+            let is_tos = needs_conversion && level == libc::IPPROTO_IP && option == libc::IP_TOS;
+            #[cfg(target_os = "linux")]
+            let is_ok = !is_tos || !self.is_ipv6_available()? || {
+                const IPV6_FLOWINFO_SEND: i32 = 33;
+                set_option(fd, libc::IPPROTO_IPV6, IPV6_FLOWINFO_SEND, &1) >= 0
+                    && set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &value) >= 0
+            };
+            #[cfg(not(target_os = "linux"))]
+            let is_ok = true;
+            // IPTOS_TOS_MASK and IPTOS_PREC_MASK
+            if is_tos { value &= 0x1e | 0xe0; }
             if cfg!(target_os = "linux") && needs_conversion && level == libc::SOL_SOCKET && option == libc::SO_RCVBUF { value = value.max(1024); }
             if is_ok { set_option(fd, level, option, &value) } else { -1 }
         };
