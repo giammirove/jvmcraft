@@ -958,6 +958,7 @@ impl ClassLoader {
         Some((interned, max_locals, max_stack, code_vec, is_sync, is_static))
     }
 
+    /// klassVtable::is_miranda: private methods have no slot.
     fn add_miranda_methods(
         &mut self,
         interfaces: &[String],
@@ -969,7 +970,7 @@ impl ClassLoader {
                 // SAFETY: Box-pinned ClassFile, never freed while the loader lives.
                 let iface = unsafe { &*(iface as *const class_file::ClassFile) };
                 let parent_ifaces = iface.get_interfaces().clone();
-                for m in iface.get_methods().iter().filter(|m| !m.is_static() && m.get_name() != "<init>" && m.get_name() != "<clinit>") {
+                for m in iface.get_methods().iter().filter(|m| !m.is_static() && !m.is_private() && m.get_name() != "<init>" && m.get_name() != "<clinit>") {
                     if let std::collections::hash_map::Entry::Vacant(slot) = slots.entry(slot_key(m.name_symbol(), m.descriptor_symbol())) {
                         slot.insert(vtable.len());
                         vtable.push(class_file::VTableEntry(&**m));

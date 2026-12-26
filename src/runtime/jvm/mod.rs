@@ -1666,8 +1666,9 @@ impl JVM {
         // The boot loader finds the classes of the tests.
         vm!(jvm, class_loader).boot_append = split_path(user_dir);
         if bootstrap { jvm.bootstrap().or_else(|e| jvm.exit_during_initialization(e))?; } else { jvm.bootstrap_primitive_types()?; }
+        // Not before the classes are initialized that the VM makes objects of: compiled code relies on it.
         #[cfg(jit)]
-        if crate::compiler::options::is_enabled() { jvm.start_compiler()?; }
+        if bootstrap && crate::compiler::options::is_enabled() { jvm.start_compiler()?; }
 
         Ok(jvm)
     }
