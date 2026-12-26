@@ -25,14 +25,14 @@ export JMODS="$ROOT/runtime/java_modules-25" JHOME="$ROOT/runtime/openjdk-25"
 OUT="$(mktemp -d)"
 mask() { sed -E 's/[0-9]+(\.[0-9]+)? ?(ms|ns|us|s)\b/<T>/g; s/[0-9]+(\.[0-9]+)?x\b/<R>/g'; }
 check() {
-  local B=$1 classes=$CLASS_DIR name=${1##*/} hotspot=(-cp "$CLASS_DIR")
+  local B=$1 name=${1##*/} classes=(-cp "$CLASS_DIR")
   case "$B" in
-    */*) classes=$PATCH_DIR; hotspot=(--patch-module "java.base=$PATCH_DIR");;
-    Bench*) classes=$BENCH_DIR; hotspot=(-cp "$BENCH_DIR");;
+    */*) classes=(--patch-module "java.base=$PATCH_DIR");;
+    Bench*) classes=(-cp "$BENCH_DIR");;
   esac
-  "$JHOME/bin/java" -XX:+UseCompactObjectHeaders -Xint "${hotspot[@]}" "$B" 2>/dev/null > "$OUT/$name.hs.raw"; local hs=$?
+  "$JHOME/bin/java" -XX:+UseCompactObjectHeaders -Xint "${classes[@]}" "$B" 2>/dev/null > "$OUT/$name.hs.raw"; local hs=$?
   # shellcheck disable=SC2086
-  timeout "${OUTCHECK_TIMEOUT:-300}" "$BIN" ${VM_OPTIONS:-} -cp "$classes" "$B" 2>/dev/null > "$OUT/$name.jc.raw"; local jc=$?
+  timeout "${OUTCHECK_TIMEOUT:-300}" "$BIN" ${VM_OPTIONS:-} "${classes[@]}" "$B" 2>/dev/null > "$OUT/$name.jc.raw"; local jc=$?
   mask < "$OUT/$name.hs.raw" > "$OUT/$name.hs"; mask < "$OUT/$name.jc.raw" > "$OUT/$name.jc"
   if cmp -s "$OUT/$name.hs" "$OUT/$name.jc" && [ -s "$OUT/$name.hs" ] && [ $hs = $jc ]; then
     echo "SAME $B ($(wc -l < "$OUT/$name.hs") lines)"
