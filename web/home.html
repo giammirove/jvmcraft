@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JVMCraft: a Java VM in Rust that runs Minecraft</title>
+<meta name="description" content="A Java VM written in Rust, with one aim: to run Minecraft. Play it in the browser, or see how fast it is.">
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --surface: #fff; --page: #f9f9f9; --ink: #191919; --ink2: #5c5c5c; --line: #dedede; --link: #1c66ba; }
+  @media (prefers-color-scheme: dark) { :root { --surface: #191919; --page: #0b0b0b; --ink: #efefef; --ink2: #a3a3a3; --line: #303030; --link: #6db1f5; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--page); color: var(--ink); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: 100%; max-width: 760px; margin: auto; padding: 56px 20px 40px; }
+  h1 { font-size: clamp(38px, 8vw, 56px); line-height: 1.1; letter-spacing: -.02em; margin: 0 0 12px; }
+  .aim { font-size: clamp(20px, 4vw, 24px); line-height: 1.4; margin: 0 0 16px; }
+  p { margin: 0; color: var(--ink2); } .aim { color: var(--ink); }
+  a { color: var(--link); } a:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; }
+  .ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; margin: 36px 0 28px; }
+  .way { display: flex; flex-direction: column; gap: 6px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: inherit; text-decoration: none; }
+  .way:hover { border-color: var(--link); }
+  .way b { font-size: 20px; line-height: 1.3; } .way span { color: var(--ink2); font-size: 15px; }
+  .play { background: #3b7a2f; border-color: #3b7a2f; color: #fff; } .play span { color: #f0f7ee; } .play:hover { background: #33692a; border-color: #33692a; }
+  footer { padding: 20px; text-align: center; font-size: 13px; color: var(--ink2); }
+</style>
+<body>
+<main>
+  <h1>JVMCraft</h1>
+  <p class="aim">A Java VM written in Rust, with one aim: to run Minecraft.</p>
+  <p>It takes the place of Java for the game and its server. It has its own interpreter, garbage collector, and ports of the two
+    compilers of HotSpot, the standard Java VM. A personal side project.</p>
+  <nav class="ways">
+    <a class="way play" href="play/"><b>Play in the browser&nbsp;&rarr;</b>
+      <span>Minecraft 26.4.1 on JVMCraft as WebAssembly. You need Chrome on a computer, and the game from your launcher.</span></a>
+    <a class="way" href="benchmarks/"><b>@SPEED@ the speed of HotSpot&nbsp;&rarr;</b>
+      <span>With @MEMORY@ peak memory, on Linux x64. See all the benchmarks.</span></a>
+  </nav>
+  <p><a href="https://github.com/giammirove/jvmcraft">Source and how to use it</a> &middot; <a href="coverage/">Test coverage</a></p>
+</main>
+<footer>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</footer>
+</body>
+</html>

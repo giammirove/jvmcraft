@@ -10,7 +10,7 @@ It has a threaded interpreter, ports of HotSpot's C1 and C2 compilers and a gene
 collector, about 67,000 lines of Rust. The class library is that of OpenJDK 25.
 
 **1.2x the speed of HotSpot, with 30 % less peak memory** (geometric means of 98 tests, Linux x64,
-both with their compilers; [all results](https://giammirove.github.io/jvmcraft/), also
+both with their compilers; [all results](https://giammirove.github.io/jvmcraft/benchmarks/), also
 [as Markdown](benchmarks/report/README.md)):
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="benchmarks/report/images/overview-dark.svg"><img alt="Speed by group of benchmarks" src="benchmarks/report/images/overview.svg"></picture>
